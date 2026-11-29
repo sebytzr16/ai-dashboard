@@ -27,20 +27,30 @@ function snapshotFor(workSessionId: string, runtimeSessionIds: readonly string[]
   return { agents: [agent] } as unknown as DashboardSnapshot;
 }
 
-function harness(options: { captureContent: boolean; maxMessages?: number }) {
+function harness(options: {
+  captureContent: boolean;
+  maxMessages?: number;
+  maxMessageBytes?: number;
+  snapshotFor?: (workSessionId: string) => DashboardSnapshot;
+}) {
   const sessions = new WorkSessionManager();
+  // Membership-only store gate: content can be seeded even when capture is off,
+  // so the route's own capture gate is what the tests exercise.
   const content = new ContentStore(
     1_000_000,
     options.maxMessages ?? 200,
-    4096,
-    (id) => sessions.accepts(id) && (sessions.current()?.captureContent ?? false),
+    options.maxMessageBytes ?? 4096,
+    (id) => sessions.accepts(id),
   );
   const session = sessions.start({ captureContent: options.captureContent });
   const app = fastify({ logger: false });
   registerConversationRoutes(app, {
     content,
     sessions,
-    snapshot: () => snapshotFor(sessions.current()?.id ?? session.id),
+    snapshot: () => {
+      const workSessionId = sessions.current()?.id ?? session.id;
+      return options.snapshotFor ? options.snapshotFor(workSessionId) : snapshotFor(workSessionId);
+    },
   });
   return { app, sessions, content, session };
 }
@@ -49,6 +59,8 @@ describe('GET /api/v1/agents/:id/conversation', () => {
   it('reports capture disabled with no entries and no-store', async () => {
     const { app, content, session } = harness({ captureContent: false });
     content.append(session.id, RUNTIME_ID, message('m1', 'secret', '2026-11-28T10:00:00.000Z'));
+    // The store really holds content; only the route's capture gate hides it.
+    expect(content.count(session.id)).toBe(1);
 
     const response = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation` });
     expect(response.statusCode).toBe(200);
@@ -69,11 +81,11 @@ describe('GET /api/v1/agents/:id/conversation', () => {
   it('caps the requested limit at 50 and returns the most recent entries', async () => {
     const { app, content, session } = harness({ captureContent: true });
     for (let index = 1; index <= 60; index += 1) {
-      const minute = String(index).padStart(2, '0');
+      const at = new Date(Date.parse('2026-11-28T10:00:00.000Z') + index * 60_000).toISOString();
       content.append(
         session.id,
         RUNTIME_ID,
-        message(`m${index}`, `text ${index}`, `2026-11-28T10:${minute}:00.000Z`, index % 2 === 0 ? 'response' : 'prompt'),
+        message(`m${index}`, `text ${index}`, at, index % 2 === 0 ? 'response' : 'prompt'),
       );
     }
 
@@ -108,6 +120,88 @@ describe('GET /api/v1/agents/:id/conversation', () => {
     const body = response.json() as { entries: { id: string; text: string }[] };
     expect(body.entries.map((entry) => entry.id)).toEqual(['new']);
     expect(body.entries[0]?.text).toBe('current session content');
+    await app.close();
+  });
+
+  it('returns 404 for an agent bound to another WorkSession', async () => {
+    const { app } = harness({
+      captureContent: true,
+      snapshotFor: () => snapshotFor('another-work-session'),
+    });
+    const response = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation` });
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toMatchObject({ code: 'not_found' });
+    await app.close();
+  });
+
+  it('returns no content while the WorkSession is closing', async () => {
+    const { app, sessions, content, session } = harness({ captureContent: true });
+    content.append(session.id, RUNTIME_ID, message('m1', 'secret', '2026-11-28T10:00:00.000Z'));
+
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = () => resolve(); });
+    sessions.registerPurgeHook('pause', async () => { await gate; });
+    const closing = sessions.end({ workSessionId: session.id, confirm: 'DELETE' });
+
+    const response = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation` });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ agentId: AGENT_ID, captureEnabled: false, entries: [] });
+
+    release();
+    await closing;
+    await app.close();
+  });
+
+  it('rejects out-of-range limits instead of guessing a default', async () => {
+    const { app } = harness({ captureContent: true });
+    for (const value of ['0', '2.5', 'abc']) {
+      const response = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation?limit=${value}` });
+      expect(response.statusCode).toBe(400);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.json()).toMatchObject({ code: 'invalid_limit' });
+    }
+    await app.close();
+  });
+
+  it('returns redacted and partial entries with their states', async () => {
+    const { app, content, session } = harness({ captureContent: true, maxMessageBytes: 64 });
+    content.append(session.id, RUNTIME_ID, message('secret', 'sk-abcdefghijklmnopqrstuvwx', '2026-11-28T10:00:00.000Z', 'prompt'));
+    content.append(session.id, RUNTIME_ID, message('long', 'x'.repeat(200), '2026-11-28T10:01:00.000Z'));
+
+    const response = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation?limit=10` });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      entries: { id: string; state: string; truncated: boolean; text: string | null }[];
+    };
+    const secret = body.entries.find((entry) => entry.id === 'secret');
+    const long = body.entries.find((entry) => entry.id === 'long');
+    expect(secret?.state).toBe('redacted');
+    expect(secret?.text).toContain('[redacted api key]');
+    expect(long?.state).toBe('partial');
+    expect(long?.truncated).toBe(true);
+    expect(long?.text).toHaveLength(64);
+    await app.close();
+  });
+
+  it('orders by parsed time, not string order, and tie-breaks duplicate times by id', async () => {
+    const { app, content, session } = harness({
+      captureContent: true,
+      snapshotFor: (workSessionId) => snapshotFor(workSessionId, [RUNTIME_ID, 'runtime-2']),
+    });
+    // String order puts the +02:00 value after the Z value, but it is an hour earlier.
+    content.append(session.id, RUNTIME_ID, message('plus-two', 'earlier', '2026-11-28T10:00:00+02:00'));
+    content.append(session.id, RUNTIME_ID, message('zulu', 'later', '2026-11-28T09:30:00Z'));
+    // Same parsed time: the higher id is the newer "last N" entry.
+    content.append(session.id, 'runtime-2', message('dup-a', 'a', '2026-11-28T12:00:00.000Z'));
+    content.append(session.id, 'runtime-2', message('dup-b', 'b', '2026-11-28T12:00:00.000Z'));
+
+    const newest = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation?limit=1` });
+    const newestBody = newest.json() as { entries: { id: string }[] };
+    expect(newestBody.entries.map((entry) => entry.id)).toEqual(['dup-b']);
+
+    const all = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation?limit=10` });
+    const allBody = all.json() as { entries: { id: string }[] };
+    expect(allBody.entries.map((entry) => entry.id)).toEqual(['dup-b', 'dup-a', 'zulu', 'plus-two']);
     await app.close();
   });
 });

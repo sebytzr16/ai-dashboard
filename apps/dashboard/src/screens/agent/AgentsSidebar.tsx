@@ -4,6 +4,7 @@ import type { AgentGroup, AgentInstance, AgentStatus, Quality } from '@aidash/co
 import { AGENT_STATUSES } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { maskAgentName } from '../../store/privacy';
+import { agentPseudonymIndex, buildPseudonymIndex, groupPseudonymIndex } from '../../lib/pseudonyms';
 import { isBusyStatus } from '../../store/selectors';
 import { MeasuredValue, Panel, QualityBadge, StatusChip } from '../../components/ui';
 import { navigate } from '../../app/router';
@@ -77,13 +78,14 @@ export function AgentsSidebar({ activeId }: { activeId: string }) {
   const entries = useMemo<SidebarEntry[]>(() => {
     const agents = snapshot?.agents ?? EMPTY_AGENTS;
     const groups = snapshot?.groups ?? EMPTY_GROUPS;
-    const list: SidebarEntry[] = agents.map((agent, index) => {
+    const pseudonyms = buildPseudonymIndex(snapshot);
+    const list: SidebarEntry[] = agents.map((agent) => {
       const context = contextFor(snapshot, agent.id);
       const children = agents.filter((candidate) => candidate.parentAgentId === agent.id);
       return {
         kind: 'agent',
         id: agent.id,
-        name: maskAgentName(agent.name, index, privacyMode),
+        name: maskAgentName(agent.name, agentPseudonymIndex(pseudonyms, agent.id), privacyMode),
         status: agent.status,
         contextPercent: context?.percent ?? null,
         contextQuality: context?.quality ?? null,
@@ -92,7 +94,7 @@ export function AgentsSidebar({ activeId }: { activeId: string }) {
         busyCount: children.filter((child) => isBusyStatus(child.status)).length,
       };
     });
-    for (const [index, group] of groups.entries()) {
+    for (const group of groups) {
       const members = group.agentIds.flatMap((id) => {
         const agent = agents.find((candidate) => candidate.id === id);
         return agent ? [agent] : [];
@@ -100,7 +102,7 @@ export function AgentsSidebar({ activeId }: { activeId: string }) {
       list.push({
         kind: 'group',
         id: group.id,
-        name: maskAgentName(group.name, index, privacyMode),
+        name: maskAgentName(group.name, groupPseudonymIndex(pseudonyms, group.id), privacyMode),
         status: groupStatus(members),
         contextPercent: null,
         contextQuality: null,

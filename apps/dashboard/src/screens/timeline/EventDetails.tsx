@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import type { AgentInstance, NormalizedEvent, Task } from '@aidash/contracts';
 import { EmptyState, Panel, QualityBadge, Tag, formatCompact, formatRelativeAge } from '../../components/ui';
-import { formatClock } from '../../components/ui/format';
+import { formatClock24h } from '../../lib/format';
 import { maskAgentName } from '../../store/privacy';
 import {
   CATEGORY_LABEL, CATEGORY_TONE, agentLookup, eventCategory, eventDetail, eventDotTone, eventMeta,
@@ -91,7 +91,7 @@ export function EventDetails({ event, agents, tasks, events, privacyMode }: Even
           <div>
             <dt>Time</dt>
             <dd>
-              {formatClock(event.sourceTimestamp ?? event.observedTimestamp)}
+              {formatClock24h(event.sourceTimestamp ?? event.observedTimestamp)}
               {age ? <span className="faint"> · {age} ago</span> : null}
             </dd>
           </div>

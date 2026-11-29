@@ -1,5 +1,5 @@
 import { Clock3, Filter, Pause, Play, Search } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { AgentInstance, NormalizedEvent, Project, Severity, Task } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { contextFromRollup, findRollup, isBusyStatus, workSessionRollup } from '../../store/selectors';
@@ -9,8 +9,12 @@ import {
   formatCompact, formatCurrency, formatDuration,
 } from '../../components/ui';
 import { Donut } from '../../components/charts/Donut';
-import { Histogram } from '../../components/charts/Histogram';
 import { CHART_COLORS } from '../../components/charts/palette';
+import { formatClock24h } from '../../lib/format';
+import {
+  agentPseudonymIndex, buildPseudonymIndex, projectPseudonymIndex,
+} from '../../lib/pseudonyms';
+import type { PseudonymIndex } from '../../lib/pseudonyms';
 import { EventDetails } from './EventDetails';
 import { EventRow } from './EventRow';
 import {
@@ -18,13 +22,24 @@ import {
 } from './filters';
 import type { RangeKey, TimelineFilters } from './filters';
 import { CATEGORY_LABEL, CATEGORY_TONE, EVENT_CATEGORIES, eventCategory, readQueryParam } from './helpers';
+import { MinuteChart } from './MinuteChart';
 import './timeline.css';
 
 const EMPTY_AGENTS: readonly AgentInstance[] = [];
 const EMPTY_TASKS: readonly Task[] = [];
 const EMPTY_PROJECTS: readonly Project[] = [];
-const PAGE_SIZE = 300;
+const PAGE_SIZE = 128;
 const SEVERITIES: readonly Severity[] = ['info', 'warning', 'critical'];
+
+/** One-second tick so ranges and trailing windows expire without new data. */
+function useNowMs(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
 
 function rangeMinutesFor(key: RangeKey): number | null {
   return RANGES.find((range) => range.key === key)?.minutes ?? null;
@@ -34,15 +49,14 @@ function rangeLabelFor(key: RangeKey): string {
   return RANGES.find((range) => range.key === key)?.label ?? 'Live';
 }
 
-function SidebarAgentRow({ agentId }: { agentId: string }) {
+function SidebarAgentRow({ agentId, pseudonyms }: { agentId: string; pseudonyms: PseudonymIndex }) {
   const agent = useDashboard((state) => state.snapshot?.agents.find((candidate) => candidate.id === agentId) ?? null);
-  const index = useDashboard((state) => (state.snapshot?.agents ?? EMPTY_AGENTS).findIndex((candidate) => candidate.id === agentId));
   const rollup = useDashboard((state) => findRollup(state.snapshot, 'agent', agentId));
   const privacyMode = useDashboard((state) => state.privacyMode);
 
   if (!agent) return null;
   const context = contextFromRollup(rollup);
-  const name = maskAgentName(agent.name, Math.max(index, 0), privacyMode);
+  const name = maskAgentName(agent.name, agentPseudonymIndex(pseudonyms, agent.id), privacyMode);
   const active = isBusyStatus(agent.status);
 
   return (
@@ -65,12 +79,14 @@ function TimelineSidebar() {
   const snapshot = useDashboard((state) => state.snapshot);
   const privacyMode = useDashboard((state) => state.privacyMode);
   const rollup = useDashboard(workSessionRollup);
+  const nowMs = useNowMs();
   const agents = useMemo(() => snapshot?.agents ?? EMPTY_AGENTS, [snapshot]);
   const tasks = useMemo(() => snapshot?.tasks ?? EMPTY_TASKS, [snapshot]);
+  const pseudonyms = useMemo(() => buildPseudonymIndex(snapshot), [snapshot]);
 
   const session = snapshot?.workSession ?? null;
   const startedAt = session ? Date.parse(session.startedAt) : Number.NaN;
-  const elapsed = Number.isFinite(startedAt) ? formatDuration(Date.now() - startedAt) : null;
+  const elapsed = Number.isFinite(startedAt) ? formatDuration(nowMs - startedAt) : null;
   const done = tasks.filter((task) => task.status === 'completed').length;
   const total = tasks.length;
   const cost = rollup?.cost.value ?? null;
@@ -91,7 +107,7 @@ function TimelineSidebar() {
               <span className="tl-session-value">{elapsed ?? '—'}</span>
             </div>
             <div className="xs muted">
-              Started {Number.isFinite(startedAt) ? new Date(startedAt).toLocaleTimeString() : '—'}
+              Started {Number.isFinite(startedAt) ? formatClock24h(session.startedAt) : '—'}
             </div>
           </div>
         ) : (
@@ -104,7 +120,7 @@ function TimelineSidebar() {
           <p className="muted small">No agents detected yet.</p>
         ) : (
           <ul className="tl-side-agent-list">
-            {agents.map((agent) => <SidebarAgentRow key={agent.id} agentId={agent.id} />)}
+            {agents.map((agent) => <SidebarAgentRow key={agent.id} agentId={agent.id} pseudonyms={pseudonyms} />)}
           </ul>
         )}
         <p className="xs faint tl-side-note">
@@ -114,7 +130,7 @@ function TimelineSidebar() {
 
       <div className="tl-overview" aria-label="System overview">
         <StatTile
-          label="Tokens today"
+          label="Session tokens"
           value={(
             <MeasuredValue
               value={rollup?.totalTokens.value}
@@ -159,9 +175,11 @@ export function Timeline() {
   const snapshot = useDashboard((state) => state.snapshot);
   const events = useDashboard((state) => state.events);
   const privacyMode = useDashboard((state) => state.privacyMode);
+  const nowMs = useNowMs();
 
   const agents = useMemo(() => snapshot?.agents ?? EMPTY_AGENTS, [snapshot]);
   const projects = useMemo(() => snapshot?.projects ?? EMPTY_PROJECTS, [snapshot]);
+  const pseudonyms = useMemo(() => buildPseudonymIndex(snapshot), [snapshot]);
   const tools = useMemo(() => collectTools(events), [events]);
 
   const [range, setRange] = useState<RangeKey>('live');
@@ -171,13 +189,13 @@ export function Timeline() {
   const [pageSize, setPageSize] = useState(PAGE_SIZE);
 
   const rows = useMemo(
-    () => buildTimelineRows(events, agents, filters, rangeMinutesFor(range), Date.now()),
-    [events, agents, filters, range],
+    () => buildTimelineRows(events, agents, filters, rangeMinutesFor(range), nowMs),
+    [events, agents, filters, range, nowMs],
   );
   const split = useMemo(() => splitByPause(rows, pausedSequence), [rows, pausedSequence]);
   const histogram = useMemo(
-    () => eventsPerMinute(split.visible, rangeMinutesFor(range), Date.now()),
-    [split.visible, range],
+    () => eventsPerMinute(split.visible, rangeMinutesFor(range), nowMs),
+    [split.visible, range, nowMs],
   );
   const selected = useMemo(
     () => events.find((event) => event.eventId === selectedId) ?? null,
@@ -217,6 +235,7 @@ export function Timeline() {
 
   const visible = split.visible.slice(0, pageSize);
   const canLoadOlder = split.visible.length > pageSize;
+  const histogramWindow = rangeMinutesFor(range) ?? 15;
   const noEvents = rows.length === 0;
   const paused = pausedSequence !== null;
   const filtered = filters.agentId !== ALL || filters.category !== ALL || filters.tool !== ALL ||
@@ -291,9 +310,9 @@ export function Timeline() {
             onChange={(event) => update({ agentId: event.target.value })}
           >
             <option value={ALL}>All agents</option>
-            {agents.map((agent, index) => (
+            {agents.map((agent) => (
               <option key={agent.id} value={agent.id}>
-                {maskAgentName(agent.name, index, privacyMode)}
+                {maskAgentName(agent.name, agentPseudonymIndex(pseudonyms, agent.id), privacyMode)}
               </option>
             ))}
           </select>
@@ -336,9 +355,9 @@ export function Timeline() {
             onChange={(event) => update({ projectId: event.target.value })}
           >
             <option value={ALL}>All projects</option>
-            {projects.map((project, index) => (
+            {projects.map((project) => (
               <option key={project.id} value={project.id}>
-                {maskProjectName(project.name, index, privacyMode)}
+                {maskProjectName(project.name, projectPseudonymIndex(pseudonyms, project.id), privacyMode)}
               </option>
             ))}
           </select>
@@ -422,24 +441,24 @@ export function Timeline() {
 
           <Panel
             title="Events per minute"
-            subtitle={`${rangeLabelFor(range)} window`}
+            subtitle={`Observed minutes · ${histogramWindow}m range`}
             badge={(
               <>
-                <Tag tone="cyan">{`peak ${histogram.peak}/min`}</Tag>
+                <Tag tone="cyan">{histogram.peak > 0 ? `peak ${histogram.peak}/min` : 'No data'}</Tag>
                 <QualityBadge quality="derived" />
               </>
             )}
             className="tl-histogram"
           >
-            <Histogram
+            <MinuteChart
               values={histogram.values}
-              label={`Events per minute, ${rangeLabelFor(range)} window`}
-              buckets={Math.min(10, Math.max(4, histogram.values.length))}
+              label={`Events per minute, peak ${histogram.peak}, ${histogramWindow} minute range`}
               height={92}
               tone="cyan"
             />
             <p className="xs muted">
-              Distribution of per-minute counts across the visible range. Missing minutes count as zero activity.
+              Bars cover the observed span only. Minutes with no recorded event inside it are gaps, not
+              "no activity"; unobserved minutes outside the span are not plotted.
             </p>
           </Panel>
         </div>

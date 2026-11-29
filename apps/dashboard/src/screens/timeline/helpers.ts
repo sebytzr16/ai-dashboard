@@ -1,6 +1,7 @@
 import { EVENT_FEED_CLASS } from '@aidash/contracts';
 import type { AgentInstance, EventType, NormalizedEvent } from '@aidash/contracts';
-import { formatClock, formatDuration, formatNumber } from '../../components/ui/format';
+import { formatDuration, formatNumber } from '../../components/ui/format';
+import { formatClock24h } from '../../lib/format';
 import { maskAgentName } from '../../store/privacy';
 
 export type EventCategory = 'task' | 'progress' | 'review' | 'code' | 'alert' | 'tool' | 'git' | 'health';
@@ -70,7 +71,7 @@ export function isFeedEvent(event: NormalizedEvent): boolean {
 }
 
 export function eventTime(event: NormalizedEvent): string {
-  return formatClock(event.sourceTimestamp ?? event.observedTimestamp);
+  return formatClock24h(event.sourceTimestamp ?? event.observedTimestamp);
 }
 
 export function eventTimeMs(event: NormalizedEvent): number {

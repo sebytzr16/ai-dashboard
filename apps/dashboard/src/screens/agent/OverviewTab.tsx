@@ -1,8 +1,10 @@
 import { Bot, Users } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { AgentGroup, AgentInstance } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { maskAgentName } from '../../store/privacy';
+import { agentPseudonymIndex, buildPseudonymIndex, groupPseudonymIndex } from '../../lib/pseudonyms';
+import type { PseudonymIndex } from '../../lib/pseudonyms';
 import { isBusyStatus } from '../../store/selectors';
 import {
   MeasuredValue, Panel, QualityBadge, StatusChip, Tag, formatCompact,
@@ -18,6 +20,15 @@ import {
 } from './helpers';
 
 const EMPTY_AGENTS: readonly AgentInstance[] = [];
+
+function useNowMs(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
 
 function AgentMiniRow({ agent, index }: { agent: AgentInstance; index: number }) {
   const series = useDashboard((state) => state.series);
@@ -47,7 +58,11 @@ function AgentMiniRow({ agent, index }: { agent: AgentInstance; index: number })
   );
 }
 
-function ChildAgentList({ title, agents }: { title: string; agents: readonly AgentInstance[] }) {
+function ChildAgentList({ title, agents, pseudonyms }: {
+  title: string;
+  agents: readonly AgentInstance[];
+  pseudonyms: PseudonymIndex;
+}) {
   if (agents.length === 0) return null;
   const busy = agents.filter((agent) => isBusyStatus(agent.status)).length;
   return (
@@ -58,7 +73,9 @@ function ChildAgentList({ title, agents }: { title: string; agents: readonly Age
       className="dr-card"
     >
       <ul className="dr-mini-list">
-        {agents.map((agent, index) => <AgentMiniRow key={agent.id} agent={agent} index={index} />)}
+        {agents.map((agent) => (
+          <AgentMiniRow key={agent.id} agent={agent} index={agentPseudonymIndex(pseudonyms, agent.id)} />
+        ))}
       </ul>
     </Panel>
   );
@@ -68,11 +85,12 @@ function ActivityChart({ agentId }: { agentId: string }) {
   const series = useDashboard((state) => state.series);
   const [metric, setMetric] = useState(ACTIVITY_METRICS[0]?.id ?? 'tokensPerSecond');
   const selected = ACTIVITY_METRICS.find((option) => option.id === metric) ?? ACTIVITY_METRICS[0];
+  const nowMs = useNowMs();
 
   const points = useMemo(() => {
-    const cutoff = Date.now() - 30 * 60_000;
+    const cutoff = nowMs - 30 * 60_000;
     return seriesFor(series, agentId, metric).filter((point) => point.t >= cutoff);
-  }, [series, agentId, metric]);
+  }, [series, agentId, metric, nowMs]);
 
   return (
     <Panel
@@ -116,7 +134,10 @@ export function OverviewTab({ agent, group, members }: {
   group: AgentGroup | null;
   members: readonly AgentInstance[];
 }) {
-  const agents = useDashboard((state) => state.snapshot?.agents ?? EMPTY_AGENTS);
+  const snapshot = useDashboard((state) => state.snapshot);
+  const privacyMode = useDashboard((state) => state.privacyMode);
+  const agents = snapshot?.agents ?? EMPTY_AGENTS;
+  const pseudonyms = useMemo(() => buildPseudonymIndex(snapshot), [snapshot]);
 
   if (group) {
     const busy = members.filter((member) => isBusyStatus(member.status)).length;
@@ -128,11 +149,13 @@ export function OverviewTab({ agent, group, members }: {
             <span className="xs muted">{`${busy} active · ${members.length - busy} idle or otherwise`}</span>
             <div className="row">
               <Tag tone={busy > 0 ? 'mint' : 'neutral'}>{busy > 0 ? 'Working' : 'Idle'}</Tag>
-              <Tag tone="neutral">{group.name}</Tag>
+              <Tag tone="neutral">
+                {maskAgentName(group.name, groupPseudonymIndex(pseudonyms, group.id), privacyMode)}
+              </Tag>
             </div>
           </div>
         </Panel>
-        <ChildAgentList title="Subagents" agents={members} />
+        <ChildAgentList title="Subagents" agents={members} pseudonyms={pseudonyms} />
         <Panel title="Group metrics" className="dr-card">
           <p className="small muted">
             Group totals are shown when the host reports a group rollup. Per-agent values stay authoritative
@@ -162,7 +185,7 @@ export function OverviewTab({ agent, group, members }: {
         <WorktreeCard agent={agent} />
       </div>
       <ResourcesCard agentId={agent.id} />
-      <ChildAgentList title="Child agents" agents={children} />
+      <ChildAgentList title="Child agents" agents={children} pseudonyms={pseudonyms} />
       <ToolLog agentId={agent.id} limit={5} title="Live Logs" />
       <RecentEvents agentId={agent.id} />
     </div>

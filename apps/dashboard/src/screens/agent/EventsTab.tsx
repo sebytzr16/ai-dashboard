@@ -4,7 +4,7 @@ import type { AgentInstance, NormalizedEvent } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { maskAgentName } from '../../store/privacy';
 import { EmptyState, Panel, Tag } from '../../components/ui';
-import { formatClock } from '../../components/ui/format';
+import { formatClock24h } from '../../lib/format';
 import {
   CATEGORY_LABEL, CATEGORY_TONE, eventCategory, eventDetail, eventTitle, isFeedEvent, navigateWithQuery,
 } from '../timeline/helpers';
@@ -42,7 +42,7 @@ function EventLines({ agentId, events, agents, privacyMode }: {
         const detail = eventDetail(event);
         return (
           <li key={event.eventId} className="dr-event-row">
-            <span className="dr-event-time tabular">{formatClock(event.sourceTimestamp ?? event.observedTimestamp)}</span>
+            <span className="dr-event-time tabular">{formatClock24h(event.sourceTimestamp ?? event.observedTimestamp)}</span>
             <Tag tone={CATEGORY_TONE[category]}>{CATEGORY_LABEL[category]}</Tag>
             <span className="dr-event-text">
               <span className="dr-event-title">{eventTitle(event, name)}</span>
