@@ -8,9 +8,7 @@ const DEFAULT_READ_LIMIT = 120;
 const MAX_AGENTS = 256;
 /** Sample budget per read, leaving headroom under the projection's 512-sample cap. */
 const SAMPLE_BUDGET = 460;
-/** Agent series carry tokens per one-second bucket; overview sparklines read this name. */
-const AGENT_METRIC = 'tokensPerSecond';
-/** WorkSession series keep both the running token total and the aggregate rate. */
+/** Agent and WorkSession series keep both the per-bucket tokens and the aggregate rate. */
 const SESSION_KINDS: readonly { metric: string; unit: 'tokens' | 'tokens/s'; note: string }[] = [
   {
     metric: 'totalTokens',
@@ -96,7 +94,11 @@ export class MetricAggregator {
     const payload = event.payload as UsagePayload;
     const series = this.seriesFor(agentId, event.workSessionId, event.source);
 
-    const baselineKey = payload.usageKey ?? `${event.source.integrationId}:${event.source.connectionId}:${payload.model ?? ''}`;
+    // A resumed/compacted source session restarts its cumulative counter; the epoch keeps
+    // the new counter from being compared against the previous session's high-water mark.
+    const counterEpoch = payload.counterEpoch ?? '0';
+    const usageKey = payload.usageKey ?? `${event.source.integrationId}:${event.source.connectionId}:${payload.model ?? ''}`;
+    const baselineKey = `${usageKey}:${counterEpoch}`;
     const total = usageTotal(payload);
     const previous = series.baselines.get(baselineKey);
     let delta = 0;
@@ -137,31 +139,44 @@ export class MetricAggregator {
     const agents = [...this.agents.values()];
     const sessionBuckets = new Map<string, Map<number, Bucket>>();
     const sessionCosts = new Map<string, { amount: number; source: EventSource }>();
-    const budget = this.readBudget(agents.length);
+    // Each agent keeps a fair share of buckets; nothing is trimmed by a global front slice.
+    const perAgent = this.agentBucketLimit(agents.length);
 
     // Per-agent series first so every agent in a group gets a trend, then session rollups.
     for (const series of agents) {
-      const recent = series.buckets.slice(-budget.perAgent);
+      const recent = perAgent > 0 ? series.buckets.slice(-perAgent) : [];
       for (const bucket of recent) {
         const periodStart = isoFromSecond(bucket.second);
         const periodEnd = isoFromSecond(bucket.second + 1);
-        samples.push({
-          workSessionId: series.workSessionId,
-          agentId: series.agentId,
-          metric: AGENT_METRIC,
-          scope: { kind: 'agent', id: series.agentId },
-          source: bucket.source,
-          measurement: {
-            value: bucket.tokens,
-            quality: bucket.quality,
-            asOf: periodEnd,
-            note: 'derived: tokens per one-second bucket',
-          },
-          unit: 'tokens/s',
-          periodStart,
-          periodEnd,
-          mode: 'delta',
-        });
+        for (const kind of SESSION_KINDS) {
+          samples.push({
+            workSessionId: series.workSessionId,
+            agentId: series.agentId,
+            metric: kind.metric,
+            scope: { kind: 'agent', id: series.agentId },
+            source: bucket.source,
+            measurement: {
+              value: bucket.tokens,
+              quality: bucket.quality,
+              asOf: periodEnd,
+              note: kind.metric === 'totalTokens'
+                ? 'delta tokens observed in one second bucket'
+                : 'derived: tokens per one-second bucket',
+            },
+            unit: kind.unit,
+            periodStart,
+            periodEnd,
+            mode: 'delta',
+          });
+        }
+      }
+
+      // Fold the newest buckets into the WorkSession series; older ones can never be
+      // published because the per-session limit is capped by `readLimit` too.
+      const sessionSource = series.buckets.length > this.readLimit
+        ? series.buckets.slice(-this.readLimit)
+        : series.buckets;
+      for (const bucket of sessionSource) {
         const perSession = sessionBuckets.get(series.workSessionId) ?? new Map<number, Bucket>();
         const existing = perSession.get(bucket.second);
         if (existing) {
@@ -174,7 +189,7 @@ export class MetricAggregator {
       }
 
       const estimated = this.estimatedCost(series);
-      if (estimated !== null) {
+      if (estimated !== null && samples.length < SAMPLE_BUDGET) {
         samples.push(this.costSample(series.workSessionId, { kind: 'agent', id: series.agentId }, estimated, series.source, now));
         const entry = sessionCosts.get(series.workSessionId);
         if (entry) entry.amount += estimated;
@@ -182,16 +197,23 @@ export class MetricAggregator {
       }
     }
 
+    const sessionCount = sessionBuckets.size;
+    const remaining = Math.max(0, SAMPLE_BUDGET - samples.length);
+    // Keep room for one WorkSession cost sample per session before the trend share.
+    const sessionTrendBudget = Math.max(0, remaining - sessionCount);
+    const perSession = this.sessionBucketLimit(sessionTrendBudget, sessionCount);
     for (const [workSessionId, buckets] of sessionBuckets) {
+      if (perSession <= 0) break;
       const source = agents.find((series) => series.workSessionId === workSessionId)?.source;
       if (!source) continue;
       const ordered = [...buckets.values()]
         .sort((left, right) => left.second - right.second)
-        .slice(-budget.sessionBuckets);
+        .slice(-perSession);
       for (const bucket of ordered) {
         const periodStart = isoFromSecond(bucket.second);
         const periodEnd = isoFromSecond(bucket.second + 1);
         for (const kind of SESSION_KINDS) {
+          if (samples.length >= SAMPLE_BUDGET) break;
           samples.push({
             workSessionId,
             metric: kind.metric,
@@ -212,6 +234,7 @@ export class MetricAggregator {
       }
     }
     for (const [workSessionId, entry] of sessionCosts) {
+      if (samples.length >= SAMPLE_BUDGET) break;
       samples.push(this.costSample(
         workSessionId,
         { kind: 'workSession', id: workSessionId },
@@ -220,21 +243,32 @@ export class MetricAggregator {
         now,
       ));
     }
-    if (samples.length > SAMPLE_BUDGET) return { rollups: [], samples: samples.slice(-SAMPLE_BUDGET) };
     return { rollups: [], samples };
   }
 
   /**
-   * Splits the sample budget so every agent keeps a usable trend. Agents get a
-   * fair share first and the rest of the budget feeds the WorkSession series.
+   * Buckets per agent. Two cost samples per agent are reserved (one agent cost and
+   * one possible WorkSession cost), so priced agents and per-session totals never
+   * push the read over budget and cut the first agents' whole series.
    */
-  private readBudget(agentCount: number): { perAgent: number; sessionBuckets: number } {
+  private agentBucketLimit(agentCount: number): number {
     const count = Math.max(1, agentCount);
-    const resourceSamples = count + 1; // one cost sample per agent plus the session total
-    const perAgent = Math.max(1, Math.min(this.readLimit, Math.floor((SAMPLE_BUDGET * 0.55) / count)));
-    const sessionBudget = SAMPLE_BUDGET - perAgent * count - resourceSamples;
-    const sessionBuckets = Math.max(1, Math.min(this.readLimit, Math.floor(sessionBudget / SESSION_KINDS.length)));
-    return { perAgent, sessionBuckets };
+    const resourceSamples = count * 2;
+    const trendBudget = Math.max(0, SAMPLE_BUDGET - resourceSamples);
+    const samplesPerBucket = count * SESSION_KINDS.length;
+    let perAgent = Math.floor((trendBudget * 0.55) / samplesPerBucket);
+    // A single bucket each may still fit even when the 55 % share rounds down to zero.
+    if (perAgent === 0 && trendBudget >= samplesPerBucket) perAgent = 1;
+    return Math.min(this.readLimit, perAgent);
+  }
+
+  /** Buckets per WorkSession, sharing the budget left after agent samples and costs. */
+  private sessionBucketLimit(budget: number, sessionCount: number): number {
+    if (sessionCount <= 0) return 0;
+    const samplesPerBucket = sessionCount * SESSION_KINDS.length;
+    let perSession = Math.floor(budget / samplesPerBucket);
+    if (perSession === 0 && budget >= samplesPerBucket) perSession = 1;
+    return Math.min(this.readLimit, perSession);
   }
 
   private costSample(

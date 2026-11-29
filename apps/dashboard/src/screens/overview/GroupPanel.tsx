@@ -62,9 +62,11 @@ export const GroupPanel = memo(function GroupPanel({ groupId }: { groupId: strin
   const series = useDashboard((state) => state.series);
   const [expanded, setExpanded] = useState(false);
 
+  // Streamed events replace the snapshot wrapper but leave rollups/groups/agents
+  // untouched, so memoize on those identities instead of the wrapper.
   const aggregate = useMemo(
     () => groupAggregate({ snapshot, series }, groupId),
-    [snapshot, series, groupId],
+    [snapshot?.rollups, snapshot?.groups, snapshot?.agents, series, groupId],
   );
 
   const activeCount = useDashboard((state) => {

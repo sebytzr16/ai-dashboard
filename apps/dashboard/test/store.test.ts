@@ -5,7 +5,9 @@ import type {
 import { useDashboard } from '../src/store';
 import { maskAgentName, maskPath, maskProjectName, maskWorktreeLabel, PRIVACY_PLACEHOLDER } from '../src/store/privacy';
 import { pointsFromSamples } from '../src/store/metrics';
-import { resolvePanels, selectGroupAggregate, selectWorkSessionCost } from '../src/store/selectors';
+import {
+  resolvePanels, selectGroupAggregate, selectWorkSessionCost, selectWorkSessionCostSample,
+} from '../src/store/selectors';
 
 const WORK_SESSION = {
   id: 'ws1',
@@ -118,11 +120,16 @@ function measured<T>(value: T | null, quality: Quality = 'exact'): Measured<T> {
   return { value, quality };
 }
 
-function agentRollup(
-  id: string,
-  totals: { tokens?: number | null; quality?: Quality; rate?: number | null; context?: { used: number; max: number } },
-): MetricRollup {
+interface RollupTotals {
+  tokens?: number | null;
+  quality?: Quality;
+  rate?: number | null;
+  context?: { used: number; max: number; quality?: Quality };
+}
+
+function agentRollup(id: string, totals: RollupTotals): MetricRollup {
   const unavailable = measured<number>(null, 'unavailable');
+  const contextQuality = totals.context?.quality ?? 'exact';
   return {
     scope: { kind: 'agent', id },
     inputTokens: unavailable,
@@ -134,8 +141,8 @@ function agentRollup(
     tokensPerSecond: measured(totals.rate ?? null, totals.rate === null ? 'unavailable' : 'derived'),
     firstTokenLatencyMs: unavailable,
     responseDurationMs: unavailable,
-    contextUsedTokens: measured(totals.context?.used ?? null, totals.context ? 'exact' : 'unavailable'),
-    contextMaxTokens: measured(totals.context?.max ?? null, totals.context ? 'exact' : 'unavailable'),
+    contextUsedTokens: measured(totals.context?.used ?? null, totals.context ? contextQuality : 'unavailable'),
+    contextMaxTokens: measured(totals.context?.max ?? null, totals.context ? contextQuality : 'unavailable'),
     quotaUsedPercent: unavailable,
     cost: measured<{ amount: number; currency: string }>(null, 'unavailable'),
     requests: unavailable,
@@ -143,6 +150,10 @@ function agentRollup(
     retries: unavailable,
     activeAgents: measured(0, 'derived'),
   };
+}
+
+function groupRollup(id: string, totals: RollupTotals): MetricRollup {
+  return { ...agentRollup(id, totals), scope: { kind: 'group', id } };
 }
 
 function costSample(amount: number, seconds: number, scope: MetricSample['scope'] = { kind: 'workSession', id: 'ws1' }): MetricSample {
@@ -308,12 +319,21 @@ describe('panel resolution', () => {
     ]);
   });
 
-  it('keeps configured targets when the snapshot has none', () => {
-    const snapshot = makeSnapshot();
+  it('discards configured targets from a dead WorkSession and falls back to auto-assignment', () => {
+    const snapshot = makeSnapshot({ agents: [agent('live', 'active')] });
     const panels = resolvePanels(snapshot, [
-      { id: 'panel:1', slot: 2, target: { kind: 'agent', id: 'a9' } },
+      { id: 'panel:1', slot: 1, target: { kind: 'agent', id: 'gone' } },
     ]);
-    expect(panels[1]?.target).toEqual({ kind: 'agent', id: 'a9' });
+    expect(panels[0]?.target).toEqual({ kind: 'agent', id: 'live' });
+    expect(panels[0]?.panelId).toBe('auto-1');
+  });
+
+  it('keeps a configured target that still exists in the snapshot', () => {
+    const snapshot = makeSnapshot({ agents: [agent('a1', 'active'), agent('a2', 'idle')] });
+    const panels = resolvePanels(snapshot, [
+      { id: 'panel:2', slot: 2, target: { kind: 'agent', id: 'a2' } },
+    ]);
+    expect(panels[1]?.target).toEqual({ kind: 'agent', id: 'a2' });
     expect(panels[0]?.target).toBeNull();
   });
 });
@@ -340,20 +360,90 @@ describe('group aggregates', () => {
     return useDashboard.getState();
   }
 
-  it('sums member totals and current rates instead of reporting nothing', () => {
+  it('reports unavailable when any member total or rate is unknown instead of treating it as zero', () => {
     const aggregate = selectGroupAggregate(storeWithMembers(), 'group:lead');
-    expect(aggregate.totalTokens.value).toBe(3000);
-    expect(aggregate.totalTokens.quality).toBe('derived');
-    // Latest series points (7 + 11) win over older values.
-    expect(aggregate.tokensPerSecond.value).toBe(18);
-    expect(aggregate.tokensPerSecond.quality).toBe('derived');
+    // w3 is silent: the two known members must not be published as the whole group.
+    expect(aggregate.totalTokens).toEqual({ value: null, quality: 'unavailable' });
+    expect(aggregate.tokensPerSecond).toEqual({ value: null, quality: 'unavailable' });
   });
 
-  it('averages context over members with a known capacity', () => {
+  it('sums member totals and rates and takes the worst member quality', () => {
+    const agents = [agent('w1', 'active', 'lead'), agent('w2', 'active', 'lead')];
+    const groups: AgentGroup[] = [
+      { id: 'group:lead', name: 'Lead team', agentIds: ['w1', 'w2'], runtimeSessionIds: [] },
+    ];
+    useDashboard.getState().applySnapshot(makeSnapshot({
+      agents,
+      groups,
+      rollups: [
+        agentRollup('w1', { tokens: 1000, quality: 'exact', rate: 5 }),
+        agentRollup('w2', { tokens: 2000, quality: 'estimated', rate: 9 }),
+      ],
+    }));
+    const aggregate = selectGroupAggregate(useDashboard.getState(), 'group:lead');
+    // exact + estimated is estimated (rank 2), not derived (rank 1).
+    expect(aggregate.totalTokens).toEqual({ value: 3000, quality: 'estimated' });
+    expect(aggregate.tokensPerSecond).toEqual({ value: 14, quality: 'derived' });
+  });
+
+  it('averages context over members with a known capacity and keeps the worst quality', () => {
     const aggregate = selectGroupAggregate(storeWithMembers(), 'group:lead');
     expect(aggregate.context?.used).toBe(110_000);
     expect(aggregate.context?.max).toBe(200_000);
     expect(aggregate.context?.percent).toBeCloseTo(55, 5);
+    expect(aggregate.context?.quality).toBe('exact');
+  });
+
+  it('takes the worst member context quality instead of hard-coding derived', () => {
+    const agents = [agent('w1', 'active', 'lead'), agent('w2', 'active', 'lead')];
+    const groups: AgentGroup[] = [
+      { id: 'group:lead', name: 'Lead team', agentIds: ['w1', 'w2'], runtimeSessionIds: [] },
+    ];
+    useDashboard.getState().applySnapshot(makeSnapshot({
+      agents,
+      groups,
+      rollups: [
+        agentRollup('w1', { tokens: 10, rate: 1, context: { used: 100_000, max: 200_000, quality: 'exact' } }),
+        agentRollup('w2', { tokens: 10, rate: 1, context: { used: 120_000, max: 200_000, quality: 'estimated' } }),
+      ],
+    }));
+    const aggregate = selectGroupAggregate(useDashboard.getState(), 'group:lead');
+    expect(aggregate.context?.quality).toBe('estimated');
+  });
+
+  it('prefers the host group rollup so inclusive ancestors are not counted twice', () => {
+    const agents = [agent('parent', 'active'), agent('child', 'active', 'parent')];
+    const groups: AgentGroup[] = [
+      { id: 'group:parent', name: 'Parent team', agentIds: ['parent', 'child'], runtimeSessionIds: [] },
+    ];
+    useDashboard.getState().applySnapshot(makeSnapshot({
+      agents,
+      groups,
+      rollups: [
+        agentRollup('parent', { tokens: 1000, quality: 'exact', rate: 5 }),
+        agentRollup('child', { tokens: 400, quality: 'exact', rate: 2 }),
+        groupRollup('group:parent', { tokens: 1000, quality: 'exact', rate: 7 }),
+      ],
+    }));
+    const aggregate = selectGroupAggregate(useDashboard.getState(), 'group:parent');
+    expect(aggregate.totalTokens).toEqual({ value: 1000, quality: 'exact' });
+  });
+
+  it('indexes rollups once instead of scanning the array for every member', () => {
+    const agents = [agent('w1', 'active', 'lead'), agent('w2', 'active', 'lead')];
+    const groups: AgentGroup[] = [
+      { id: 'group:lead', name: 'Lead team', agentIds: ['w1', 'w2'], runtimeSessionIds: [] },
+    ];
+    const rollups = [
+      agentRollup('w1', { tokens: 1000, quality: 'exact', rate: 5 }),
+      agentRollup('w2', { tokens: 2000, quality: 'exact', rate: 9 }),
+    ];
+    Object.defineProperty(rollups, 'find', {
+      value: () => { throw new Error('linear rollup scan'); },
+    });
+    useDashboard.getState().applySnapshot(makeSnapshot({ agents, groups, rollups }));
+    const aggregate = selectGroupAggregate(useDashboard.getState(), 'group:lead');
+    expect(aggregate.totalTokens.value).toBe(3000);
   });
 
   it('reports exact group tokens only when every member is exact', () => {
@@ -418,5 +508,21 @@ describe('estimated cost', () => {
       ],
     }));
     expect(selectWorkSessionCost(useDashboard.getState())).toBeNull();
+  });
+
+  it('scans cost samples once per samples array identity', () => {
+    const samples = [costSample(1.25, 1), costSample(2.46, 5)];
+    const iterate = samples[Symbol.iterator].bind(samples);
+    let scans = 0;
+    Object.defineProperty(samples, Symbol.iterator, {
+      value: () => {
+        scans += 1;
+        return iterate();
+      },
+    });
+    const state = { ...useDashboard.getState(), snapshot: makeSnapshot(), samples };
+    expect(selectWorkSessionCostSample(state)?.measurement.value).toBe(2.46);
+    expect(selectWorkSessionCostSample(state)?.measurement.value).toBe(2.46);
+    expect(scans).toBe(1);
   });
 });
