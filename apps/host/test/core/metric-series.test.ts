@@ -1,0 +1,122 @@
+import { describe, expect, it } from 'vitest';
+import { MetricAggregator } from '../../src/metrics/MetricAggregator.js';
+import { DEMO_PRICE_TABLE } from '../../src/metrics/demoPrices.js';
+import { normalizedEvent, resetIds, usagePayload } from './helpers.js';
+
+const BASE = Date.parse('2026-11-28T00:00:00.000Z');
+const DEFAULT_WS = 'ws:series';
+
+interface UsageOptions {
+  agentId: string;
+  sequence: number;
+  workSessionId?: string;
+  offsetMs?: number;
+  mode?: 'cumulative' | 'delta';
+  usageKey?: string;
+  counterEpoch?: string;
+  input?: number;
+  output?: number;
+  model?: string | null;
+}
+
+function usage(options: UsageOptions) {
+  return normalizedEvent('metric.usage', usagePayload(options.mode ?? 'cumulative', {
+    ...(options.usageKey ? { usageKey: options.usageKey } : {}),
+    ...(options.counterEpoch ? { counterEpoch: options.counterEpoch } : {}),
+    inputTokens: options.input ?? 0,
+    outputTokens: options.output ?? 0,
+    ...(options.model ? { model: options.model } : {}),
+  }), {
+    agentId: options.agentId,
+    hostSequence: options.sequence,
+    workSessionId: options.workSessionId ?? DEFAULT_WS,
+    observedTimestamp: new Date(BASE + (options.offsetMs ?? 0)).toISOString(),
+  });
+}
+
+function values(
+  samples: ReturnType<MetricAggregator['read']>['samples'],
+  metric: string,
+  agentId: string,
+): (number | null)[] {
+  return samples
+    .filter((sample) => sample.metric === metric && sample.scope.kind === 'agent' && sample.scope.id === agentId)
+    .map((sample) => sample.measurement.value);
+}
+
+describe('per-agent series', () => {
+  it('publishes both totalTokens and tokensPerSecond so the workflow change indicator has data', () => {
+    resetIds();
+    const aggregator = new MetricAggregator();
+    aggregator.apply(usage({ agentId: 'a1', sequence: 1, offsetMs: 0, mode: 'delta', input: 10 }));
+    aggregator.apply(usage({ agentId: 'a1', sequence: 2, offsetMs: 1000, mode: 'delta', input: 20 }));
+    // A later bucket closes the previous one; the newest bucket stays pending.
+    aggregator.apply(usage({ agentId: 'a1', sequence: 3, offsetMs: 2000, mode: 'delta', input: 30 }));
+
+    const { samples } = aggregator.read();
+    expect(values(samples, 'totalTokens', 'a1')).toEqual([10, 20]);
+    expect(values(samples, 'tokensPerSecond', 'a1')).toEqual([10, 20]);
+  });
+});
+
+describe('counter epochs', () => {
+  it('counts a resumed cumulative counter from zero and keeps the lifetime cost', () => {
+    resetIds();
+    const aggregator = new MetricAggregator();
+    const price = DEMO_PRICE_TABLE['deepseek-v4.1-flash']!;
+    aggregator.apply(usage({
+      agentId: 'a1', sequence: 1, offsetMs: 0, usageKey: 'a1:usage', counterEpoch: 'e1',
+      input: 1000, model: 'deepseek-v4.1-flash',
+    }));
+    // A resumed/compacted session restarts the cumulative counter below the old high-water mark.
+    aggregator.apply(usage({
+      agentId: 'a1', sequence: 2, offsetMs: 1000, usageKey: 'a1:usage', counterEpoch: 'e2',
+      input: 200, model: 'deepseek-v4.1-flash',
+    }));
+    // A later observation closes the restarted bucket; the newest one stays pending.
+    aggregator.apply(usage({
+      agentId: 'a1', sequence: 3, offsetMs: 2000, usageKey: 'a1:usage', counterEpoch: 'e2',
+      input: 500, model: 'deepseek-v4.1-flash',
+    }));
+
+    const { samples } = aggregator.read();
+    expect(values(samples, 'totalTokens', 'a1')).toEqual([1000, 200]);
+    const cost = samples.find((sample) =>
+      sample.metric === 'cost' && sample.scope.kind === 'agent' && sample.scope.id === 'a1');
+    // Lifetime cost keeps the old epoch plus the restarted one instead of dropping backwards.
+    expect(cost?.measurement.value).toBeCloseTo((1500 * price.inputPerMillion) / 1_000_000, 8);
+  });
+});
+
+describe('sample budget', () => {
+  it('keeps the first agents trending when many WorkSessions would overflow the budget', () => {
+    resetIds();
+    const aggregator = new MetricAggregator();
+    const agentCount = 100;
+    let sequence = 0;
+    for (let second = 0; second < 20; second++) {
+      for (let index = 0; index < agentCount; index++) {
+        aggregator.apply(usage({
+          agentId: `agent-${index}`,
+          workSessionId: `ws:${index}`,
+          sequence: ++sequence,
+          offsetMs: second * 1000,
+          mode: 'delta',
+          usageKey: `usage:${index}`,
+          counterEpoch: 'e1',
+          input: 10,
+          output: 10,
+          model: 'deepseek-v4.1-flash',
+        }));
+      }
+    }
+
+    const { samples } = aggregator.read();
+    expect(samples.length).toBeLessThanOrEqual(460);
+    // The old front slice removed the first agents' entire series when session samples overflowed.
+    for (const metric of ['tokensPerSecond', 'totalTokens']) {
+      expect(samples.some((sample) =>
+        sample.metric === metric && sample.scope.kind === 'agent' && sample.scope.id === 'agent-0')).toBe(true);
+    }
+  });
+});

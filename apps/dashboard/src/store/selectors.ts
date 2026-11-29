@@ -14,6 +14,14 @@ const QUALITY_RANK: Readonly<Record<Quality, number>> = {
   exact: 0, derived: 1, estimated: 2, stale: 3, unavailable: 4,
 };
 
+/** Worst measured quality wins: a group is only as trustworthy as its weakest member. */
+function worstQuality(left: Quality, right: Quality): Quality {
+  return QUALITY_RANK[left] >= QUALITY_RANK[right] ? left : right;
+}
+
+/** Latest cost sample per WorkSession, cached by the samples array identity. */
+const costSampleCache = new WeakMap<readonly MetricSample[], Map<string, MetricSample | null>>();
+
 export interface ResolvedPanel {
   slot: 1 | 2 | 3 | 4;
   panelId: Id;
@@ -32,7 +40,7 @@ export interface MetricSummary {
   quality: Quality;
 }
 
-/** Member-derived totals for a group panel: sums over agents, never the group rollup alone. */
+/** Member-derived totals for a group panel: host group rollup when present, else member sums. */
 export interface GroupAggregate {
   totalTokens: MetricSummary;
   tokensPerSecond: MetricSummary;
@@ -142,6 +150,14 @@ function lastSeriesValue(points: readonly MetricPoint[]): number | null {
  */
 export function selectWorkSessionCostSample(state: DashboardStore): MetricSample | null {
   const workSessionId = state.snapshot?.workSession?.id ?? null;
+  const cacheKey = workSessionId ?? '';
+  let bySession = costSampleCache.get(state.samples);
+  if (!bySession) {
+    bySession = new Map();
+    costSampleCache.set(state.samples, bySession);
+  } else if (bySession.has(cacheKey)) {
+    return bySession.get(cacheKey) ?? null;
+  }
   let best: MetricSample | null = null;
   for (const sample of state.samples) {
     if (sample.metric !== METRIC_NAMES.cost || sample.scope.kind !== 'workSession') continue;
@@ -151,6 +167,7 @@ export function selectWorkSessionCostSample(state: DashboardStore): MetricSample
     if (best && best.periodEnd >= sample.periodEnd) continue;
     best = sample;
   }
+  bySession.set(cacheKey, best);
   return best;
 }
 
@@ -171,15 +188,45 @@ export function selectWorkSessionCost(state: DashboardStore): CostEstimate | nul
 }
 
 /**
- * Group totals built from member agents, so a group panel stays truthful when the
- * host rollup for the group scope is missing or reports its own average instead:
- * tokens are summed, rates are summed, context is averaged over known members.
+ * Group tokens. The host group rollup already skips members covered by an
+ * inclusive ancestor, so prefer it; only sum member rollups when it is missing.
+ * A member with an unknown total makes the whole group unavailable, never zero.
+ */
+function groupTotalTokens(
+  groupRollup: MetricRollup | undefined,
+  memberIds: readonly Id[],
+  rollups: ReadonlyMap<string, MetricRollup>,
+): MetricSummary {
+  const rolled = groupRollup?.totalTokens;
+  if (rolled && rolled.value !== null && rolled.quality !== 'unavailable') {
+    return { value: rolled.value, quality: rolled.quality };
+  }
+  if (memberIds.length === 0) return { value: null, quality: 'unavailable' };
+  let sum = 0;
+  let quality: Quality = 'exact';
+  for (const id of memberIds) {
+    const measured = rollups.get(`agent:${id}`)?.totalTokens;
+    if (!measured || measured.value === null || measured.quality === 'unavailable') {
+      return { value: null, quality: 'unavailable' };
+    }
+    sum += measured.value;
+    quality = worstQuality(quality, measured.quality);
+  }
+  return { value: sum, quality };
+}
+
+/**
+ * Group totals built from member agents. Token totals come from the host group
+ * rollup when it exists (so inclusive ancestors are not counted twice), rates are
+ * summed over members and context is averaged over members with a known capacity.
+ * Quality is the worst member measurement, never a hard-coded `derived`.
  */
 export function groupAggregate(
   state: Pick<DashboardStore, 'snapshot' | 'series'>,
   groupId: Id,
 ): GroupAggregate {
-  const group = (state.snapshot?.groups ?? []).find((candidate) => candidate.id === groupId) ?? null;
+  const snapshot = state.snapshot;
+  const group = (snapshot?.groups ?? []).find((candidate) => candidate.id === groupId) ?? null;
   if (!group) {
     return {
       totalTokens: { value: null, quality: 'unavailable' },
@@ -188,34 +235,42 @@ export function groupAggregate(
     };
   }
 
-  let tokens = 0;
-  let tokensKnown = false;
-  let allExact = true;
+  const agentIds = new Set((snapshot?.agents ?? []).map((agent) => agent.id));
+  const memberIds = group.agentIds.filter((id) => agentIds.has(id));
+  const rollups = new Map<string, MetricRollup>(
+    (snapshot?.rollups ?? []).map((rollup) => [`${rollup.scope.kind}:${rollup.scope.id}`, rollup]),
+  );
+  const totalTokens = groupTotalTokens(rollups.get(`group:${group.id}`), memberIds, rollups);
+
   let rate = 0;
-  let rateKnown = false;
+  let rateKnown = memberIds.length > 0;
+  let rateQuality: Quality = 'exact';
   let usedSum = 0;
   let maxSum = 0;
   let contextCount = 0;
+  let contextQuality: Quality = 'exact';
 
-  for (const id of group.agentIds) {
-    const rollup = findRollup(state.snapshot, 'agent', id);
-    const total = rollup?.totalTokens;
-    if (total && total.value !== null) {
-      tokens += total.value;
-      tokensKnown = true;
-      if (total.quality !== 'exact') allExact = false;
-    }
+  for (const id of memberIds) {
+    const rollup = rollups.get(`agent:${id}`);
     const seriesRate = lastSeriesValue(state.series[seriesKey('agent', id, METRIC_NAMES.tokensPerSecond)] ?? EMPTY_POINTS);
-    const memberRate = seriesRate ?? rollup?.tokensPerSecond.value ?? null;
-    if (memberRate !== null) {
+    const rollupRate = rollup?.tokensPerSecond.value ?? null;
+    const memberRate = seriesRate ?? rollupRate;
+    if (memberRate === null) {
+      rateKnown = false;
+    } else {
       rate += memberRate;
-      rateKnown = true;
+      const rollupQuality = rollup?.tokensPerSecond.quality;
+      rateQuality = worstQuality(
+        rateQuality,
+        rollupQuality && rollupQuality !== 'unavailable' ? rollupQuality : 'derived',
+      );
     }
-    const context = contextFromRollup(rollup);
+    const context = contextFromRollup(rollup ?? null);
     if (context) {
       usedSum += context.used;
       maxSum += context.max;
       contextCount += 1;
+      contextQuality = worstQuality(contextQuality, context.quality);
     }
   }
 
@@ -224,18 +279,15 @@ export function groupAggregate(
         used: usedSum / contextCount,
         max: maxSum / contextCount,
         percent: Math.min(100, (usedSum / maxSum) * 100),
-        quality: 'derived',
+        quality: contextQuality,
       }
     : null;
 
   return {
-    totalTokens: {
-      value: tokensKnown ? tokens : null,
-      quality: tokensKnown ? (allExact ? 'exact' : 'derived') : 'unavailable',
-    },
+    totalTokens,
     tokensPerSecond: {
       value: rateKnown ? rate : null,
-      quality: rateKnown ? 'derived' : 'unavailable',
+      quality: rateKnown ? rateQuality : 'unavailable',
     },
     context,
   };
@@ -333,16 +385,36 @@ function autoTargets(snapshot: DashboardSnapshot | null): PanelTarget[] {
 }
 
 /**
- * Panel targets in slot order. Configured targets win; when none are configured the
- * dashboard auto-assigns teams (a parent with at least two worker children) from the
- * largest down, then the busiest agents that no chosen group already shows.
+ * A persisted panel target is only usable while its agent/group still exists in
+ * the snapshot. Other target kinds stay as configured; the snapshot does not
+ * always materialise them.
+ */
+function targetInSnapshot(snapshot: DashboardSnapshot, target: PanelTarget): boolean {
+  switch (target.kind) {
+    case 'agent': return snapshot.agents.some((agent) => agent.id === target.id);
+    case 'group': return snapshot.groups.some((group) => group.id === target.id);
+    default: return true;
+  }
+}
+
+/**
+ * Panel targets in slot order. Configured targets win when their entity is still in
+ * the snapshot; stale targets from a previous WorkSession are discarded so auto-
+ * assignment is not disabled. With nothing valid configured, the dashboard
+ * auto-assigns teams (a parent with at least two worker children) from the largest
+ * down, then the busiest agents that no chosen group already shows.
  */
 export function resolvePanels(
   snapshot: DashboardSnapshot | null,
   configured: readonly DashboardPanel[] | null,
 ): ResolvedPanel[] {
   const source = configured ?? snapshot?.panels ?? [];
-  const hasConfiguredTarget = source.some((panel) => panel.target !== null);
+  const panels: readonly DashboardPanel[] = snapshot
+    ? source.map((panel) => (
+        panel.target && targetInSnapshot(snapshot, panel.target) ? panel : { ...panel, target: null }
+      ))
+    : source;
+  const hasConfiguredTarget = panels.some((panel) => panel.target !== null);
   if (!hasConfiguredTarget) {
     const targets = autoTargets(snapshot);
     return PANEL_SLOTS.map((slot, index) => ({
@@ -352,7 +424,7 @@ export function resolvePanels(
     }));
   }
   return PANEL_SLOTS.map((slot) => {
-    const panel = source.find((candidate) => candidate.slot === slot);
+    const panel = panels.find((candidate) => candidate.slot === slot);
     return {
       slot,
       panelId: panel?.id ?? `empty-${slot}`,
