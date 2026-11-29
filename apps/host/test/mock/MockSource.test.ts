@@ -11,6 +11,22 @@ const FORBIDDEN_WHEN_UNSUPPORTED = new Set<string>([
   'response.completed', 'review.requested', 'review.passed', 'review.rejected', 'git.changed',
 ]);
 
+/**
+ * Manual clock whose wall time can jump without firing the timers that would have run
+ * in the gap, modelling a host stall or PC suspend between two mock ticks.
+ */
+class StallClock extends ManualClock {
+  private offsetMs = 0;
+
+  override now(): number {
+    return super.now() + this.offsetMs;
+  }
+
+  stall(ms: number): void {
+    this.offsetMs += ms;
+  }
+}
+
 describe('scenario selection', () => {
   it('exposes the four scenarios and resolves config, environment and aliases', () => {
     expect(listScenarios()).toEqual(['solo', 'founder', 'swarm20', 'unsupported']);
@@ -368,6 +384,40 @@ describe('synthetic usage realism', () => {
       for (const rate of rates) {
         expect(Math.abs(rate - average) / average).toBeLessThan(0.5);
       }
+    }
+  });
+
+  it('clamps accrual to one report interval after a host stall', async () => {
+    const clock = new StallClock();
+    const harness = await startScenario('founder', { clock });
+    harness.clock.advance(10_000);
+
+    const total = (event: AdapterEvent<'metric.usage'>) =>
+      (event.payload.inputTokens ?? 0) + (event.payload.outputTokens ?? 0) +
+      (event.payload.cacheReadTokens ?? 0) + (event.payload.cacheWriteTokens ?? 0);
+    const previous = new Map<string, number>();
+    for (const event of harness.events) {
+      if (event.type !== 'metric.usage' || !event.agentId) continue;
+      previous.set(event.agentId, total(event));
+    }
+    expect(previous.size).toBeGreaterThanOrEqual(2);
+    const startIndex = harness.events.length;
+
+    // One hour of wall time passes while no mock tick runs.
+    clock.stall(60 * 60 * 1000);
+    harness.clock.advance(1_000);
+
+    const flushed = harness.events.slice(startIndex)
+      .filter((event): event is AdapterEvent<'metric.usage'> => event.type === 'metric.usage');
+    expect(flushed.length).toBeGreaterThan(0);
+    for (const event of flushed) {
+      const before = previous.get(event.agentId ?? '');
+      if (before === undefined) continue;
+      const delta = total(event) - before;
+      // One report interval at the fastest demo rate is ~460 tokens; the whole hour
+      // would be ~1.6M, so a two-second budget still catches the unclamped burst.
+      expect(delta).toBeGreaterThan(0);
+      expect(delta).toBeLessThan(2_000);
     }
   });
 });

@@ -8,9 +8,9 @@ import type { MetricPoint } from '../../src/store/metrics';
 import { LatencyPanel, PerformanceKpiRow, QuotaPanel } from '../../src/screens/performance/parts';
 import { BarBreakdown } from '../../src/components/charts/BarBreakdown';
 import {
-  EMPTY_FILTERS, OTHERS_SERIES_ID, contextRows, costSampleForScope, filterAgents, historyRetentionOn,
+  EMPTY_FILTERS, OTHERS_SERIES_ID, RATE_LABEL, contextRows, costSampleForScope, filterAgents, historyRetentionOn,
   latestResources, performanceTotals, projectOptionLabel, projectScopedAgents, quotaRows, rateMeasurement,
-  selectResourceEvents, speedSeries, timingValues, uniqueSorted,
+  scopedSeriesRate, selectResourceEvents, speedSeries, timingValues, uniqueSorted,
 } from '../../src/screens/performance/helpers';
 
 const WORK_SESSION = {
@@ -229,6 +229,43 @@ describe('speed series', () => {
   });
 });
 
+describe('scoped series rate', () => {
+  const rateKey = (id: string) => seriesKey('agent', id, METRIC_NAMES.tokensPerSecond);
+
+  it('refuses a partial sum when an in-scope agent has no series', () => {
+    const index = { [rateKey('a1')]: [{ t: 2_000, v: 12 }] };
+    expect(scopedSeriesRate(agents, index)).toEqual({ value: null, quality: 'unavailable' });
+  });
+
+  it('refuses a sum when a series has no sample inside the recent window', () => {
+    const index = {
+      [rateKey('a1')]: [{ t: 2_000_000, v: 12 }],
+      [rateKey('a2')]: [{ t: 1_000_000, v: 5 }],
+    };
+    expect(scopedSeriesRate(agents, index)).toEqual({ value: null, quality: 'unavailable' });
+  });
+
+  it('refuses a sum when the latest samples are not in the same bucket', () => {
+    const index = {
+      [rateKey('a1')]: [{ t: 2_000_000, v: 12 }],
+      [rateKey('a2')]: [{ t: 1_999_500, v: 5 }],
+    };
+    expect(scopedSeriesRate(agents, index)).toEqual({ value: null, quality: 'unavailable' });
+  });
+
+  it('sums the latest bucket only when every in-scope agent reports there', () => {
+    const index = {
+      [rateKey('a1')]: [{ t: 1_999_000, v: 9 }, { t: 2_000_000, v: 12 }],
+      [rateKey('a2')]: [{ t: 2_000_000, v: 5 }],
+    };
+    expect(scopedSeriesRate(agents, index)).toEqual({ value: 17, quality: 'derived' });
+  });
+
+  it('returns unavailable without any in-scope agents', () => {
+    expect(scopedSeriesRate([], {})).toEqual({ value: null, quality: 'unavailable' });
+  });
+});
+
 describe('performance totals', () => {
   it('never reports an unknown aggregate as zero', () => {
     const snapshot = makeSnapshot({
@@ -279,10 +316,12 @@ describe('performance totals', () => {
     expect(html).toContain('est.');
   });
 
-  it('labels streaming versus average versus absent throughput honestly', () => {
+  it('labels streaming versus average versus absent versus series throughput honestly', () => {
     expect(rateMeasurement({ value: 10, quality: 'exact' }, true)).toBe('streaming');
-    expect(rateMeasurement({ value: 10, quality: 'derived' }, false)).toBe('average');
+    expect(rateMeasurement({ value: 10, quality: 'exact' }, false)).toBe('average');
+    expect(rateMeasurement({ value: 10, quality: 'derived' }, false, true)).toBe('series');
     expect(rateMeasurement({ value: null, quality: 'unavailable' }, true)).toBe('absent');
+    expect(RATE_LABEL.series).toBe('Session series');
   });
 });
 

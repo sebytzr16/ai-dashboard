@@ -182,7 +182,7 @@ describe('workflow pipeline', () => {
     expect(counts).toEqual({ queued: 2, working: 3, reviewing: 4, blocked: 1, completed: 5 });
 
     const html = renderToStaticMarkup(
-      <WorkflowProgress counts={counts} selected={null} onSelect={() => {}} live />,
+      <WorkflowProgress counts={counts} selected={null} onSelect={() => {}} pill={{ status: 'connected', label: 'Live' }} />,
     );
     expect(html).toContain('aria-label="Queued: 2 tasks"');
     expect(html).toContain('aria-label="Working: 3 tasks"');

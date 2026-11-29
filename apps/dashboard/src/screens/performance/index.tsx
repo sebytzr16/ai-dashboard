@@ -15,12 +15,12 @@ import {
 import type { ChipOption, Period } from './parts';
 import { SpeedSeriesPanel } from './SpeedSeriesPanel';
 import {
-  EMPTY_FILTERS, agentTokenShares, breakdownBy, contextRows, costSampleForScope, filterAgents,
+  EMPTY_FILTERS, RATE_LABEL, agentTokenShares, breakdownBy, contextRows, costSampleForScope, filterAgents,
   hasActiveFilters, historyRetentionOn, latestResources, performanceTotals, projectOption,
-  projectScopedAgents, quotaRows, rateMeasurement, selectResourceEvents, speedSeries, timingValues,
+  projectScopedAgents, quotaRows, rateMeasurement, scopedSeriesRate, selectResourceEvents, speedSeries, timingValues,
   uniqueSorted,
 } from './helpers';
-import type { PerfTotals, PerfValue, PerformanceFilters } from './helpers';
+import type { PerfTotals, PerfValue, PerformanceFilters, RateMeasurement } from './helpers';
 import './performance.css';
 
 const EMPTY_AGENTS: readonly AgentInstance[] = [];
@@ -37,11 +37,11 @@ function useNow(intervalMs = 60_000): number {
   return now;
 }
 
-function RateBadge({ rate }: { rate: ReturnType<typeof rateMeasurement> }) {
-  const tone = rate === 'streaming' ? 'mint' : rate === 'average' ? 'cyan' : 'neutral';
+function RateBadge({ rate }: { rate: RateMeasurement }) {
+  const tone = rate === 'streaming' ? 'mint' : rate === 'average' || rate === 'series' ? 'cyan' : 'neutral';
   return (
     <Tag tone={tone}>
-      {rate === 'streaming' ? 'Streaming measured' : rate === 'average' ? 'Per-completion average' : 'Absent'}
+      {RATE_LABEL[rate]}
     </Tag>
   );
 }
@@ -173,22 +173,20 @@ export function Performance() {
   const filtered = hasActiveFilters(filters);
   const scoped = filtered || globalProjectId !== null;
   const sessionRate = lastValue(sessionRateSeries.map((point) => point.v));
-  const agentSeriesRate = speed.series.reduce<number | null>((total, entry) => {
-    if (entry.latest === null) return total;
-    return (total ?? 0) + entry.latest;
-  }, null);
-  // Match the Overview tile: when the host rollup has no rate, use the same
-  // WorkSession throughput series and label the derived value. A filtered view
-  // falls back to the visible agents' latest samples instead of the whole session.
+  // Match the Overview tile: when the host rollup has no rate, use a throughput
+  // series and label the derived value. A filtered view uses the visible agents'
+  // latest samples only when every in-scope agent reports in the same bucket.
   const rateValue: PerfValue = totals.rate.value !== null
     ? totals.rate
-    : (scoped ? agentSeriesRate : sessionRate) === null
-      ? { value: null, quality: 'unavailable' }
-      : { value: scoped ? agentSeriesRate : sessionRate, quality: 'derived' };
+    : scoped
+      ? scopedSeriesRate(agents, seriesIndex)
+      : sessionRate === null
+        ? { value: null, quality: 'unavailable' }
+        : { value: sessionRate, quality: 'derived' };
   const displayTotals: PerfTotals = totals.rate.value === null
     ? { ...totals, rate: rateValue }
     : totals;
-  const rate = rateMeasurement(rateValue, speed.sampleCount > 0);
+  const rate = rateMeasurement(rateValue, speed.sampleCount > 0, totals.rate.value === null);
   const pill = connectionPill(connection, snapshotMode);
 
   function update(patch: Partial<PerformanceFilters>): void {

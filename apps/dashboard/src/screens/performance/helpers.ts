@@ -487,20 +487,62 @@ export function speedSeries(
   return { series, windowEnd, foldedCount, sampleCount };
 }
 
-export type RateMeasurement = 'streaming' | 'average' | 'absent';
+function latestFinitePoint(points: readonly MetricPoint[]): MetricPoint | null {
+  for (let index = points.length - 1; index >= 0; index -= 1) {
+    const point = points[index];
+    if (point && typeof point.v === 'number' && Number.isFinite(point.v)) return point;
+  }
+  return null;
+}
+
+/**
+ * Throughput for a filtered scope. Only a complete sum is meaningful: every in-scope
+ * agent must have a finite sample in the same recent bucket, otherwise a silent
+ * partial sum would present one agent's rate as the whole scope's rate.
+ */
+export function scopedSeriesRate(
+  agents: readonly AgentInstance[],
+  seriesIndex: Readonly<Record<string, readonly MetricPoint[]>>,
+): PerfValue {
+  if (agents.length === 0) return unknownValue();
+  const lists = agents.map((agent) => (
+    seriesIndex[seriesKey('agent', agent.id, METRIC_NAMES.tokensPerSecond)] ?? []
+  ));
+  let windowEnd = 0;
+  for (const points of lists) {
+    const last = points[points.length - 1];
+    if (last && Number.isFinite(last.t)) windowEnd = Math.max(windowEnd, last.t);
+  }
+  if (windowEnd === 0) return unknownValue();
+  let bucket: number | null = null;
+  let total = 0;
+  for (const points of lists) {
+    const latest = latestFinitePoint(lastTenMinutes(points, windowEnd));
+    if (!latest) return unknownValue();
+    if (bucket === null) bucket = latest.t;
+    else if (latest.t !== bucket) return unknownValue();
+    total += latest.v;
+  }
+  return { value: total, quality: 'derived' };
+}
+
+export type RateMeasurement = 'streaming' | 'average' | 'series' | 'absent';
 
 export const RATE_LABEL: Readonly<Record<RateMeasurement, string>> = {
   streaming: 'Streaming measured',
   average: 'Per-completion average',
+  series: 'Session series',
   absent: 'Absent',
 };
 
 /**
- * True streaming throughput requires exact timing while samples exist. A known rate
+ * True streaming throughput requires exact timing while samples exist. A rate read
+ * from a throughput series is a series value, not a completion average; a known rate
  * without separate samples is a per-completion average; no rate is absent.
  */
-export function rateMeasurement(rate: PerfValue, hasSamples: boolean): RateMeasurement {
+export function rateMeasurement(rate: PerfValue, hasSamples: boolean, fromSeries = false): RateMeasurement {
   if (rate.value === null) return 'absent';
+  if (fromSeries) return 'series';
   return rate.quality === 'exact' && hasSamples ? 'streaming' : 'average';
 }
 

@@ -14,12 +14,13 @@ export interface ScenarioHarness {
 export interface StartOptions {
   seed?: number;
   captureContent?: boolean;
+  clock?: ManualClock;
 }
 
 const TEST_START = '2026-02-01T09:00:00.000Z';
 
 export async function startScenario(scenario: MockScenario, options: StartOptions = {}): Promise<ScenarioHarness> {
-  const clock = new ManualClock(TEST_START);
+  const clock = options.clock ?? new ManualClock(TEST_START);
   const source = new MockSource(scenario, { seed: options.seed ?? 7, clock });
   const controller = new AbortController();
   const events: AdapterEvent[] = [];

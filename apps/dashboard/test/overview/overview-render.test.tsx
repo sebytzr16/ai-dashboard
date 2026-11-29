@@ -260,6 +260,7 @@ describe('overview panel slots', () => {
     const html = renderToStaticMarkup(<Overview />);
     expect(html).toContain('data-filled="1"');
     expect((html.match(/class="add-panel"/g) ?? [])).toHaveLength(1);
-    expect((html.match(/>Add panel</g) ?? [])).toHaveLength(1);
+    expect((html.match(/>Panel slot</g) ?? [])).toHaveLength(1);
+    expect(html).toContain('Panels fill automatically from active agents and groups.');
   });
 });

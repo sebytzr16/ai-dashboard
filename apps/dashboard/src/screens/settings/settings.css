@@ -212,10 +212,11 @@
 }
 
 /*
- * Settings card headers wrap instead of ellipsizing: in portrait the status badge
- * moves below the title so "Local Wi-Fi Connection" is readable.
+ * Settings card headers wrap instead of ellipsizing only when the settings page
+ * itself is narrow (portrait widths), not when a single card is narrow. Gating on the
+ * page container keeps the desktop three-column grid from wrapping every card header.
  */
-@container panel (max-width: 480px) {
+@container page (max-width: 799px) {
   .settings-grid .panel-heading { flex-basis: 100%; }
   .settings-grid .panel-actions {
     flex: 1 1 100%;

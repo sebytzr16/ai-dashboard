@@ -187,7 +187,7 @@ export function PerformanceKpiRow({ totals, rate, costSample = null }: Performan
         meta={(
           <>
             <QualityNote value={totals.rate} />
-            <Tag tone={rate === 'streaming' ? 'mint' : rate === 'average' ? 'cyan' : 'neutral'}>
+            <Tag tone={rate === 'streaming' ? 'mint' : rate === 'average' || rate === 'series' ? 'cyan' : 'neutral'}>
               {RATE_LABEL[rate]}
             </Tag>
           </>
