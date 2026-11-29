@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { SCHEMA_VERSION } from '@aidash/contracts';
 import type {
@@ -9,11 +9,24 @@ import { MinuteChart } from '../../src/screens/timeline/MinuteChart';
 import { EventRow } from '../../src/screens/timeline/EventRow';
 import { EventDetails } from '../../src/screens/timeline/EventDetails';
 import { formatClock24h } from '../../src/lib/format';
-import { useDashboard } from '../../src/store';
 import {
   buildTimelineRows, defaultFilters, eventsPerMinute, splitByPause,
 } from '../../src/screens/timeline/filters';
 import type { TimelineFilters } from '../../src/screens/timeline/filters';
+
+/**
+ * The screen subscribes through `useDashboard`; server rendering cannot seed a
+ * zustand store, so this suite renders from a fixed store state instead.
+ */
+const holder = vi.hoisted(() => ({ state: {} as Record<string, unknown> }));
+
+vi.mock('../../src/store', () => ({
+  useDashboard: (selector: (state: unknown) => unknown) => selector(holder.state),
+}));
+
+beforeEach(() => {
+  holder.state = {};
+});
 
 const SOURCE: EventSource = {
   integrationId: 'claude-code',
@@ -132,7 +145,10 @@ function eventTimeMsOf(event: NormalizedEvent): number {
 describe('timeline pause behaviour', () => {
   it('freezes visible rows and counts newer events', () => {
     const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), null, NOW);
-    const newest = rows[0]?.event.hostSequence ?? 0;
+    // Pause is anchored on arrival order (host sequence), and a backfilled event
+    // can arrive after newer-looking rows, so the newest arrival is not necessarily
+    // the top displayed row.
+    const newest = Math.max(...rows.map((row) => row.event.hostSequence));
     const paused = splitByPause(rows, newest - 2);
     expect(paused.pending).toHaveLength(2);
     expect(paused.visible).toHaveLength(rows.length - 2);
@@ -182,7 +198,8 @@ describe('minute chart and shared clock', () => {
   });
 });
 
-describe('Timeline event rows and details', () => {  it('renders title, one-line detail and the alert tint', () => {
+describe('Timeline event rows and details', () => {
+  it('renders title, one-line detail and the alert tint', () => {
     const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), null, NOW);
     const git = rows.find((row) => row.event.type === 'git.changed');
     const alert = rows.find((row) => row.event.type === 'alert.raised');
@@ -239,7 +256,7 @@ describe('Timeline event rows and details', () => {  it('renders title, one-line
     const events = Array.from({ length: 200 }, () => (
       makeEvent('tool.started', { tool: 'Read' }, { agentId: 'a1', projectId: 'p1', at })
     ));
-    useDashboard.setState({
+    holder.state = {
       snapshot: {
         workSession: {
           id: 'ws:1', startedAt: new Date(Date.now() - 3_600_000).toISOString(), status: 'active',
@@ -250,14 +267,16 @@ describe('Timeline event rows and details', () => {  it('renders title, one-line
         rollups: [], samples: [], recentEvents: events, throughHostSequence: 200,
       } as unknown as DashboardSnapshot,
       events,
+      samples: [],
+      series: {},
+      connection: 'connected',
       privacyMode: false,
-    });
+    };
 
     const html = renderToStaticMarkup(<Timeline />);
     expect(html).toContain('Showing 128 of 200 events.');
     expect(html).toContain('Load older');
     expect(html).toContain('Session tokens');
     expect(html).not.toContain('Tokens today');
-    useDashboard.setState({ snapshot: null, events: [] });
   });
 });
