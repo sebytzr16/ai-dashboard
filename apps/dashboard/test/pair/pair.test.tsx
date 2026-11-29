@@ -9,12 +9,18 @@ import {
   PAIR_INVALID_MESSAGE,
   PAIR_NETWORK_MESSAGE,
   PAIR_RATE_LIMITED_MESSAGE,
+  PAIR_RESTART_MESSAGE,
   PAIR_USED_MESSAGE,
+  TOKEN_STORAGE_FAILED_AFTER_REDEEM_MESSAGE,
+  TOKEN_STORAGE_FAILED_MESSAGE,
+  canWriteDeviceTokenStorage,
+  isPairingRestartError,
   submitPairing,
   takePairingSecret,
   validatePairingForm,
 } from '../../src/screens/pair/logic';
 import { isPairingPath, shouldStartStream } from '../../src/app/router';
+import { shouldOpenLiveStream, shouldOpenStreamForCurrentPage } from '../../src/net/stream';
 
 function memoryStorage(): Storage {
   const data = new Map<string, string>();
@@ -175,5 +181,107 @@ describe('pairing route', () => {
     expect(html).toContain('pattern="\\d{6}"');
     expect(html).toContain('Pair');
     expect(html).not.toContain('fragment-secret');
+  });
+});
+
+describe('pairing storage preflight', () => {
+  it('detects a writable storage layer with a write and remove probe', () => {
+    const storage = stubBrowser();
+    expect(canWriteDeviceTokenStorage()).toBe(true);
+    expect(storage.length).toBe(0);
+  });
+
+  it('refuses to redeem the invitation when storage rejects writes', async () => {
+    const storage = memoryStorage();
+    storage.setItem = () => {
+      throw new Error('storage disabled');
+    };
+    vi.stubGlobal('window', { localStorage: storage });
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(submitPairing({ secret: 'fragment-secret', confirmationCode: '654321', deviceName: 'Tablet' }))
+      .rejects.toThrow(TOKEN_STORAGE_FAILED_MESSAGE);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('pairing terminal failures', () => {
+  async function failure(status: number, code: string): Promise<unknown> {
+    stubBrowser();
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code, message: 'host detail' }, status)));
+    try {
+      await submitPairing({ secret: 'fragment-secret', confirmationCode: '654321', deviceName: 'Tablet' });
+    } catch (error) {
+      return error;
+    }
+    throw new Error('expected pairing to fail');
+  }
+
+  it('marks a used invitation as requiring a fresh pairing on the host', async () => {
+    const error = await failure(409, 'invitation_used');
+    expect(isPairingRestartError(error)).toBe(true);
+    expect((error as Error).message).toBe(PAIR_USED_MESSAGE);
+    expect((error as Error).message).toContain(PAIR_RESTART_MESSAGE);
+  });
+
+  it('marks an expired invitation as requiring a fresh pairing on the host', async () => {
+    const error = await failure(410, 'invitation_expired');
+    expect(isPairingRestartError(error)).toBe(true);
+    expect((error as Error).message).toBe(PAIR_EXPIRED_MESSAGE);
+    expect((error as Error).message).toContain(PAIR_RESTART_MESSAGE);
+  });
+
+  it('marks a token write failure after redemption as requiring a fresh pairing', async () => {
+    const storage = memoryStorage();
+    const write = storage.setItem.bind(storage);
+    storage.setItem = (key: string, value: string) => {
+      if (key === 'aidash.token') throw new Error('quota exceeded');
+      write(key, value);
+    };
+    vi.stubGlobal('window', { localStorage: storage });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(
+      { deviceId: 'dev-1', deviceToken: 'token-value' }, 200,
+    )));
+
+    const error = await (async (): Promise<unknown> => {
+      try {
+        await submitPairing({ secret: 'fragment-secret', confirmationCode: '654321', deviceName: 'Tablet' });
+      } catch (caught) {
+        return caught;
+      }
+      throw new Error('expected pairing to fail');
+    })();
+    expect(isPairingRestartError(error)).toBe(true);
+    expect((error as Error).message).toBe(TOKEN_STORAGE_FAILED_AFTER_REDEEM_MESSAGE);
+    expect((error as Error).message).toContain(PAIR_RESTART_MESSAGE);
+    expect((error as Error).message).toContain('revoke the unused device entry in Settings');
+  });
+});
+
+describe('live stream gating', () => {
+  it('never streams on the pairing page, even with a stored token', () => {
+    expect(shouldOpenLiveStream('/pair', '127.0.0.1', null)).toBe(false);
+    expect(shouldOpenLiveStream('/pair', '127.0.0.1', 'token-value')).toBe(false);
+  });
+
+  it('allows tokenless streaming only for loopback origins', () => {
+    expect(shouldOpenLiveStream('/overview', '127.0.0.1', null)).toBe(true);
+    expect(shouldOpenLiveStream('/overview', '::1', null)).toBe(true);
+    expect(shouldOpenLiveStream('/overview', '[::1]', null)).toBe(true);
+    expect(shouldOpenLiveStream('/overview', 'localhost', null)).toBe(true);
+    expect(shouldOpenLiveStream('/overview', '192.168.1.50', null)).toBe(false);
+  });
+
+  it('allows a paired LAN tablet to stream', () => {
+    expect(shouldOpenLiveStream('/overview', '192.168.1.50', 'token-value')).toBe(true);
+  });
+
+  it('reads the stored token from the page storage for the boot gate', () => {
+    const storage = stubBrowser();
+    vi.stubGlobal('window', { localStorage: storage, location: { hostname: '192.168.1.50' } });
+    expect(shouldOpenStreamForCurrentPage('/overview')).toBe(false);
+    storage.setItem('aidash.token', 'token-value');
+    expect(shouldOpenStreamForCurrentPage('/overview')).toBe(true);
   });
 });

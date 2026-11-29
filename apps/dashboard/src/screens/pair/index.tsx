@@ -2,19 +2,23 @@ import { KeyRound, Link2, ShieldCheck, Tablet } from 'lucide-react';
 import { useLayoutEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { EmptyState, Panel, Skeleton } from '../../components/ui';
-import { submitPairing, takePairingSecret, validatePairingForm } from './logic';
+import {
+  PAIR_RESTART_MESSAGE, isPairingRestartError, submitPairing, takePairingSecret, validatePairingForm,
+} from './logic';
 import './pair.css';
 
-type Phase = 'loading' | 'missing' | 'form' | 'paired';
+type Phase = 'loading' | 'missing' | 'form' | 'paired' | 'restart';
 
 interface PairFormProps {
   /** Fragment secret captured on mount; never rendered or put back into the URL. */
   secret: string;
   onPaired: () => void;
+  /** Called when the invitation is spent or the token cannot be stored, so retry is pointless. */
+  onRestartRequired?: (message: string) => void;
 }
 
 /** Presentational pairing form; exported so tests can render it without browser effects. */
-export function PairForm({ secret, onPaired }: PairFormProps) {
+export function PairForm({ secret, onPaired, onRestartRequired }: PairFormProps) {
   const [deviceName, setDeviceName] = useState('Tablet');
   const [confirmationCode, setConfirmationCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -34,6 +38,10 @@ export function PairForm({ secret, onPaired }: PairFormProps) {
       await submitPairing({ secret, confirmationCode, deviceName });
       onPaired();
     } catch (submissionError) {
+      if (isPairingRestartError(submissionError) && onRestartRequired) {
+        onRestartRequired(submissionError.message);
+        return;
+      }
       setError(submissionError instanceof Error ? submissionError.message : 'Pairing failed; try again');
     } finally {
       setBusy(false);
@@ -91,6 +99,7 @@ export function PairForm({ secret, onPaired }: PairFormProps) {
 export function Pair() {
   const [phase, setPhase] = useState<Phase>('loading');
   const [secret, setSecret] = useState<string | null>(null);
+  const [restartMessage, setRestartMessage] = useState<string>(PAIR_RESTART_MESSAGE);
 
   useLayoutEffect(() => {
     // Strip the fragment secret from the address bar before the first paint. The
@@ -103,6 +112,13 @@ export function Pair() {
   function handlePaired(): void {
     setSecret(null);
     setPhase('paired');
+  }
+
+  function handleRestartRequired(message: string): void {
+    // Drop the spent secret and stop retrying: the invitation is gone.
+    setSecret(null);
+    setRestartMessage(message);
+    setPhase('restart');
   }
 
   return (
@@ -122,7 +138,17 @@ export function Pair() {
           />
         ) : null}
 
-        {phase === 'form' && secret ? <PairForm secret={secret} onPaired={handlePaired} /> : null}
+        {phase === 'form' && secret ? (
+          <PairForm secret={secret} onPaired={handlePaired} onRestartRequired={handleRestartRequired} />
+        ) : null}
+
+        {phase === 'restart' ? (
+          <EmptyState
+            icon={<KeyRound size={24} aria-hidden="true" />}
+            title={restartMessage}
+            description="Scan a fresh QR code in Settings on the host PC to start pairing again."
+          />
+        ) : null}
 
         {phase === 'paired' ? (
           <Panel title="Pair this tablet with AI Dashboard">

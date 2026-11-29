@@ -4,6 +4,7 @@ import type {
 import type { FastifyInstance, onRequestHookHandler } from 'fastify';
 import { requireLoopback } from '../../auth/request.js';
 import { DiscoveryService } from '../../discovery/DiscoveryService.js';
+import { IntegrationEnablement } from '../../observers/IntegrationEnablement.js';
 
 export interface IntegrationRouteDeps {
   localOnly?: onRequestHookHandler;
@@ -11,6 +12,8 @@ export interface IntegrationRouteDeps {
   detect?: (signal: AbortSignal) => Promise<readonly IntegrationDetectionView[]>;
   /** Enable/disable a detected integration without touching any tool configuration. */
   setEnabled?: (integrationId: Id, enabled: boolean, label?: string) => Connection | Promise<Connection>;
+  /** Host-owned enablement shared with adapter supervision and event intake. */
+  enablement?: IntegrationEnablement;
 }
 
 interface ParsedConnectRequest {
@@ -58,18 +61,12 @@ function connectionIdFor(integrationId: Id): Id {
   return `integration:${integrationId}`;
 }
 
-/** Authoritative per-integration enablement, applied to snapshot connections as well as route-made ones. */
-interface IntegrationEnablement {
-  enabled: boolean;
-  connection: Connection | null;
-}
-
 export function registerIntegrationRoutes(
   app: FastifyInstance,
   snapshot: () => DashboardSnapshot,
   deps: IntegrationRouteDeps = {},
 ): void {
-  const enablement = new Map<Id, IntegrationEnablement>();
+  const enablement = deps.enablement ?? new IntegrationEnablement();
   const discovery = new DiscoveryService();
   let cachedDetection: { at: number; entries: readonly IntegrationDetectionView[] } | null = null;
 
@@ -105,7 +102,7 @@ export function registerIntegrationRoutes(
   }
 
   function isDisabled(integrationId: Id): boolean {
-    return enablement.get(integrationId)?.enabled === false;
+    return enablement.isDisabled(integrationId);
   }
 
   function snapshotConnection(integrationId: Id, view: DashboardSnapshot): Connection | null {
@@ -153,7 +150,7 @@ export function registerIntegrationRoutes(
     for (const connection of view.connections) {
       if (!isDisabled(connection.integrationId)) connections.set(connection.id, connection);
     }
-    for (const [integrationId, state] of enablement) {
+    for (const [integrationId, state] of enablement.entries()) {
       if (!state.enabled || !state.connection) continue;
       if (isDisabled(integrationId)) continue;
       if (!connections.has(state.connection.id)) connections.set(state.connection.id, state.connection);
@@ -191,7 +188,7 @@ export function registerIntegrationRoutes(
     const existing = knownConnection(parsed.integrationId, snapshot());
     if (!parsed.enabled) {
       const disabled = disabledConnection(parsed.integrationId, existing, parsed.label);
-      enablement.set(parsed.integrationId, { enabled: false, connection: null });
+      enablement.record(parsed.integrationId, false, null);
       return reply.code(200).send({ connection: disabled });
     }
 
@@ -208,7 +205,7 @@ export function registerIntegrationRoutes(
         health: connection.health,
         ...(connection.projectId ? { projectId: connection.projectId } : {}),
       };
-      enablement.set(parsed.integrationId, { enabled: true, connection: normalized });
+      enablement.record(parsed.integrationId, true, normalized);
       return reply.code(200).send({ connection: normalized });
     } catch {
       return reply.code(500).send({ code: 'connection_failed', message: 'Integration could not be enabled' });

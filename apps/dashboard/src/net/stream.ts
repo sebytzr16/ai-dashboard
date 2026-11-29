@@ -2,17 +2,39 @@ import { STREAM_PATH } from '@aidash/contracts';
 import type { ClientMessage, ServerMessage } from '@aidash/contracts';
 import { readDeviceToken } from './api';
 import { useDashboard } from '../store';
+import { shouldStartStream } from '../app/router';
 
 const BASE_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 30_000;
 const WATCHDOG_MS = 60_000;
 const PROTOCOL = 'aidash.v1';
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 
 let reconnectNow: (() => void) | null = null;
 
 /** Ask the live stream to reconnect immediately (used by the disconnected-state retry button). */
 export function requestReconnect(): void {
   reconnectNow?.();
+}
+
+/** The host admits tokenless loopback clients only; LAN clients must have paired. */
+export function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTNAMES.has(hostname.toLowerCase());
+}
+
+/**
+ * An unpaired LAN tablet cannot be admitted, so opening the stream would only spin
+ * the reconnect loop. /pair never streams; loopback may run tokenless.
+ */
+export function shouldOpenLiveStream(path: string, hostname: string, token: string | null): boolean {
+  if (!shouldStartStream(path)) return false;
+  return token !== null || isLoopbackHostname(hostname);
+}
+
+/** Boot-time gate: reads the stored token and the page origin once. */
+export function shouldOpenStreamForCurrentPage(path: string): boolean {
+  const token = readDeviceToken();
+  return shouldOpenLiveStream(path, window.location.hostname, token);
 }
 
 function socketProtocols(token: string | null): string[] {
