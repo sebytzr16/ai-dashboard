@@ -1,4 +1,4 @@
-import { CheckCircle2, Circle, ListChecks } from 'lucide-react';
+import { CheckCircle2, Circle, CircleDot, ListChecks } from 'lucide-react';
 import { useMemo } from 'react';
 import type { AgentInstance, Task } from '@aidash/contracts';
 import { useDashboard } from '../../store';
@@ -69,6 +69,10 @@ export function CurrentTaskCard({ agent }: { agent: AgentInstance }) {
 
   const progress = milestoneProgress(task);
   const milestones = task.milestones;
+  // The step in progress is the first open milestone named like the reported stage.
+  const currentIndex = milestones && task.stage
+    ? milestones.findIndex((m) => m.completedAt === undefined && m.label === task.stage)
+    : -1;
 
   return (
     <Panel
@@ -104,14 +108,18 @@ export function CurrentTaskCard({ agent }: { agent: AgentInstance }) {
           <span className="dr-fact-label">Subtasks</span>
           <ul className="dr-checklist">
             {milestones.map((milestone, index) => (
-              <li key={`${milestone.label}-${index}`} data-done={milestone.completedAt !== undefined ? 'true' : 'false'}>
+              <li key={`${milestone.label}-${index}`} data-done={milestone.completedAt !== undefined ? 'true' : 'false'} data-current={index === currentIndex ? 'true' : undefined}>
                 {milestone.completedAt !== undefined
                   ? <CheckCircle2 size={14} aria-hidden="true" />
-                  : <Circle size={14} aria-hidden="true" />}
+                  : index === currentIndex
+                    ? <CircleDot size={14} aria-hidden="true" />
+                    : <Circle size={14} aria-hidden="true" />}
                 <span>{maskTaskText(milestone.label, privacyMode)}</span>
                 {milestone.completedAt !== undefined
                   ? <span className="xs faint">{ageLabel(milestone.completedAt)}</span>
-                  : <span className="xs faint">Pending</span>}
+                  : index === currentIndex
+                    ? <span className="xs dr-checklist-current">In progress</span>
+                    : <span className="xs faint">Pending</span>}
               </li>
             ))}
           </ul>

@@ -223,6 +223,30 @@ it('renders the linked task and milestone progress from streamed task events', (
   expect(completed.tasks[0]).toMatchObject({ status: 'completed', completedAt });
 });
 
+it('marks the milestone named by the reported stage as in progress', () => {
+  const task = {
+    ...TASK,
+    stage: 'Step B',
+    milestones: [
+      { label: 'Step A', completedAt: '2026-11-28T10:00:00.000Z' },
+      { label: 'Step B' },
+      { label: 'Step C' },
+    ],
+  } as unknown as Task;
+  holder.state = { snapshot: snapshot({ tasks: [task] }), events: [], privacyMode: false };
+  const html = renderToStaticMarkup(<TaskTab agent={AGENT} />);
+  const rows = [...html.matchAll(/<li([^>]*)>([\s\S]*?)<\/li>/g)]
+    .map((match) => ({ attrs: match[1] ?? '', body: match[2] ?? '' }));
+
+  const current = rows.find((row) => row.body.includes('Step B'));
+  expect(current?.attrs).toContain('data-current="true"');
+  expect(current?.body).toContain('In progress');
+
+  const pending = rows.find((row) => row.body.includes('Step C'));
+  expect(pending?.body).toContain('Pending');
+  expect(pending?.attrs).not.toContain('data-current="true"');
+});
+
 const AGENT = {
   id: 'a1', workSessionId: 'ws1', connectionId: 'c1', name: 'Claude Real', runtimeSessionIds: [],
   parentAgentId: null, status: 'active', statusProvenance: { quality: 'exact', method: 'reported' },

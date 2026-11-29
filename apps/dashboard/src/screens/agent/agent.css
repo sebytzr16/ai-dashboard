@@ -200,6 +200,8 @@
 .dr-checklist li[data-done="true"] { color: var(--text); }
 .dr-checklist li[data-done="true"] svg { color: var(--mint); }
 .dr-checklist li svg { color: var(--text-faint); flex: 0 0 auto; }
+.dr-checklist li[data-current="true"] { color: var(--text); }
+.dr-checklist li[data-current="true"] svg, .dr-checklist-current { color: var(--iris); }
 
 .dr-review-list, .dr-dependency-list { display: flex; flex-direction: column; gap: var(--space-2); }
 .dr-review-list li, .dr-dependency-list li { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); font-size: var(--text-sm); min-width: 0; }

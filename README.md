@@ -4,6 +4,20 @@ A local-first, read-only monitor for AI coding workflows, designed for a second 
 
 **Status** · Phase 1. Demo mode runs a deterministic synthetic scenario end to end. Live mode observes installed Claude Code, Codex and OpenCode sources read-only, with device pairing and persisted settings.
 
+## Screenshots
+
+Live mode on a Galaxy Tab S5e in landscape, with Claude Code (orchestrator), Codex and two OpenCode runs working at the same time.
+
+![Overview](docs/screenshots/overview.png)
+
+| Agent detail | Workflow |
+|---|---|
+| ![Agent detail](docs/screenshots/agent.png) | ![Workflow](docs/screenshots/workflow.png) |
+| **Performance** | **Timeline** |
+| ![Performance](docs/screenshots/performance.png) | ![Timeline](docs/screenshots/timeline.png) |
+
+![Settings](docs/screenshots/settings.png)
+
 ## Quick start
 
 Use Node.js 24 and npm.
