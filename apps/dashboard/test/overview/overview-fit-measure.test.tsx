@@ -6,6 +6,9 @@ import type { Root } from 'react-dom/client';
 import type { AgentGroup, AgentInstance, DashboardSnapshot, Measured, MetricRollup, Quality } from '@aidash/contracts';
 import { GroupPanel } from '../../src/screens/overview/GroupPanel';
 
+// uPlot reads matchMedia at import time; jsdom has none.
+vi.hoisted(() => Object.defineProperty(window, 'matchMedia', { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }) }));
+
 /**
  * The tablet report: the worker group cell had ~250 px free below its three
  * rendered rows, so the panel must derive the row count from the measured table
