@@ -22,7 +22,7 @@ export function registerHealthRoutes(
 ): void {
   const resolved = { ...DEFAULT_OPTIONS, ...options };
   app.get('/api/v1/health', (): HealthResponse =>
-    diagnostics?.health() ?? { status: 'ok', version: '0.1.0', schemaVersion: SCHEMA_VERSION });
+    diagnostics?.health() ?? { status: 'ok', version: '1.0.0', schemaVersion: SCHEMA_VERSION });
   app.get('/api/v1/capabilities', (): CapabilitiesResponse => ({
     mode: resolved.mode,
     lan: resolved.lan,

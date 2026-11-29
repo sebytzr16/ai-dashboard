@@ -20,7 +20,7 @@ export class DiagnosticsService {
   private readonly adapterHealthMap = new Map<Id, AdapterHealthPayload>();
   private degradedSince: string | null = null;
 
-  constructor(private readonly version = '0.1.0') {}
+  constructor(private readonly version = '1.0.0') {}
 
   reportAdapter(adapterId: Id, health: AdapterHealthPayload): void {
     const reason = redactReason(health.reason);
