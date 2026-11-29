@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DashboardSettings, UpdateSettingsRequest } from '@aidash/contracts';
 import { updateSettings } from './api';
 import { applySettingsChange } from './logic';
@@ -10,9 +10,44 @@ export interface SettingsSaver {
   clearError: () => void;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Rebases a patch built from an older document onto the latest confirmed one.
+ * Only leaf values that the caller actually changed are written, so a second
+ * toggle never reverts a first toggle whose response is already known.
+ */
+export function rebaseSettingsPatch(
+  latest: DashboardSettings,
+  base: DashboardSettings,
+  patch: UpdateSettingsRequest,
+): UpdateSettingsRequest {
+  const rebased: Record<string, unknown> = {};
+  const baseRecord = base as unknown as Record<string, unknown>;
+  const latestRecord = latest as unknown as Record<string, unknown>;
+  for (const [key, value] of Object.entries(patch)) {
+    const baseValue = baseRecord[key];
+    if (isPlainObject(value) && isPlainObject(baseValue)) {
+      const latestValue = latestRecord[key];
+      const next: Record<string, unknown> = isPlainObject(latestValue) ? { ...latestValue } : {};
+      for (const [nestedKey, nestedValue] of Object.entries(value)) {
+        if (nestedValue !== baseValue[nestedKey]) next[nestedKey] = nestedValue;
+      }
+      rebased[key] = next;
+    } else {
+      rebased[key] = value;
+    }
+  }
+  return rebased as UpdateSettingsRequest;
+}
+
 /**
  * Saves one control at a time. The new document is adopted only after the host
  * confirms it; a failure keeps the previous value and surfaces the host message.
+ * Nested patches are rebased onto the latest confirmed document so rapid edits
+ * to sibling fields compose instead of overwriting each other.
  */
 export function useSettingsSave(
   current: DashboardSettings,
@@ -20,18 +55,33 @@ export function useSettingsSave(
 ): SettingsSaver {
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const latest = useRef(current);
+  const inFlight = useRef(false);
+
+  useEffect(() => {
+    latest.current = current;
+  }, [current]);
 
   const save = useCallback(async (key: string, patch: UpdateSettingsRequest): Promise<boolean> => {
+    // A second save started before this one settles would race the PATCH responses.
+    if (inFlight.current) return false;
+    inFlight.current = true;
     setSavingKey(key);
     setError(null);
-    const result = await applySettingsChange(current, patch, updateSettings);
-    setSavingKey(null);
-    if (result.error !== null) {
-      setError(result.error);
-      return false;
+    try {
+      const request = rebaseSettingsPatch(latest.current, current, patch);
+      const result = await applySettingsChange(latest.current, request, updateSettings);
+      if (result.error !== null) {
+        setError(result.error);
+        return false;
+      }
+      latest.current = result.settings;
+      onSaved(result.settings);
+      return true;
+    } finally {
+      inFlight.current = false;
+      setSavingKey(null);
     }
-    onSaved(result.settings);
-    return true;
   }, [current, onSaved]);
 
   const clearError = useCallback(() => setError(null), []);

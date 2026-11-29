@@ -6,7 +6,7 @@ import {
 } from '../../../components/ui';
 import { useDashboard } from '../../../store';
 import { endCurrentWorkSession, loadCurrentWorkSession } from '../api';
-import { elapsedMs } from '../logic';
+import { elapsedMs, workSessionStatusLabel } from '../logic';
 import { useNow } from '../useNow';
 import { useSettingsSave } from '../useSettingsSave';
 import { FieldRow, SavingStatus, SettingToggle, SettingsError } from '../ui';
@@ -112,7 +112,9 @@ export function SessionCard({ settings, snapshotSession, onSaved }: SessionCardP
           <div className="session-current">
             <div className="session-current-head">
               <span className="settings-row-title">Current session</span>
-              <Tag tone="mint">{activeSession.status}</Tag>
+              <Tag tone={activeSession.status === 'active' ? 'mint' : activeSession.status === 'closing' ? 'amber' : 'neutral'}>
+                {workSessionStatusLabel(activeSession.status)}
+              </Tag>
             </div>
             <div className="session-current-grid">
               <span className="settings-field">

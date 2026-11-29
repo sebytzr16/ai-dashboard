@@ -58,12 +58,18 @@ function connectionIdFor(integrationId: Id): Id {
   return `integration:${integrationId}`;
 }
 
+/** Authoritative per-integration enablement, applied to snapshot connections as well as route-made ones. */
+interface IntegrationEnablement {
+  enabled: boolean;
+  connection: Connection | null;
+}
+
 export function registerIntegrationRoutes(
   app: FastifyInstance,
   snapshot: () => DashboardSnapshot,
   deps: IntegrationRouteDeps = {},
 ): void {
-  const enabled = new Map<Id, Connection>();
+  const enablement = new Map<Id, IntegrationEnablement>();
   const discovery = new DiscoveryService();
   let cachedDetection: { at: number; entries: readonly IntegrationDetectionView[] } | null = null;
 
@@ -98,14 +104,61 @@ export function registerIntegrationRoutes(
     }
   }
 
-  function healthFor(integrationId: Id, view: DashboardSnapshot): AdapterHealthPayload {
+  function isDisabled(integrationId: Id): boolean {
+    return enablement.get(integrationId)?.enabled === false;
+  }
+
+  function snapshotConnection(integrationId: Id, view: DashboardSnapshot): Connection | null {
     for (let index = view.connections.length - 1; index >= 0; index -= 1) {
       const connection = view.connections[index];
-      if (connection?.integrationId === integrationId) return connection.health;
+      if (connection?.integrationId === integrationId) return connection;
     }
-    const local = enabled.get(integrationId);
-    if (local) return local.health;
+    return null;
+  }
+
+  function knownConnection(integrationId: Id, view: DashboardSnapshot): Connection | null {
+    return snapshotConnection(integrationId, view) ?? enablement.get(integrationId)?.connection ?? null;
+  }
+
+  function disabledConnection(integrationId: Id, existing: Connection | null, label?: string): Connection {
+    return {
+      id: existing?.id ?? connectionIdFor(integrationId),
+      integrationId,
+      label: label ?? existing?.label ?? integrationId,
+      health: {
+        status: 'disconnected',
+        lastEventAt: existing?.health.lastEventAt ?? null,
+        reason: 'Integration disabled locally',
+      },
+    };
+  }
+
+  function healthFor(integrationId: Id, view: DashboardSnapshot): AdapterHealthPayload {
+    const state = enablement.get(integrationId);
+    if (state?.enabled === false) {
+      return {
+        status: 'disconnected',
+        lastEventAt: state.connection?.health.lastEventAt ?? snapshotConnection(integrationId, view)?.health.lastEventAt ?? null,
+        reason: 'Integration disabled locally',
+      };
+    }
+    const connected = snapshotConnection(integrationId, view);
+    if (connected) return connected.health;
+    if (state?.connection) return state.connection.health;
     return { status: 'disconnected', lastEventAt: null, reason: 'Integration detected but not enabled' };
+  }
+
+  function visibleConnections(view: DashboardSnapshot): Connection[] {
+    const connections = new Map<Id, Connection>();
+    for (const connection of view.connections) {
+      if (!isDisabled(connection.integrationId)) connections.set(connection.id, connection);
+    }
+    for (const [integrationId, state] of enablement) {
+      if (!state.enabled || !state.connection) continue;
+      if (isDisabled(integrationId)) continue;
+      if (!connections.has(state.connection.id)) connections.set(state.connection.id, state.connection);
+    }
+    return [...connections.values()];
   }
 
   app.get('/api/v1/integrations', async (): Promise<IntegrationsResponse> => {
@@ -115,8 +168,7 @@ export function registerIntegrationRoutes(
     for (const entry of detection.entries) health[entry.integrationId] = healthFor(entry.integrationId, view);
     return {
       integrations: view.integrations,
-      connections: [...view.connections, ...enabled.values()].filter((connection, index, list) =>
-        list.findIndex((candidate) => candidate.id === connection.id) === index),
+      connections: visibleConnections(view),
       detected: detection.entries,
       health,
       discovery: detection.discovery,
@@ -136,26 +188,17 @@ export function registerIntegrationRoutes(
       return reply.code(404).send({ code: 'integration_not_detected', message: 'Integration was not detected on this machine' });
     }
 
-    const existing = enabled.get(parsed.integrationId);
-    if (existing && !parsed.enabled) {
-      const disabled: Connection = {
-        ...existing,
-        health: { status: 'disconnected', lastEventAt: existing.health.lastEventAt, reason: 'Integration disabled locally' },
-      };
-      enabled.delete(parsed.integrationId);
-      return reply.code(200).send({ connection: disabled });
-    }
+    const existing = knownConnection(parsed.integrationId, snapshot());
     if (!parsed.enabled) {
-      const disabled: Connection = {
-        id: connectionIdFor(parsed.integrationId),
-        integrationId: parsed.integrationId,
-        label: parsed.label ?? entry.integrationId,
-        health: { status: 'disconnected', lastEventAt: null, reason: 'Integration disabled locally' },
-      };
+      const disabled = disabledConnection(parsed.integrationId, existing, parsed.label);
+      enablement.set(parsed.integrationId, { enabled: false, connection: null });
       return reply.code(200).send({ connection: disabled });
     }
 
-    if (existing) return reply.code(200).send({ connection: existing });
+    const state = enablement.get(parsed.integrationId);
+    if (state?.enabled === true && state.connection) {
+      return reply.code(200).send({ connection: state.connection });
+    }
     try {
       const connection = await setEnabled(parsed.integrationId, true, parsed.label);
       const normalized: Connection = {
@@ -165,7 +208,7 @@ export function registerIntegrationRoutes(
         health: connection.health,
         ...(connection.projectId ? { projectId: connection.projectId } : {}),
       };
-      enabled.set(parsed.integrationId, normalized);
+      enablement.set(parsed.integrationId, { enabled: true, connection: normalized });
       return reply.code(200).send({ connection: normalized });
     } catch {
       return reply.code(500).send({ code: 'connection_failed', message: 'Integration could not be enabled' });

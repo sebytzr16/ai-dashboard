@@ -1,14 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { PairedDeviceSummary } from '@aidash/contracts';
+import type { DashboardSettings, PairedDeviceSummary } from '@aidash/contracts';
 import { ApiRequestError } from '../../src/net/api';
 import { IntegrationsCard } from '../../src/screens/settings/cards/IntegrationsCard';
-import { WifiCard } from '../../src/screens/settings/cards/WifiCard';
+import { PairedDeviceRow, WifiCard } from '../../src/screens/settings/cards/WifiCard';
 import {
-  applySettingsChange, buildIntegrationRows, capabilitySummary, confirmRevoke,
-  nextWizardStep, previousWizardStep, requiresCaptureConfirmation, shouldAutoOpenSetup,
-  thresholdPatch, wizardProgress,
+  IDLE_REVOKE_FLOW, applySettingsChange, autoDeleteOptions, buildIntegrationRows, capabilitySummary,
+  confirmRevoke, maxStorageOptions, nextWizardStep, previousWizardStep, reduceRevokeFlow,
+  requestRevoke, requiresCaptureConfirmation, shouldAutoOpenSetup, thresholdPatch, wizardProgress,
+  workSessionStatusLabel,
 } from '../../src/screens/settings/logic';
+import { rebaseSettingsPatch } from '../../src/screens/settings/useSettingsSave';
 import {
   claudeTool, degradedFixture, detectedFixture, enabledFixture, settingsFixture,
 } from './fixtures';
@@ -77,12 +79,15 @@ describe('integrations card', () => {
 });
 
 describe('pairing is host-only', () => {
-  it('hides the QR action on a non-loopback device', () => {
+  it('shows the off-host notice instead of the pairing action', () => {
     const html = renderToStaticMarkup(
       <WifiCard settings={settingsFixture} hostname="192.168.1.42" onSaved={noop} />,
     );
+    expect(html).toContain('role="note"');
     expect(html).toContain('Open Settings on the host PC to pair');
+    expect(html).toContain('Pairing can only be started from the computer that runs the AI Dashboard host service.');
     expect(html).not.toContain('Pair a tablet');
+    expect(html).not.toContain('Paired devices');
   });
 
   it('shows the pairing action on the host itself', () => {
@@ -91,6 +96,7 @@ describe('pairing is host-only', () => {
         <WifiCard settings={settingsFixture} hostname={hostname} onSaved={noop} />,
       );
       expect(html).toContain('Pair a tablet');
+      expect(html).not.toContain('Open Settings on the host PC to pair');
     }
   });
 
@@ -100,6 +106,20 @@ describe('pairing is host-only', () => {
     );
     expect(html).toContain('No internet required');
     expect(html).toContain('not encrypted on plain HTTP');
+  });
+
+  it('labels the header by LAN state rather than claiming a connection', () => {
+    const loopback = renderToStaticMarkup(
+      <WifiCard settings={settingsFixture} hostname="127.0.0.1" onSaved={noop} />,
+    );
+    expect(loopback).toContain('Loopback only');
+    expect(loopback).not.toContain('LAN enabled');
+
+    const lan = renderToStaticMarkup(
+      <WifiCard settings={{ ...settingsFixture, lanEnabled: true }} hostname="127.0.0.1" onSaved={noop} />,
+    );
+    expect(lan).toContain('LAN enabled');
+    expect(lan).not.toContain('Status: Connected');
   });
 });
 
@@ -111,12 +131,69 @@ describe('revoke requires confirmation', () => {
     lastSeen: null,
   };
 
-  it('does not call the revoke API until the dialog confirm is accepted', async () => {
+  it('opens the dialog on request without calling the revoke API', async () => {
+    const revoke = vi.fn(async (_deviceId: string): Promise<void> => undefined);
+    const requested = reduceRevokeFlow(IDLE_REVOKE_FLOW, { type: 'request', device });
+    expect(requested.target).toBe(device);
+    expect(requested.revoking).toBe(false);
+    expect(requested.error).toBeNull();
+    // The dialog is open but nothing was confirmed, so the API gate stays closed.
+    expect(IDLE_REVOKE_FLOW.target).toBeNull();
+    await expect(confirmRevoke(IDLE_REVOKE_FLOW.target, revoke)).resolves.toBe(false);
+    expect(revoke).not.toHaveBeenCalled();
+    expect(reduceRevokeFlow(requested, { type: 'close' }).target).toBeNull();
+  });
+
+  it('renders a paired device row whose Revoke action is never fired by rendering', () => {
+    const onRevoke = vi.fn();
+    const html = renderToStaticMarkup(<PairedDeviceRow device={device} onRevoke={onRevoke} />);
+    expect(html).toContain('Galaxy Tab S5e');
+    expect(html).toContain('Revoke');
+    expect(html).toContain('Last seen never');
+    expect(onRevoke).not.toHaveBeenCalled();
+  });
+
+  it('row click handler only selects the target and never revokes', () => {
+    const revoke = vi.fn(async (_deviceId: string): Promise<void> => undefined);
+    const actions: Parameters<typeof reduceRevokeFlow>[1][] = [];
+    requestRevoke((action) => { actions.push(action); }, device);
+    expect(actions).toEqual([{ type: 'request', device }]);
+    expect(revoke).not.toHaveBeenCalled();
+    const first = actions[0];
+    if (!first) throw new Error('requestRevoke did not dispatch');
+    const opened = reduceRevokeFlow(IDLE_REVOKE_FLOW, first);
+    expect(opened.target).toBe(device);
+  });
+
+  it('calls the revoke API only after the dialog is confirmed', async () => {
+    const revoke = vi.fn(async (_deviceId: string): Promise<void> => undefined);
+    const requested = reduceRevokeFlow(IDLE_REVOKE_FLOW, { type: 'request', device });
+    const confirmed = reduceRevokeFlow(requested, { type: 'confirm' });
+    expect(confirmed.revoking).toBe(true);
+
+    await expect(confirmRevoke(confirmed.target, revoke)).resolves.toBe(true);
+    expect(revoke).toHaveBeenCalledWith('device-1');
+
+    const done = reduceRevokeFlow(confirmed, { type: 'success', device });
+    expect(done.target).toBeNull();
+    expect(done.notice).toBe('Galaxy Tab S5e was revoked.');
+  });
+
+  it('keeps the dialog open with the host error when revocation fails', () => {
+    const requested = reduceRevokeFlow(IDLE_REVOKE_FLOW, { type: 'request', device });
+    const failed = reduceRevokeFlow(reduceRevokeFlow(requested, { type: 'confirm' }), {
+      type: 'failure',
+      message: 'The device could not be revoked.',
+    });
+    expect(failed.target).toBe(device);
+    expect(failed.revoking).toBe(false);
+    expect(failed.error).toBe('The device could not be revoked.');
+  });
+
+  it('does nothing for an empty target', async () => {
     const revoke = vi.fn(async (_deviceId: string): Promise<void> => undefined);
     await expect(confirmRevoke(null, revoke)).resolves.toBe(false);
     expect(revoke).not.toHaveBeenCalled();
-    await expect(confirmRevoke(device, revoke)).resolves.toBe(true);
-    expect(revoke).toHaveBeenCalledWith('device-1');
   });
 });
 
@@ -164,6 +241,58 @@ describe('settings save', () => {
   });
 });
 
+describe('settings save merging', () => {
+  it('keeps a sibling toggle saved while a second patch was built from the old document', () => {
+    const latest: DashboardSettings = {
+      ...settingsFixture,
+      notifications: { ...settingsFixture.notifications, agentErrors: false },
+    };
+    const stalePatch = { notifications: { ...settingsFixture.notifications, stalled: false } };
+    const rebased = rebaseSettingsPatch(latest, settingsFixture, stalePatch);
+    expect(rebased.notifications).toMatchObject({ agentErrors: false, stalled: false, taskCompleted: true });
+    expect(Object.keys(rebased)).toEqual(['notifications']);
+  });
+
+  it('rebases threshold patches without dropping the other threshold', () => {
+    const latest: DashboardSettings = {
+      ...settingsFixture,
+      thresholds: { ...settingsFixture.thresholds, stallMinutes: 12 },
+    };
+    const rebased = rebaseSettingsPatch(latest, settingsFixture, thresholdPatch(settingsFixture, { contextWarnPct: 70 }));
+    expect(rebased.thresholds).toEqual({ stallMinutes: 12, contextWarnPct: 70 });
+  });
+
+  it('passes scalar patches through unchanged', () => {
+    const rebased = rebaseSettingsPatch(settingsFixture, settingsFixture, { privacyMode: true });
+    expect(rebased).toEqual({ privacyMode: true });
+  });
+});
+
+describe('temporary conversation choices', () => {
+  it('appends a stored auto-delete value that is not one of the presets', () => {
+    const values = autoDeleteOptions(48).map((option) => option.value);
+    expect(values).toContain('48');
+    expect(autoDeleteOptions(48).find((option) => option.value === '48')?.label).toBe('After 48 hours');
+    expect(autoDeleteOptions(null).map((option) => option.value)).toEqual(['session', '1', '24', '168']);
+    expect(autoDeleteOptions(24)).toHaveLength(4);
+  });
+
+  it('appends a stored storage size that is not one of the presets', () => {
+    expect(maxStorageOptions(128).map((option) => option.value)).toContain('128');
+    expect(maxStorageOptions(2048).at(-1)?.label).toBe('2 GB');
+    expect(maxStorageOptions(64)).toHaveLength(4);
+    expect(maxStorageOptions(1024).find((option) => option.value === '1024')?.label).toBe('1 GB');
+  });
+});
+
+describe('work session status label', () => {
+  it('maps the raw status enum to readable text', () => {
+    expect(workSessionStatusLabel('active')).toBe('Active');
+    expect(workSessionStatusLabel('closing')).toBe('Closing');
+    expect(workSessionStatusLabel('closed')).toBe('Closed');
+  });
+});
+
 describe('wizard navigation', () => {
   it('walks the four steps without leaving the range', () => {
     expect(nextWizardStep('detect')).toBe('monitor');
@@ -178,21 +307,30 @@ describe('wizard navigation', () => {
 });
 
 describe('first-run setup visibility', () => {
-  it('opens on request, or on first run with no integrations and no agents', () => {
+  it('opens on request, or on a live first run with no integrations and no agents', () => {
     expect(shouldAutoOpenSetup({
-      setupRequested: true, setupDone: true, ready: true, enabledIntegrations: 2, agentCount: 4,
+      setupRequested: true, setupDone: true, ready: true, enabledIntegrations: 2, agentCount: 4, mode: 'demo',
     })).toBe(true);
     expect(shouldAutoOpenSetup({
-      setupRequested: false, setupDone: false, ready: true, enabledIntegrations: 0, agentCount: 0,
+      setupRequested: false, setupDone: false, ready: true, enabledIntegrations: 0, agentCount: 0, mode: 'live',
     })).toBe(true);
     expect(shouldAutoOpenSetup({
-      setupRequested: false, setupDone: true, ready: true, enabledIntegrations: 0, agentCount: 0,
+      setupRequested: false, setupDone: true, ready: true, enabledIntegrations: 0, agentCount: 0, mode: 'live',
     })).toBe(false);
     expect(shouldAutoOpenSetup({
-      setupRequested: false, setupDone: false, ready: true, enabledIntegrations: 1, agentCount: 0,
+      setupRequested: false, setupDone: false, ready: true, enabledIntegrations: 1, agentCount: 0, mode: 'live',
     })).toBe(false);
     expect(shouldAutoOpenSetup({
-      setupRequested: false, setupDone: false, ready: false, enabledIntegrations: 0, agentCount: 0,
+      setupRequested: false, setupDone: false, ready: false, enabledIntegrations: 0, agentCount: 0, mode: 'live',
     })).toBe(false);
+  });
+
+  it('never auto-opens over demo data', () => {
+    expect(shouldAutoOpenSetup({
+      setupRequested: false, setupDone: false, ready: true, enabledIntegrations: 0, agentCount: 0, mode: 'demo',
+    })).toBe(false);
+    expect(shouldAutoOpenSetup({
+      setupRequested: false, setupDone: false, ready: true, enabledIntegrations: 0, agentCount: 0, mode: null,
+    })).toBe(true);
   });
 });

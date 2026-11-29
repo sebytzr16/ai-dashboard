@@ -1,6 +1,6 @@
 import type {
   AdapterCapabilities, AgentStatus, DashboardSettings, IntegrationsResponse, NotificationSettings,
-  PairedDeviceSummary, ThresholdSettings, Timestamp, ToolIntegration, UpdateSettingsRequest,
+  PairedDeviceSummary, ThresholdSettings, Timestamp, ToolIntegration, UpdateSettingsRequest, WorkSession,
 } from '@aidash/contracts';
 import QRCode from 'qrcode';
 import { ApiRequestError } from '../../net/api';
@@ -203,6 +203,58 @@ export function formatCountdown(seconds: number | null): string {
   return minutes > 0 ? `${minutes}m ${String(rest).padStart(2, '0')}s` : `${rest}s`;
 }
 
+export interface SelectOption {
+  value: string;
+  label: string;
+}
+
+const AUTO_DELETE_OPTIONS: readonly SelectOption[] = [
+  { value: 'session', label: 'When the WorkSession ends' },
+  { value: '1', label: 'After 1 hour' },
+  { value: '24', label: 'After 24 hours' },
+  { value: '168', label: 'After 7 days' },
+];
+
+const MAX_STORAGE_MB = [16, 64, 256, 1024] as const;
+
+function formatStorageMB(size: number): string {
+  return size >= 1024 && size % 1024 === 0 ? `${size / 1024} GB` : `${size} MB`;
+}
+
+/**
+ * Fixed options plus the stored value when it is outside the list, so a host
+ * value such as 48 hours never renders an empty select.
+ */
+export function autoDeleteOptions(autoDeleteHours: number | null): readonly SelectOption[] {
+  if (autoDeleteHours === null) return AUTO_DELETE_OPTIONS;
+  const value = String(autoDeleteHours);
+  if (AUTO_DELETE_OPTIONS.some((option) => option.value === value)) return AUTO_DELETE_OPTIONS;
+  return [...AUTO_DELETE_OPTIONS, { value, label: `After ${autoDeleteHours} hour${autoDeleteHours === 1 ? '' : 's'}` }];
+}
+
+/** Fixed storage presets plus the stored size when it is not one of them. */
+export function maxStorageOptions(maxContentMB: number): readonly SelectOption[] {
+  const options: readonly SelectOption[] = MAX_STORAGE_MB.map((size) => ({
+    value: String(size),
+    label: formatStorageMB(size),
+  }));
+  if (!Number.isInteger(maxContentMB) || maxContentMB <= 0) return options;
+  const value = String(maxContentMB);
+  if (options.some((option) => option.value === value)) return options;
+  return [...options, { value, label: formatStorageMB(maxContentMB) }];
+}
+
+export const WORK_SESSION_STATUS_LABEL: Readonly<Record<WorkSession['status'], string>> = {
+  active: 'Active',
+  closing: 'Closing',
+  closed: 'Closed',
+};
+
+/** Human label for the raw WorkSession status enum. */
+export function workSessionStatusLabel(status: WorkSession['status']): string {
+  return WORK_SESSION_STATUS_LABEL[status];
+}
+
 /** Pairing QR: white modules on a dark tile. */
 export async function renderPairingQr(pairingUrl: string, width = 220): Promise<string> {
   return QRCode.toString(pairingUrl, {
@@ -226,6 +278,53 @@ export async function confirmRevoke(
   if (!target) return false;
   await revoke(target.deviceId);
   return true;
+}
+
+export interface RevokeFlowState {
+  target: PairedDeviceSummary | null;
+  revoking: boolean;
+  error: string | null;
+  notice: string | null;
+}
+
+export type RevokeFlowAction =
+  | { type: 'request'; device: PairedDeviceSummary }
+  | { type: 'confirm' }
+  | { type: 'success'; device: PairedDeviceSummary }
+  | { type: 'failure'; message: string }
+  | { type: 'close' };
+
+export const IDLE_REVOKE_FLOW: RevokeFlowState = { target: null, revoking: false, error: null, notice: null };
+
+/**
+ * Row click handler: it only selects the device so the dialog can open. The
+ * revoke API is never reachable from this handler.
+ */
+export function requestRevoke(
+  dispatch: (action: RevokeFlowAction) => void,
+  device: PairedDeviceSummary,
+): void {
+  dispatch({ type: 'request', device });
+}
+
+/**
+ * Selecting a row only opens the confirmation dialog; the revoke API is never
+ * reachable from the 'request' transition.
+ */
+export function reduceRevokeFlow(state: RevokeFlowState, action: RevokeFlowAction): RevokeFlowState {
+  switch (action.type) {
+    case 'request':
+      return { target: action.device, revoking: false, error: null, notice: null };
+    case 'confirm':
+      if (state.target === null || state.revoking) return state;
+      return { ...state, revoking: true, error: null };
+    case 'success':
+      return { target: null, revoking: false, error: null, notice: `${action.device.name || 'The device'} was revoked.` };
+    case 'failure':
+      return { ...state, revoking: false, error: action.message };
+    case 'close':
+      return state.revoking ? state : { ...state, target: null, error: null };
+  }
 }
 
 export function elapsedMs(startedAt: Timestamp | null, now = Date.now()): number | null {
@@ -269,11 +368,18 @@ export interface SetupVisibilityInput {
   ready: boolean;
   enabledIntegrations: number;
   agentCount: number;
+  /** Snapshot mode; demo data never opens the wizard on its own. */
+  mode: 'demo' | 'live' | null;
 }
 
-/** First run: no enabled tool and no agents yet, unless the user asked for the wizard explicitly. */
+/**
+ * First run: no enabled tool and no agents yet, unless the user asked for the
+ * wizard explicitly. Demo snapshots never auto-open it because their fixtures
+ * are not a real installation.
+ */
 export function shouldAutoOpenSetup(input: SetupVisibilityInput): boolean {
   if (input.setupRequested) return true;
+  if (input.mode === 'demo') return false;
   if (!input.ready) return false;
   return !input.setupDone && input.enabledIntegrations === 0 && input.agentCount === 0;
 }

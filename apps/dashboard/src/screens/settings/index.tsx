@@ -83,10 +83,11 @@ export function DashboardSettingsScreen() {
       ready,
       enabledIntegrations: integrations?.connections.length ?? 0,
       agentCount,
+      mode,
     })) {
       setWizardOpen(true);
     }
-  }, [agentCount, integrations, integrationsError, settings, wizardDismissed, wizardOpen]);
+  }, [agentCount, integrations, integrationsError, mode, settings, wizardDismissed, wizardOpen]);
 
   function closeWizard(): void {
     markSetupDone();
