@@ -10,7 +10,7 @@ This builds everything and serves the dashboard at http://127.0.0.1:4317 (live m
 
 - **Demo data instead of your real tools:** `npm run demo`, then open http://127.0.0.1:5173.
 - **Development with hot reload:** `npm run dev`, then open http://127.0.0.1:5173.
-- **Checks:** `npm run typecheck` and `npm test` (host 423 tests, dashboard 353, all passing).
+- **Checks:** `npm run typecheck` and `npm test` (host 423 tests, dashboard 354, all passing).
 
 ## First use (live mode)
 
@@ -56,6 +56,5 @@ Tested for real on the Galaxy Tab S5e (portrait) and the laptop (1456×700): Ove
 
 - The Active agents count includes group rows.
 - Performance shows "No samples yet" for an agent idle in the last minute (by design: it is a 1-minute window).
-- On the Task card, the Claude Code step in progress is listed as "Pending" (the Stage line shows it correctly).
 - The throughput chart can dip briefly after a tool is turned off and on again.
 - Five empty folders on the Desktop (`aidash-w5`, `aidash-w6`, `aidash-pair`, `aidash-sec`, `aidash-optin`) could not be removed because a process held them. They are empty; delete them after a reboot.
