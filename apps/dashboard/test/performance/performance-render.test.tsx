@@ -148,6 +148,10 @@ describe('performance scoping render', () => {
     expect(unscoped).not.toContain('Loading performance');
     expect(unscoped).toContain('Token usage, throughput and context for the current WorkSession.');
     expect(unscoped).toContain('$1.50');
+    // Desktop width renders the filter detail open behind the one-line summary row.
+    expect(unscoped).toContain('All providers · All models · All agents · All projects');
+    expect(unscoped).toContain('aria-controls="perf-filter-detail"');
+    expect((unscoped.match(/data-compact="true"/g) ?? [])).toHaveLength(8);
 
     holder.state = storeState('p1');
     const scoped = renderToStaticMarkup(<Performance />);

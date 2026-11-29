@@ -44,6 +44,25 @@ export function hasActiveFilters(filters: PerformanceFilters): boolean {
     filters.agentId !== null || filters.projectId !== null;
 }
 
+/**
+ * One-line summary of the chip filters, e.g. "All providers · All models · All agents
+ * · All projects". Active values use the same display labels as the chips; a value
+ * without a label (the snapshot changed under the filter) stays generic so a raw id
+ * never leaks into the summary.
+ */
+export function filterSummaryText(
+  filters: PerformanceFilters,
+  agentLabel: string | null = null,
+  projectLabel: string | null = null,
+): string {
+  return [
+    filters.provider ?? 'All providers',
+    filters.model ?? 'All models',
+    filters.agentId === null ? 'All agents' : agentLabel ?? 'Selected agent',
+    filters.projectId === null ? 'All projects' : projectLabel ?? 'Selected project',
+  ].join(' · ');
+}
+
 export function uniqueSorted(values: readonly (string | null | undefined)[]): string[] {
   const set = new Set<string>();
   for (const value of values) if (value) set.add(value);

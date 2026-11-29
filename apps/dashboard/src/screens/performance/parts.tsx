@@ -1,7 +1,8 @@
 import {
-  AlertTriangle, ArrowDownToLine, ArrowUpFromLine, Coins, Cpu, Database, Gauge, HardDrive, Hash,
-  MemoryStick, Radio, Save, Timer,
+  AlertTriangle, ArrowDownToLine, ArrowUpFromLine, ChevronDown, Coins, Cpu, Database, Filter, Gauge,
+  HardDrive, Hash, MemoryStick, Radio, Save, Timer,
 } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import type { AgentInstance, DashboardSnapshot, Measured, MetricSample } from '@aidash/contracts';
 import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatTile, Tag, Tooltip,
@@ -14,8 +15,8 @@ import { Histogram } from '../../components/charts/Histogram';
 import { CHART_COLORS } from '../../components/charts/palette';
 import { costTileModel } from '../overview/StatRow';
 import type {
-  AgentContextRow, AgentShare, BreakdownRow, PerfTotals, PerfValue, QuotaRow, RateMeasurement,
-  ResourceRow, TokenSegment,
+  AgentContextRow, AgentShare, BreakdownRow, PerfTotals, PerfValue, PerformanceFilters, QuotaRow,
+  RateMeasurement, ResourceRow, TokenSegment,
 } from './helpers';
 import { RATE_LABEL, historyRetentionOn } from './helpers';
 
@@ -34,12 +35,15 @@ export interface FilterChipsProps {
   value: string | null;
   allLabel?: string;
   onChange: (value: string | null) => void;
+  /** Keep the chips on one non-wrapping, horizontally scrollable row. */
+  scroll?: boolean;
 }
 
-export function FilterChips({ label, options, value, allLabel = 'All', onChange }: FilterChipsProps) {
-  return (
-    <div className="perf-filter" role="group" aria-label={`Filter by ${label.toLowerCase()}`}>
-      <span className="perf-filter-label">{label}</span>
+export function FilterChips({
+  label, options, value, allLabel = 'All', onChange, scroll = false,
+}: FilterChipsProps) {
+  const chips = (
+    <>
       <button
         type="button"
         className="perf-chip"
@@ -60,6 +64,16 @@ export function FilterChips({ label, options, value, allLabel = 'All', onChange 
           <span className="truncate">{option.label}</span>
         </button>
       ))}
+    </>
+  );
+  return (
+    <div
+      className={scroll ? 'perf-filter perf-filter-scroll' : 'perf-filter'}
+      role="group"
+      aria-label={`Filter by ${label.toLowerCase()}`}
+    >
+      <span className="perf-filter-label">{label}</span>
+      {scroll ? <div className="perf-chip-scroll">{chips}</div> : chips}
     </div>
   );
 }
@@ -111,6 +125,110 @@ export function PeriodSelector({ workSession, period, onChange }: PeriodSelector
   );
 }
 
+/** Below this viewport width the filter card starts collapsed on the wall tablet. */
+export const FILTER_COLLAPSE_MAX_WIDTH = 1100;
+
+/** Tracks the window width, so the collapsed-by-default choice survives rotation. */
+function useWideViewport(minWidth: number): boolean {
+  const [wide, setWide] = useState(
+    () => (typeof window === 'undefined' ? true : window.innerWidth >= minWidth),
+  );
+  useEffect(() => {
+    const update = (): void => setWide(window.innerWidth >= minWidth);
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, [minWidth]);
+  return wide;
+}
+
+export interface PerformanceFilterBarProps {
+  workSession: DashboardSnapshot['workSession'];
+  period: Period;
+  onPeriodChange: (period: Period) => void;
+  providerOptions: readonly ChipOption[];
+  modelOptions: readonly ChipOption[];
+  agentOptions: readonly ChipOption[];
+  projectOptions: readonly ChipOption[];
+  filters: PerformanceFilters;
+  onFiltersChange: (patch: Partial<PerformanceFilters>) => void;
+  /** One-line text of the active chips, e.g. "All providers · All models · …". */
+  summary: string;
+  onClear: () => void;
+  showClear: boolean;
+}
+
+/**
+ * Filters collapse into a single summary row on the wall tablet: the eleven agent
+ * chips used to wrap into three rows and push the KPIs below the fold. The detail
+ * section starts collapsed under 1100 px and opens on tap; the summary row stays
+ * visible either way so the active filters are never hidden.
+ */
+export function PerformanceFilterBar({
+  workSession, period, onPeriodChange, providerOptions, modelOptions, agentOptions,
+  projectOptions, filters, onFiltersChange, summary, onClear, showClear,
+}: PerformanceFilterBarProps) {
+  const wide = useWideViewport(FILTER_COLLAPSE_MAX_WIDTH);
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? wide;
+  return (
+    <section className="perf-toolbar" aria-label="Performance filters and period">
+      <div className="perf-summary">
+        <p className="perf-summary-text" title={summary}>{summary}</p>
+        <button
+          type="button"
+          className="btn btn-quiet xs perf-summary-toggle"
+          aria-expanded={open}
+          aria-controls="perf-filter-detail"
+          onClick={() => setUserOpen(!open)}
+        >
+          <Filter size={14} aria-hidden="true" />
+          Filters
+          <ChevronDown size={14} aria-hidden="true" className="perf-summary-chevron" />
+        </button>
+      </div>
+      {open ? (
+        <div className="perf-filter-detail" id="perf-filter-detail">
+          <PeriodSelector workSession={workSession} period={period} onChange={onPeriodChange} />
+          <FilterChips
+            label="Provider"
+            options={providerOptions}
+            value={filters.provider}
+            onChange={(value) => onFiltersChange({ provider: value })}
+            scroll
+          />
+          <FilterChips
+            label="Model"
+            options={modelOptions}
+            value={filters.model}
+            onChange={(value) => onFiltersChange({ model: value })}
+            scroll
+          />
+          <FilterChips
+            label="Agent"
+            options={agentOptions}
+            value={filters.agentId}
+            onChange={(value) => onFiltersChange({ agentId: value })}
+            scroll
+          />
+          <FilterChips
+            label="Project"
+            options={projectOptions}
+            value={filters.projectId}
+            onChange={(value) => onFiltersChange({ projectId: value })}
+            scroll
+          />
+          {showClear ? (
+            <button type="button" className="btn btn-quiet xs perf-clear" onClick={onClear}>
+              Clear filters
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 function QualityNote({ value, label }: { value: PerfValue; label?: string }) {
   if (value.value === null || value.quality === 'exact') return null;
   return (
@@ -142,38 +260,44 @@ export function PerformanceKpiRow({ totals, rate, costSample = null }: Performan
       };
   const cost = costTileModel(reportedCost, costSample);
   return (
-    <section className="stat-grid" aria-label="Performance summary">
+    <section className="stat-grid perf-kpis" aria-label="Performance summary">
       <StatTile
+        compact
         label="Total tokens"
         icon={<Hash size={15} />}
         value={<MeasuredValue value={totals.total.value} format={formatCompact} unavailableReason="Token totals are not reported by this source" />}
         meta={<QualityNote value={totals.total} />}
       />
       <StatTile
+        compact
         label="Input"
         icon={<ArrowDownToLine size={15} />}
         value={<MeasuredValue value={totals.input.value} format={formatCompact} unavailableReason="Input token counts are not reported" />}
         meta={<QualityNote value={totals.input} />}
       />
       <StatTile
+        compact
         label="Output"
         icon={<ArrowUpFromLine size={15} />}
         value={<MeasuredValue value={totals.output.value} format={formatCompact} unavailableReason="Output token counts are not reported" />}
         meta={<QualityNote value={totals.output} />}
       />
       <StatTile
+        compact
         label="Cache read"
         icon={<Database size={15} />}
         value={<MeasuredValue value={totals.cacheRead.value} format={formatCompact} unavailableReason="Cache reads are not reported" />}
         meta={<QualityNote value={totals.cacheRead} />}
       />
       <StatTile
+        compact
         label="Cache write"
         icon={<Save size={15} />}
         value={<MeasuredValue value={totals.cacheWrite.value} format={formatCompact} unavailableReason="Cache writes are not reported" />}
         meta={<QualityNote value={totals.cacheWrite} />}
       />
       <StatTile
+        compact
         label="Avg tokens/s"
         icon={<Gauge size={15} />}
         value={(
@@ -194,6 +318,7 @@ export function PerformanceKpiRow({ totals, rate, costSample = null }: Performan
         )}
       />
       <StatTile
+        compact
         label="Est. cost"
         icon={<Coins size={15} />}
         value={(
@@ -211,11 +336,11 @@ export function PerformanceKpiRow({ totals, rate, costSample = null }: Performan
               {...(cost.asOf === undefined ? {} : { asOf: cost.asOf })}
             />
             {cost.currency ? <span>{cost.currency}</span> : null}
-            {cost.estimated ? <span>estimated from catalog</span> : null}
           </>
         )}
       />
       <StatTile
+        compact
         label="Errors"
         icon={<AlertTriangle size={15} />}
         tone={errorsKnown && (totals.errors.value ?? 0) > 0 ? 'danger' : 'neutral'}

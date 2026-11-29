@@ -15,6 +15,128 @@
   min-width: 0;
 }
 
+/* ---------- collapsed filter summary ---------- */
+
+.perf-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.perf-summary-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.perf-summary-toggle {
+  flex: 0 0 auto;
+  min-height: var(--touch-target);
+}
+
+.perf-summary-chevron {
+  transition: transform var(--motion-fast) ease;
+}
+
+.perf-summary-toggle[aria-expanded="true"] .perf-summary-chevron {
+  transform: rotate(180deg);
+}
+
+.perf-filter-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* One row per chip group; the chips scroll sideways instead of wrapping into rows. */
+.perf-filter.perf-filter-scroll {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+.perf-chip-scroll {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-bottom: 2px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+.perf-chip-scroll .perf-chip {
+  flex: 0 0 auto;
+}
+
+/* ---------- compact KPI tiles (wall tablet) ---------- */
+
+.stat-grid.perf-kpis {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+@container page (min-width: 900px) {
+  .stat-grid.perf-kpis {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.perf-kpis .stat-tile[data-compact="true"] {
+  gap: 2px;
+  min-height: 92px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  box-shadow: none;
+}
+
+.perf-kpis .stat-tile[data-compact="true"] .stat-head {
+  font-size: 10px;
+  letter-spacing: .04em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.perf-kpis .stat-tile[data-compact="true"] .stat-head svg {
+  width: 12px;
+  height: 12px;
+}
+
+.perf-kpis .stat-tile[data-compact="true"] .stat-value {
+  font-size: 1.25rem;
+  line-height: 1.2;
+  gap: var(--space-1);
+}
+
+.perf-kpis .stat-tile[data-compact="true"] .stat-value > * {
+  min-width: 0;
+}
+
+.perf-kpis .stat-tile[data-compact="true"] .stat-meta {
+  min-height: 0;
+  flex-wrap: nowrap;
+  gap: var(--space-1);
+  font-size: 10px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.perf-kpis .stat-tile[data-compact="true"] .stat-meta > * {
+  flex: 0 0 auto;
+}
+
+.perf-kpis .stat-tile[data-compact="true"] .stat-meta > :nth-child(n + 3) {
+  display: none;
+}
+
 .perf-filter {
   display: flex;
   align-items: center;

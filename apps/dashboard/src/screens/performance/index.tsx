@@ -9,16 +9,16 @@ import { lastValue } from '../../components/charts';
 import { requestReconnect } from '../../net/stream';
 import { EmptyState, Panel, SkeletonPanel, Tag } from '../../components/ui';
 import {
-  ContextOccupancyPanel, FilterChips, LatencyPanel, PerformanceKpiRow, PeriodSelector, QuotaPanel,
+  ContextOccupancyPanel, LatencyPanel, PerformanceFilterBar, PerformanceKpiRow, QuotaPanel,
   ResourcesPanel, TokenBreakdownPanel,
 } from './parts';
 import type { ChipOption, Period } from './parts';
 import { SpeedSeriesPanel } from './SpeedSeriesPanel';
 import {
   EMPTY_FILTERS, RATE_LABEL, agentTokenShares, breakdownBy, contextRows, costSampleForScope, filterAgents,
-  hasActiveFilters, historyRetentionOn, latestResources, performanceTotals, projectOption,
-  projectScopedAgents, quotaRows, rateMeasurement, scopedSeriesRate, selectResourceEvents, speedSeries, timingValues,
-  uniqueSorted,
+  filterSummaryText, hasActiveFilters, historyRetentionOn, latestResources, performanceTotals, projectOption,
+  projectScopedAgents, quotaRows, rateMeasurement, scopedSeriesRate, selectResourceEvents, speedSeries,
+  timingValues, uniqueSorted,
 } from './helpers';
 import type { PerfTotals, PerfValue, PerformanceFilters, RateMeasurement } from './helpers';
 import './performance.css';
@@ -188,6 +188,11 @@ export function Performance() {
     : totals;
   const rate = rateMeasurement(rateValue, speed.sampleCount > 0, totals.rate.value === null);
   const pill = connectionPill(connection, snapshotMode);
+  const summaryText = filterSummaryText(
+    filters,
+    agentOptions.find((option) => option.value === filters.agentId)?.label ?? null,
+    projectOptions.find((option) => option.value === filters.projectId)?.label ?? null,
+  );
 
   function update(patch: Partial<PerformanceFilters>): void {
     setFilters((current) => ({ ...current, ...patch }));
@@ -210,38 +215,20 @@ export function Performance() {
         </Tag>
       </header>
 
-      <section className="perf-toolbar" aria-label="Performance filters and period">
-        <PeriodSelector workSession={workSession} period={period} onChange={setPeriod} />
-        <FilterChips
-          label="Provider"
-          options={providerOptions}
-          value={filters.provider}
-          onChange={(value) => update({ provider: value })}
-        />
-        <FilterChips
-          label="Model"
-          options={modelOptions}
-          value={filters.model}
-          onChange={(value) => update({ model: value })}
-        />
-        <FilterChips
-          label="Agent"
-          options={agentOptions}
-          value={filters.agentId}
-          onChange={(value) => update({ agentId: value })}
-        />
-        <FilterChips
-          label="Project"
-          options={projectOptions}
-          value={filters.projectId}
-          onChange={(value) => update({ projectId: value })}
-        />
-        {filtered ? (
-          <button type="button" className="btn btn-quiet xs perf-clear" onClick={() => setFilters(EMPTY_FILTERS)}>
-            Clear filters
-          </button>
-        ) : null}
-      </section>
+      <PerformanceFilterBar
+        workSession={workSession}
+        period={period}
+        onPeriodChange={setPeriod}
+        providerOptions={providerOptions}
+        modelOptions={modelOptions}
+        agentOptions={agentOptions}
+        projectOptions={projectOptions}
+        filters={filters}
+        onFiltersChange={update}
+        summary={summaryText}
+        onClear={() => setFilters(EMPTY_FILTERS)}
+        showClear={filtered}
+      />
 
       {agentsAll.length === 0 ? (
         <EmptyState
