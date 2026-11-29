@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Radio } from 'lucide-react';
 import type { AgentInstance } from '@aidash/contracts';
 import { useDashboard } from '../../store';
@@ -37,11 +37,41 @@ export function TimelineStrip({ maxRows = TIMELINE_STRIP_MAX_ROWS }: TimelineStr
   const connection = useDashboard((state) => state.connection);
   const snapshotMode = useDashboard((state) => state.snapshot?.mode ?? null);
   const [filter, setFilter] = useState<TimelineCategory | 'all'>('all');
+  const [fitRows, setFitRows] = useState<number | null>(null);
   const pill = connectionPill(connection, snapshotMode);
 
+  useEffect(() => {
+    const panel = document.querySelector<HTMLElement>('.overview-timeline');
+    const body = panel?.querySelector<HTMLElement>('.panel-body');
+    if (!panel || !body) return;
+    const measure = (): void => {
+      const landscape = window.innerWidth >= 1100;
+      const bodyHeight = body.getBoundingClientRect().height;
+      const firstRow = body.querySelector<HTMLElement>('.timeline-row');
+      const rowHeight = firstRow?.getBoundingClientRect().height ?? 0;
+      if (bodyHeight <= 0 || rowHeight <= 0) return;
+      const listStyles = window.getComputedStyle(body.querySelector('.timeline-list') ?? body);
+      const gap = Number.parseFloat(listStyles.rowGap || listStyles.gap) || 0;
+      const fit = Math.max(1, Math.floor((bodyHeight + gap) / (rowHeight + gap)));
+      setFitRows(landscape ? fit : Math.min(4, fit));
+    };
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    observer?.observe(panel);
+    window.addEventListener('resize', measure);
+    document.addEventListener('fullscreenchange', measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+      document.removeEventListener('fullscreenchange', measure);
+    };
+  }, [events, filter]);
+
+  const effectiveMaxRows = fitRows ?? maxRows;
+
   const rows = useMemo(
-    () => timelineRows(events, agents, filter, privacyMode, maxRows),
-    [events, agents, filter, privacyMode, maxRows],
+    () => timelineRows(events, agents, filter, privacyMode, effectiveMaxRows),
+    [events, agents, filter, privacyMode, effectiveMaxRows],
   );
 
   return (

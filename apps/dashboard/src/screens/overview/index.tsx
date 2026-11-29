@@ -1,6 +1,6 @@
 import { Plus, Sparkles } from 'lucide-react';
 import { useMemo } from 'react';
-import type { RefObject } from 'react';
+import type { RefCallback } from 'react';
 import { useDashboard } from '../../store';
 import { resolvePanels } from '../../store/selectors';
 import { navigate } from '../../app/router';
@@ -30,7 +30,7 @@ function AddPanelTile() {
   );
 }
 
-function OverviewSkeleton({ rootRef }: { rootRef: RefObject<HTMLDivElement> }) {
+function OverviewSkeleton({ rootRef }: { rootRef: RefCallback<HTMLDivElement> }) {
   return (
     <div className="page overview-fit overview-fit-message" aria-busy="true" ref={rootRef}>
       <div className="stat-grid overview-stats" aria-hidden="true">

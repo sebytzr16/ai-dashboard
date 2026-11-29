@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import type { RefObject } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import type { RefCallback } from 'react';
 
 /** Landscape Overview layout threshold, matching the FIT-1 spec. */
 export const OVERVIEW_LANDSCAPE_MIN_WIDTH = 1100;
@@ -13,14 +13,14 @@ const MIN_FIT_HEIGHT = 0;
  * Chrome bar appears/disappears, the demo banner wraps or the orientation changes.
  */
 export function useOverviewFit<T extends HTMLElement>(): {
-  rootRef: RefObject<T>;
+  rootRef: RefCallback<T>;
   landscape: boolean;
 } {
-  const rootRef = useRef<T>(null);
+  const [root, setRoot] = useState<T | null>(null);
+  const rootRef = useCallback<RefCallback<T>>((node) => setRoot(node), []);
   const [landscape, setLandscape] = useState(true);
 
   useEffect(() => {
-    const root = rootRef.current;
     if (!root) return;
 
     const measure = (): void => {
@@ -68,7 +68,7 @@ export function useOverviewFit<T extends HTMLElement>(): {
       window.visualViewport?.removeEventListener('resize', measure);
       observer?.disconnect();
     };
-  }, []);
+  }, [root]);
 
   return { rootRef, landscape };
 }

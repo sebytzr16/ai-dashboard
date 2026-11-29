@@ -70,12 +70,16 @@
 }
 
 .page.overview-fit .stat-tile[data-compact="true"] .stat-head {
-  padding-inline-end: 62px;
+  padding-inline-end: 0;
   font-size: 10px;
   letter-spacing: .04em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.page.overview-fit .stat-tile[data-compact="true"]:has(.stat-spark) .stat-head {
+  padding-inline-end: 62px;
 }
 
 .page.overview-fit .stat-tile[data-compact="true"] .stat-value {
