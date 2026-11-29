@@ -6,6 +6,7 @@ import type {
 } from '@aidash/contracts';
 import { AdapterRegistry, registerBuiltInAdapters } from '../../src/adapters/registry.js';
 import { PollScheduler } from '../../src/adapters/shared/pollScheduler.js';
+import { adapterServesIntegration } from '../../src/observers/IntegrationEnablement.js';
 
 class StubAdapter implements Adapter {
   readonly id = 'stub';
@@ -123,5 +124,22 @@ describe('AdapterRegistry', () => {
     expect(results.find((result) => result.adapterId === 'codex')?.registered).toBe(true);
     expect(registry.create('claude-code')).not.toBeNull();
     expect(registry.create('codex')).not.toBeNull();
+  });
+
+  it('registers every catalog adapter id, so each enable request maps onto its adapter', async () => {
+    const registry = new AdapterRegistry(() => undefined);
+    const results = await registerBuiltInAdapters(registry);
+    const expected = ['claude-code', 'codex', 'opencode', 'gemini', 'qwen', 'copilot', 'lmstudio', 'cline', 'roo', 'kilo'];
+    expect(registry.ids().slice().sort()).toEqual(expected.slice().sort());
+    expect(results.every((result) => result.registered)).toBe(true);
+    for (const adapterId of expected) {
+      expect(registry.create(adapterId)).not.toBeNull();
+      expect(adapterServesIntegration(adapterId, adapterId)).toBe(true);
+    }
+    // Discovery enables the catalog integration label; the seven new adapter ids
+    // must equal it so adapterServesIntegration() finds them without aliases.
+    for (const integrationId of ['gemini', 'qwen', 'copilot', 'lmstudio', 'cline', 'roo', 'kilo']) {
+      expect(registry.ids()).toContain(integrationId);
+    }
   });
 });

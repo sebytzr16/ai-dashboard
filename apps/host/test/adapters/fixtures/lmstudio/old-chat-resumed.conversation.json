@@ -1,0 +1,75 @@
+{
+  "name": "Synthetic old chat",
+  "pinned": false,
+  "createdAt": 1577836800000,
+  "preset": "synthetic",
+  "tokenCount": 330,
+  "userLastMessagedAt": 1794200500000,
+  "assistantLastMessagedAt": 1794200600000,
+  "systemPrompt": "Synthetic system prompt old",
+  "messages": [
+    {
+      "currentlySelected": 0,
+      "versions": [
+        { "type": "singleStep", "role": "user", "content": "Synthetic old prompt" }
+      ]
+    },
+    {
+      "currentlySelected": 0,
+      "versions": [
+        {
+          "type": "multiStep",
+          "role": "assistant",
+          "steps": [
+            {
+              "type": "contentBlock",
+              "stepIdentifier": "step-old-0",
+              "content": "Synthetic old answer",
+              "genInfo": {
+                "identifier": "synthetic/model-old",
+                "stats": {
+                  "promptTokensCount": 11,
+                  "predictedTokensCount": 7,
+                  "totalTokensCount": 18,
+                  "stopReason": "eosFound"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "currentlySelected": 0,
+      "versions": [
+        { "type": "singleStep", "role": "user", "content": "Synthetic resumed prompt" }
+      ]
+    },
+    {
+      "currentlySelected": 0,
+      "versions": [
+        {
+          "type": "multiStep",
+          "role": "assistant",
+          "steps": [
+            {
+              "type": "contentBlock",
+              "stepIdentifier": "step-resumed-0",
+              "content": "Synthetic resumed answer",
+              "genInfo": {
+                "identifier": "synthetic/model-old",
+                "stats": {
+                  "promptTokensCount": 5,
+                  "predictedTokensCount": 3,
+                  "totalTokensCount": 8,
+                  "stopReason": "eosFound"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "lastUsedModel": { "identifier": "synthetic/model-old", "indexedModelIdentifier": "synthetic/model-old" }
+}

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, open, readFile, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,10 +15,16 @@ import {
 afterAll(cleanupTempDirs);
 
 const TASK_ID = 'task-alpha';
-const RUNTIME_ID = `cline:conn-test:${TASK_ID}`;
+const TASK_HASH = taskHash(TASK_ID);
+const RUNTIME_ID = `cline:conn-test:${TASK_HASH}`;
 const BOUNDARY = '2026-11-28T09:59:00.000Z';
 const CLINE_TASKS = 'appdata/Code/User/globalStorage/saoudrizwan.claude-dev/tasks';
 const ROO_TASKS = 'appdata/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks';
+
+/** Mirrors the adapter's opaque id derivation. */
+function taskHash(taskId: string): string {
+  return createHash('sha256').update(taskId).digest('hex').slice(0, 16);
+}
 
 const PROMPT_MARKER = 'Synthetic prompt text alpha';
 const REQUEST_MARKER = 'SYNTHETIC REQUEST BODY alpha';
@@ -78,11 +85,11 @@ describe('ClineAdapter', () => {
       cacheReadTokens: 5,
       cacheWriteTokens: 10,
       reasoningTokens: null,
-      usageKey: `${TASK_ID}:1795860001000`,
+      usageKey: `${TASK_HASH}:1795860001000`,
       model: 'synthetic-model-1',
     });
     expect(usage[0]?.quality).toBe('estimated');
-    expect(usage[1]?.payload).toMatchObject({ inputTokens: 50, outputTokens: 20, usageKey: `${TASK_ID}:1795860002500` });
+    expect(usage[1]?.payload).toMatchObject({ inputTokens: 50, outputTokens: 20, usageKey: `${TASK_HASH}:1795860002500` });
 
     const started = eventsOfType(events, 'agent.started');
     expect(started).toHaveLength(1);
@@ -101,7 +108,7 @@ describe('ClineAdapter', () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0]).toMatchObject({
       id: RUNTIME_ID,
-      sourceSessionId: TASK_ID,
+      sourceSessionId: TASK_HASH,
       startedAt: '2026-11-28T10:00:00.000Z',
       lastObservedAt: '2026-11-28T10:00:06.000Z',
     });
@@ -113,7 +120,8 @@ describe('ClineAdapter', () => {
       outputTokens: 50,
       cacheReadTokens: 7,
       cacheWriteTokens: 11,
-      reasoningTokens: 0,
+      // The task format never reports reasoning counters: unknown, not zero.
+      reasoningTokens: null,
       usageKey: RUNTIME_ID,
       model: 'synthetic-model-1',
     });
@@ -156,7 +164,7 @@ describe('ClineAdapter', () => {
     const events = await adapter.collect();
     const usage = eventsOfType(events, 'metric.usage');
     expect(usage).toHaveLength(1);
-    expect(usage[0]?.payload.usageKey).toBe('task-beta:1795860300000');
+    expect(usage[0]?.payload.usageKey).toBe(`${taskHash('task-beta')}:1795860300000`);
     // No tool-reported cost on this row: token counters stay exact.
     expect(usage[0]?.quality).toBe('exact');
     expect(eventsOfType(events, 'agent.started')).toHaveLength(1);
@@ -186,11 +194,162 @@ describe('ClineAdapter', () => {
     const resumed = await adapter.collect();
     const usage = eventsOfType(resumed, 'metric.usage');
     expect(usage).toHaveLength(1);
-    expect(usage[0]?.payload.usageKey).toBe(`${TASK_ID}:1795860009000`);
+    expect(usage[0]?.payload.usageKey).toBe(`${TASK_HASH}:1795860009000`);
 
     await expect(adapter.getUsage(RUNTIME_ID)).resolves.toMatchObject({
       inputTokens: 180, outputTokens: 55, cacheReadTokens: 7, cacheWriteTokens: 11,
     });
+  });
+
+  it('reports only rows added after the boundary in a task that existed before connect', async () => {
+    const home = await makeHome('cline-grown');
+    const file = await installTask(home);
+    const { options } = makeConnection({ startedAt: '2026-11-28T10:00:07.000Z' });
+    const adapter = createClineAdapter(optionsFor(home));
+    await adapter.connect(options);
+
+    // Every fixture row predates the boundary, so the pre-existing task emits nothing.
+    await expect(adapter.collect()).resolves.toHaveLength(0);
+    expect(adapter.getDiagnostics().outOfBoundaryMessages).toBeGreaterThan(0);
+    await expect(adapter.getUsage(RUNTIME_ID)).resolves.toBeNull();
+
+    const rows = await fixtureRows();
+    const appended: Record<string, unknown> = {
+      ts: 1795860008000, type: 'say', say: 'task', text: 'Synthetic prompt text delta',
+    };
+    await writeFile(file, JSON.stringify([...rows, appended]), 'utf8');
+
+    const events = await adapter.collect();
+    expect(eventsOfType(events, 'prompt.created')).toHaveLength(1);
+    expect(eventsOfType(events, 'response.completed')).toHaveLength(0);
+    expect(eventsOfType(events, 'metric.usage')).toHaveLength(0);
+    expect(eventsOfType(events, 'agent.started')).toHaveLength(1);
+    expect(eventsOfType(events, 'prompt.created')[0]?.sourceTimestamp).toBe('2026-11-28T10:00:08.000Z');
+    expect(await adapter.listSessions()).toMatchObject([{
+      id: RUNTIME_ID,
+      startedAt: '2026-11-28T10:00:08.000Z',
+      lastObservedAt: '2026-11-28T10:00:08.000Z',
+    }]);
+  });
+
+  it('derives opaque session, agent and usage ids instead of the task directory name', async () => {
+    const home = await makeHome('cline-opaque');
+    await installTask(home);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createClineAdapter(optionsFor(home));
+    await adapter.connect(options);
+    const events = await adapter.collect();
+
+    const sessions = await adapter.listSessions();
+    expect(sessions[0]?.id).toBe(RUNTIME_ID);
+    expect(sessions[0]?.sourceSessionId).toBe(TASK_HASH);
+    expect(sessions[0]?.agentIds).toEqual([RUNTIME_ID]);
+    for (const event of eventsOfType(events, 'metric.usage')) {
+      expect(event.payload.usageKey).toMatch(/^[0-9a-f]{16}:\d+$/);
+    }
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(TASK_ID);
+    expect(JSON.stringify(sessions)).not.toContain(TASK_ID);
+  });
+
+  it('leaves counters the source never reported unknown instead of zero', async () => {
+    const home = await makeHome('cline-observed');
+    const tasksRoot = join(home, CLINE_TASKS);
+    await mkdir(join(tasksRoot, 'task-uncached'), { recursive: true });
+    await writeFile(
+      join(tasksRoot, 'task-uncached', 'ui_messages.json'),
+      JSON.stringify([{
+        ts: 1795860005000,
+        type: 'say',
+        say: 'api_req_started',
+        text: JSON.stringify({ tokensIn: 7, tokensOut: 3 }),
+      }]),
+      'utf8',
+    );
+
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createClineAdapter(optionsFor(home));
+    await adapter.connect(options);
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(1);
+
+    await expect(adapter.getUsage(`cline:conn-test:${taskHash('task-uncached')}`)).resolves.toMatchObject({
+      inputTokens: 7,
+      outputTokens: 3,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      reasoningTokens: null,
+    });
+  });
+
+  it('never asks for more bytes than the remaining read allowance', async () => {
+    const home = await makeHome('cline-read-cap');
+    await installTask(home);
+    const metadataPath = join(home, CLINE_TASKS, TASK_ID, 'task_metadata.json');
+    // Exactly at the 1 MiB metadata ceiling: the old chunk read overshot it by a full chunk.
+    await writeFile(metadataPath, 'x'.repeat(1024 * 1024), 'utf8');
+
+    const requested: number[] = [];
+    const openFn = async (filePath: string, flags: 'r'): Promise<FileHandle> => {
+      const handle = await open(filePath, flags);
+      if (!filePath.endsWith('task_metadata.json')) return handle;
+      return {
+        read: (buffer: Buffer, offset: number, length: number, position: number | null) => {
+          requested.push(length);
+          return handle.read(buffer, offset, length, position);
+        },
+        stat: (opts?: { bigint?: boolean }) => handle.stat(opts as { bigint: true }),
+        close: () => handle.close(),
+      } as unknown as FileHandle;
+    };
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createClineAdapter({ ...optionsFor(home), chunkBytes: 256 * 1024, openFn });
+    await adapter.connect(options);
+    await adapter.collect();
+
+    expect(requested.length).toBeGreaterThan(0);
+    expect(requested.reduce((sum, size) => sum + size, 0)).toBeLessThanOrEqual(1024 * 1024 + 1);
+    expect(adapter.getDiagnostics().readFailures).toBe(0);
+  });
+
+  it('reads one 16 MiB poll budget and continues with the remaining tasks next poll', async () => {
+    const home = await makeHome('cline-poll-budget');
+    const tasksRoot = join(home, CLINE_TASKS);
+    const padding = 'x'.repeat(5 * 1024 * 1024 + 512 * 1024);
+    for (const [index, taskId] of ['task-a', 'task-b', 'task-c'].entries()) {
+      await mkdir(join(tasksRoot, taskId), { recursive: true });
+      await writeFile(
+        join(tasksRoot, taskId, 'ui_messages.json'),
+        JSON.stringify([{ ts: 1795860010000 + index, type: 'say', say: 'task', text: padding }]),
+        'utf8',
+      );
+    }
+
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createClineAdapter(optionsFor(home));
+    await adapter.connect(options);
+
+    const first = await adapter.collect();
+    expect(eventsOfType(first, 'prompt.created')).toHaveLength(2);
+    expect(adapter.getDiagnostics().tasks).toBe(3);
+
+    const second = await adapter.collect();
+    expect(eventsOfType(second, 'prompt.created')).toHaveLength(1);
+    expect(eventsOfType(second, 'agent.started')).toHaveLength(1);
+  });
+
+  it('caps discovery at 200 task directories while streaming the listing', async () => {
+    const home = await makeHome('cline-listing');
+    const tasksRoot = join(home, CLINE_TASKS);
+    for (let index = 0; index < 205; index++) {
+      await mkdir(join(tasksRoot, `task-${String(index).padStart(3, '0')}`), { recursive: true });
+    }
+
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createClineAdapter(optionsFor(home));
+    await adapter.connect(options);
+    await adapter.collect();
+
+    expect(adapter.getDiagnostics()).toMatchObject({ tasks: 200, readFailures: 0 });
   });
 
   it('skips garbage and oversize JSON without emitting events', async () => {
@@ -274,7 +433,7 @@ describe('ClineAdapter', () => {
     const events = await roo.collect();
     expect(eventsOfType(events, 'metric.usage')).toHaveLength(2);
     expect(eventsOfType(events, 'agent.started')[0]?.payload).toMatchObject({ name: 'Roo Code' });
-    expect((await roo.listSessions())[0]?.id).toBe('roo:conn-test:task-roo');
+    expect((await roo.listSessions())[0]?.id).toBe(`roo:conn-test:${taskHash('task-roo')}`);
 
     const kilo = createKiloAdapter(optionsFor(home));
     expect(kilo.id).toBe('kilo');

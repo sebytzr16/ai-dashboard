@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { AdapterEvent } from '@aidash/contracts';
@@ -101,8 +101,8 @@ describe('LmStudioAdapter', () => {
 
     const totals = await adapter.getUsage(sessions[0]?.id ?? '');
     expect(totals).toMatchObject({
-      usageMode: 'cumulative', inputTokens: 470, outputTokens: 130, cacheReadTokens: 0, cacheWriteTokens: 0,
-      reasoningTokens: 0, model: 'synthetic/model-c', attribution: 'self',
+      usageMode: 'cumulative', inputTokens: 470, outputTokens: 130, cacheReadTokens: null, cacheWriteTokens: null,
+      reasoningTokens: null, model: 'synthetic/model-c', attribution: 'self',
     });
 
     expect(adapter.getCapabilities()).toMatchObject({
@@ -257,6 +257,206 @@ describe('LmStudioAdapter', () => {
     const events = await adapter.collect();
     expect(nonHealth(events)).toHaveLength(0);
     expect(adapter.getDiagnostics()).toMatchObject({ oversizeFiles: 1, sessions: 0 });
+  });
+
+  it('baselines a pre-existing conversation at connect and only reports turns added later', async () => {
+    const home = await makeHome('lmstudio-seeded-old');
+    await mkdir(conversationsDir(home), { recursive: true });
+    await copyConversation(home, 'old-chat.conversation.json', 'lmstudio/old-chat.conversation.json');
+    const { options } = makeConnection({ startedAt: BOUNDARY, captureContent: true });
+    const adapter = createLmStudioAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    expect(adapter.getDiagnostics().seededFiles).toBe(1);
+    expect(nonHealth(await adapter.collect())).toHaveLength(0);
+
+    await copyConversation(home, 'old-chat.conversation.json', 'lmstudio/old-chat-resumed.conversation.json');
+    const events = await adapter.collect();
+    expect(eventsOfType(events, 'prompt.created')).toHaveLength(1);
+    expect(eventsOfType(events, 'response.completed')).toHaveLength(1);
+    expect(eventsOfType(events, 'metric.usage')).toHaveLength(1);
+
+    const [session] = await adapter.listSessions();
+    const page = await adapter.getMessageHistory(session?.id ?? '', null, 50);
+    expect(page.messages.map((message) => message.kind)).toEqual(['prompt', 'response']);
+    expect(page.messages[0]?.text).toBe('Synthetic resumed prompt');
+  });
+
+  it('only emits turns added after connect when the seed budget skipped an old conversation', async () => {
+    const home = await makeHome('lmstudio-unseeded');
+    await mkdir(conversationsDir(home), { recursive: true });
+    const target = await copyConversation(home, 'old-chat.conversation.json', 'lmstudio/old-chat.conversation.json');
+    // Oldest document: the newest-first seed budget (50 files) reaches only the fillers,
+    // so the target is read and baselined by the first poll instead.
+    const old = new Date('2020-01-01T00:00:00.000Z');
+    await utimes(target, old, old);
+    for (let index = 0; index < 50; index++) {
+      await copyConversation(
+        home, `filler-${String(index).padStart(2, '0')}.conversation.json`, 'lmstudio/old-chat.conversation.json',
+      );
+    }
+    const { options } = makeConnection({ startedAt: BOUNDARY, captureContent: true });
+    const adapter = createLmStudioAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    expect(adapter.getDiagnostics().seededFiles).toBe(50);
+
+    expect(nonHealth(await adapter.collect())).toHaveLength(0);
+
+    await copyConversation(home, 'old-chat.conversation.json', 'lmstudio/old-chat-resumed.conversation.json');
+    const resumed = await adapter.collect();
+
+    const prompts = eventsOfType(resumed, 'prompt.created');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.payload.messageId).toMatch(/:2$/);
+    expect(eventsOfType(resumed, 'response.completed')).toHaveLength(1);
+    const usage = eventsOfType(resumed, 'metric.usage');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]?.payload).toMatchObject({ inputTokens: 5, outputTokens: 3 });
+    expect(usage[0]?.payload.usageKey).toMatch(/:3:0:0$/);
+
+    // Historical text stayed baselined: only the resumed turn is in the buffer.
+    const [session] = await adapter.listSessions();
+    const page = await adapter.getMessageHistory(session?.id ?? '', null, 50);
+    expect(page.messages.map((message) => message.kind)).toEqual(['prompt', 'response']);
+    expect(page.messages[0]?.text).toBe('Synthetic resumed prompt');
+    expect(page.messages[1]?.text).toBe('Synthetic resumed answer');
+  });
+
+  it('baselines an old conversation first seen after connect instead of publishing its history', async () => {
+    const home = await makeHome('lmstudio-late-old');
+    await mkdir(conversationsDir(home), { recursive: true });
+    const { options } = makeConnection({ startedAt: BOUNDARY, captureContent: true });
+    const adapter = createLmStudioAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    // Created long before the boundary, but its latest message is recent.
+    await copyConversation(home, 'old-chat.conversation.json', 'lmstudio/old-chat-resumed.conversation.json');
+    const events = await adapter.collect();
+    expect(nonHealth(events)).toHaveLength(0);
+    expect(await adapter.listSessions()).toHaveLength(0);
+  });
+
+  it('never enumerates or opens dot-prefixed paths, including under overridden roots', async () => {
+    const root = await makeHome('lmstudio-hidden-root');
+    const opened: string[] = [];
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createLmStudioAdapter({
+      roots: [root],
+      discoveryIntervalMs: 0,
+      openFn: async (filePath, flags) => {
+        opened.push(filePath);
+        return open(filePath, flags);
+      },
+    });
+    await adapter.connect(options);
+    const visible = await copyFixture(root, 'chat.conversation.json', ALPHA_FIXTURE);
+    await copyFixture(root, join('.internal', 'chat-internal.conversation.json'), ALPHA_FIXTURE);
+    await copyFixture(root, join('folder', '.cache', 'chat-nested.conversation.json'), ALPHA_FIXTURE);
+    const events = await adapter.collect();
+
+    expect(eventsOfType(events, 'metric.usage')).toHaveLength(3);
+    expect(await adapter.listSessions()).toHaveLength(1);
+    expect(opened.map((filePath) => filePath.toLowerCase())).toEqual([visible.toLowerCase()]);
+  });
+
+  it('clamps maxFileBytes to the hard 8 MiB ceiling and never reads the file', async () => {
+    const home = await makeHome('lmstudio-clamp');
+    await mkdir(conversationsDir(home), { recursive: true });
+    await writeFile(join(conversationsDir(home), 'oversize.conversation.json'), 'x'.repeat(8 * 1024 * 1024 + 4096), 'utf8');
+    const opened: string[] = [];
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createLmStudioAdapter({
+      homeDir: home,
+      discoveryIntervalMs: 0,
+      maxFileBytes: 32 * 1024 * 1024,
+      openFn: async (filePath, flags) => {
+        opened.push(filePath);
+        return open(filePath, flags);
+      },
+    });
+    await adapter.connect(options);
+    await adapter.collect();
+
+    expect(adapter.getDiagnostics()).toMatchObject({ oversizeFiles: 1, invalidFiles: 0, sessions: 0 });
+    expect(opened).toHaveLength(0);
+  });
+
+  it('shares one 16 MiB read budget per poll and continues on later polls', async () => {
+    const home = await makeHome('lmstudio-budget');
+    await mkdir(conversationsDir(home), { recursive: true });
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createLmStudioAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    const base = JSON.parse(
+      await readFile(join(FIXTURES, 'lmstudio', 'chat-alpha.conversation.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    const padded = JSON.stringify({ ...base, name: 'x'.repeat(6 * 1024 * 1024) });
+    for (const name of ['pad-1.conversation.json', 'pad-2.conversation.json', 'pad-3.conversation.json']) {
+      await writeFile(join(conversationsDir(home), name), padded, 'utf8');
+    }
+
+    const first = await adapter.collect();
+    // Two ~6 MiB documents fit in 16 MiB; the third is deferred to the next poll.
+    expect(eventsOfType(first, 'metric.usage')).toHaveLength(6);
+    const second = await adapter.collect();
+    expect(eventsOfType(second, 'metric.usage')).toHaveLength(3);
+    expect(await adapter.listSessions()).toHaveLength(3);
+  });
+
+  it('reports counters the source never reported as unavailable, not zero', async () => {
+    const home = await makeHome('lmstudio-partial-usage');
+    await mkdir(conversationsDir(home), { recursive: true });
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createLmStudioAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    await writeFile(join(conversationsDir(home), 'partial.conversation.json'), JSON.stringify({
+      name: 'Synthetic partial usage',
+      createdAt: 1794200000000,
+      userLastMessagedAt: 1794200100000,
+      assistantLastMessagedAt: 1794200200000,
+      messages: [
+        {
+          currentlySelected: 0,
+          versions: [{
+            type: 'multiStep',
+            role: 'assistant',
+            steps: [{
+              type: 'contentBlock',
+              content: 'Synthetic partial answer',
+              genInfo: { identifier: 'synthetic/model-p', stats: { predictedTokensCount: 7 } },
+            }],
+          }],
+        },
+      ],
+    }), 'utf8');
+
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(1);
+    const [session] = await adapter.listSessions();
+    const usage = await adapter.getUsage(session?.id ?? '');
+    expect(usage).toMatchObject({
+      inputTokens: null, outputTokens: 7, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
+    });
+  });
+
+  it('derives every id from opaque digests, never from source names', async () => {
+    const home = await makeHome('lmstudio-ids');
+    await mkdir(conversationsDir(home), { recursive: true });
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createLmStudioAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    await copyConversation(home, 'chat-alpha.conversation.json', ALPHA_FIXTURE);
+    const events = await adapter.collect();
+
+    const status = eventsOfType(events, 'agent.status')[0];
+    expect(status?.eventId).toMatch(/^agent:lmstudio:conn-test:[0-9a-f]{16}:model:[0-9a-f]{16}$/);
+    for (const event of nonHealth(events)) {
+      expect(event.eventId).not.toContain('chat-alpha');
+      expect(event.eventId).not.toContain('synthetic/model');
+      expect(event.source.sourceSessionId).toMatch(/^[0-9a-f]{16}$/);
+      expect(JSON.stringify({ runtimeSessionId: event.runtimeSessionId, agentId: event.agentId })).not.toContain('alpha');
+    }
+    const [session] = await adapter.listSessions();
+    expect(session?.id).toMatch(/^lmstudio:conn-test:[0-9a-f]{16}$/);
   });
 
   it('skips unrecognized message shapes without inventing usage', async () => {

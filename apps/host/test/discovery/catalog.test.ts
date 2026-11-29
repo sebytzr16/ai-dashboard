@@ -1,5 +1,9 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { clineRoots, kiloRoots, rooRoots } from '../../src/adapters/cline/paths.js';
+import { copilotRoots } from '../../src/adapters/copilot/paths.js';
+import { geminiRoots, qwenRoots } from '../../src/adapters/gemini/paths.js';
+import { lmStudioRoots } from '../../src/adapters/lmstudio/paths.js';
 import {
   DISCOVERY_INTEGRATION_NAMES,
   isDetectOnly,
@@ -66,8 +70,8 @@ describe('tool catalog', () => {
       join(APPDATA, 'Cursor'),
     ]);
     expect(pathsFor('claude-desktop', ctx)).toEqual([join(APPDATA, 'Claude')]);
-    expect(pathsFor('cline', ctx)).toContain(join(APPDATA, 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev'));
-    expect(pathsFor('cline', ctx)).toContain(join(HOME, '.cline', 'data'));
+    expect(pathsFor('cline', ctx)).toContain(join(APPDATA, 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'tasks'));
+    expect(pathsFor('cline', ctx)).toContain(join(HOME, '.cline', 'data', 'tasks'));
     expect(pathsFor('amp', ctx)).toContain(join(APPDATA, 'amp'));
     expect(pathsFor('goose', ctx)).toContain(join(APPDATA, 'Block', 'goose'));
   });
@@ -106,5 +110,41 @@ describe('tool catalog', () => {
 
     const fallback = context({ platform: 'linux', env: {} });
     expect(pathsFor('trae', fallback)).toContain(join(HOME, '.config', 'Trae'));
+  });
+
+  it('agrees with every adapter roots helper on win32, darwin and linux', () => {
+    interface AdapterRootOptions {
+      home: string; appData: string | null; env: NodeJS.ProcessEnv; platform: NodeJS.Platform;
+    }
+    type RootsHelper = (options: AdapterRootOptions) => string[];
+    const cases: ReadonlyArray<readonly [string, RootsHelper]> = [
+      ['gemini', geminiRoots],
+      ['qwen', qwenRoots],
+      ['copilot', copilotRoots],
+      ['lmstudio', lmStudioRoots],
+      ['cline', clineRoots],
+      ['roo', rooRoots],
+      ['kilo', kiloRoots],
+    ];
+
+    for (const platform of ['win32', 'darwin', 'linux'] as const) {
+      const ctx = context({ platform, appData: platform === 'win32' ? APPDATA : null });
+      const options: AdapterRootOptions = { home: ctx.home, appData: ctx.appData, env: ctx.env, platform: ctx.platform };
+      for (const [integrationId, roots] of cases) {
+        const locations = entryFor(integrationId).locations(ctx);
+        expect(locations.map((location) => location.path)).toEqual(roots(options));
+        // Discovery only ever stat-checks exact directories for these adapters.
+        expect(locations.every((location) => location.kind === 'directory')).toBe(true);
+      }
+    }
+  });
+
+  it('passes environment overrides through to the adapter roots helpers', () => {
+    const cliHome = join(HOME, 'gemini-home');
+    const copilotHome = join(HOME, 'copilot-home');
+    const ctx = context({ platform: 'linux', env: { GEMINI_CLI_HOME: cliHome, COPILOT_HOME: copilotHome } });
+    expect(pathsFor('gemini', ctx)).toEqual([join(cliHome, '.gemini', 'tmp')]);
+    expect(pathsFor('copilot', ctx)).toEqual([join(copilotHome, 'session-state')]);
+    expect(pathsFor('qwen', ctx)).toEqual([join(HOME, '.qwen', 'tmp')]);
   });
 });

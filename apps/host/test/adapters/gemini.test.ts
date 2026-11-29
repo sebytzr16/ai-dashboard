@@ -1,4 +1,5 @@
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { appendFile, mkdir, readFile, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { AdapterEvent } from '@aidash/contracts';
@@ -15,8 +16,68 @@ afterAll(cleanupTempDirs);
 const BOUNDARY = '2026-11-28T09:00:00.000Z';
 const LEGACY_FIXTURE = 'gemini/project-alpha/chats/session-legacy-0001.json';
 const JSONL_FIXTURE = 'gemini/project-beta/chats/session-jsonl-0002.jsonl';
-const LEGACY_RUNTIME = 'gemini:conn-test:gemini-session-1';
-const JSONL_RUNTIME = 'gemini:conn-test:gemini-session-2';
+
+/** Mirrors the adapter's opaque id rule (sha256 hex, first 16 chars). */
+function opaque(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
+const LEGACY_RUNTIME = `gemini:conn-test:${opaque('gemini-session-1')}`;
+const JSONL_RUNTIME = `gemini:conn-test:${opaque('gemini-session-2')}`;
+
+/** Mirrors the adapter's usage identity: integration + opaque session + opaque message. */
+function usageKeyFor(integration: 'gemini' | 'qwen', sourceSessionId: string, messageId: string): string {
+  return `${integration}:${opaque(sourceSessionId)}:${opaque(messageId)}`;
+}
+
+/** Every string the adapter still retains, so retention of message text is observable. */
+function retainedStrings(value: unknown, depth = 0, seen = new Set<object>()): string[] {
+  if (depth > 12 || value === null || value === undefined) return [];
+  if (typeof value === 'string') return [value];
+  if (typeof value !== 'object') return [];
+  if (seen.has(value)) return [];
+  seen.add(value);
+  if (ArrayBuffer.isView(value)) return [];
+  const parts: string[] = [];
+  if (value instanceof Map) {
+    for (const [key, entry] of value) {
+      parts.push(String(key), ...retainedStrings(entry, depth + 1, seen));
+    }
+    return parts;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) parts.push(...retainedStrings(item, depth + 1, seen));
+    return parts;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    parts.push(key, ...retainedStrings(entry, depth + 1, seen));
+  }
+  return parts;
+}
+
+async function removeLink(link: string): Promise<void> {
+  try {
+    if (process.platform === 'win32') await rmdir(link);
+    else await unlink(link);
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'ENOENT') throw error;
+  }
+}
+
+/** One padded JSONL session: metadata + message first, then a blank filler line up to `sizeBytes`. */
+function budgetJsonl(sessionId: string, messageId: string, sizeBytes: number): string {
+  const header = `${JSON.stringify({ sessionId, startTime: '2026-11-28T09:30:00.000Z' })}\n`;
+  const message = `${JSON.stringify({
+    id: messageId,
+    timestamp: '2026-11-28T09:30:01.000Z',
+    type: 'gemini',
+    content: 'Synthetic budget answer.',
+    tokens: { input: 1, output: 1, cached: 0, thoughts: 0, tool: 0, total: 2 },
+  })}\n`;
+  const padding = sizeBytes - header.length - message.length - 1;
+  if (padding < 0) throw new Error('budget fixture size is too small');
+  return `${header}${message}${' '.repeat(padding)}\n`;
+}
 
 function chatsPath(home: string, configDirectory: '.gemini' | '.qwen', projectHash: string, file: string): string {
   return join(home, configDirectory, 'tmp', projectHash, 'chats', file);
@@ -77,7 +138,7 @@ describe('Gemini/Qwen transcript adapter', () => {
     expect(usage[0]?.payload).toMatchObject({
       usageMode: 'delta', inputTokens: 10, outputTokens: 5, cacheReadTokens: 3, reasoningTokens: 2,
     });
-    expect(usage[0]?.payload.usageKey).toBe('gemini:gemini-session-1:g-gemini-1');
+    expect(usage[0]?.payload.usageKey).toBe(usageKeyFor('gemini', 'gemini-session-1', 'g-gemini-1'));
     expect(eventsOfType(events, 'metric.context')[0]?.payload).toMatchObject({ usedTokens: 21, maxTokens: null });
 
     expect(eventsOfType(events, 'agent.started')).toHaveLength(1);
@@ -88,7 +149,7 @@ describe('Gemini/Qwen transcript adapter', () => {
 
     const tools = eventsOfType(events, 'tool.completed');
     expect(tools).toHaveLength(1);
-    expect(tools[0]?.payload).toMatchObject({ tool: 'read_file', invocationId: 'tool-g-1' });
+    expect(tools[0]?.payload).toMatchObject({ tool: 'read_file', invocationId: opaque('tool-g-1') });
     expect(eventsOfType(events, 'tool.failed')).toHaveLength(0);
 
     const alerts = eventsOfType(events, 'alert.raised');
@@ -110,6 +171,8 @@ describe('Gemini/Qwen transcript adapter', () => {
       usageMode: 'cumulative', inputTokens: 14, outputTokens: 11, cacheReadTokens: 3, reasoningTokens: 2,
       model: 'gemini-synthetic',
     });
+    // S3: the fixtures never report cache-write tokens, so the counter stays unknown rather than 0.
+    expect(totals?.cacheWriteTokens).toBeNull();
     expect(adapter.getCapabilities()).toMatchObject({
       sessions: true, tokenTotals: true, toolCalls: true, messageContents: true, subagents: true,
       contextCapacity: false, quota: false, costs: false,
@@ -129,8 +192,10 @@ describe('Gemini/Qwen transcript adapter', () => {
     const first = await adapter.collect();
     const usage = eventsOfType(first, 'metric.usage');
     expect(usage).toHaveLength(2);
-    expect(usage[0]?.payload.usageKey).toBe('gemini:gemini-session-2:g2-gemini-1');
-    expect(eventsOfType(first, 'tool.failed')[0]?.payload).toMatchObject({ tool: 'shell', invocationId: 'tool-q-1' });
+    expect(usage[0]?.payload.usageKey).toBe(usageKeyFor('gemini', 'gemini-session-2', 'g2-gemini-1'));
+    expect(eventsOfType(first, 'tool.failed')[0]?.payload).toMatchObject({
+      tool: 'shell', invocationId: opaque('tool-q-1'),
+    });
 
     const lines = (await readFile(join(FIXTURES, JSONL_FIXTURE), 'utf8')).split(/\r?\n/).filter((line) => line.length > 0);
     const setLine = lines[1];
@@ -154,7 +219,8 @@ describe('Gemini/Qwen transcript adapter', () => {
     const events = await adapter.collect();
 
     expect(eventsOfType(events, 'metric.usage')).toHaveLength(1);
-    expect(eventsOfType(events, 'metric.usage')[0]?.payload.usageKey).toBe('gemini:gemini-session-1:g-gemini-2');
+    expect(eventsOfType(events, 'metric.usage')[0]?.payload.usageKey)
+      .toBe(usageKeyFor('gemini', 'gemini-session-1', 'g-gemini-2'));
     expect(eventsOfType(events, 'prompt.created')).toHaveLength(0);
     const started = eventsOfType(events, 'agent.started');
     expect(started).toHaveLength(1);
@@ -190,9 +256,10 @@ describe('Gemini/Qwen transcript adapter', () => {
 
     const appended = eventsOfType(await adapter.collect(), 'metric.usage');
     expect(appended).toHaveLength(1);
-    expect(appended[0]?.payload.usageKey).toBe('gemini:gemini-session-1:g-gemini-3');
+    expect(appended[0]?.payload.usageKey).toBe(usageKeyFor('gemini', 'gemini-session-1', 'g-gemini-3'));
     const totals = await adapter.getUsage(LEGACY_RUNTIME);
     expect(totals).toMatchObject({ inputTokens: 15, outputTokens: 13 });
+    expect(totals?.cacheWriteTokens).toBeNull();
   });
 
   it('reseeds a truncated JSONL file without double-counting and resumes with new rows', async () => {
@@ -225,7 +292,7 @@ describe('Gemini/Qwen transcript adapter', () => {
 
     const resumed = eventsOfType(await adapter.collect(), 'metric.usage');
     expect(resumed).toHaveLength(1);
-    expect(resumed[0]?.payload.usageKey).toBe('gemini:gemini-session-2:g2-gemini-3');
+    expect(resumed[0]?.payload.usageKey).toBe(usageKeyFor('gemini', 'gemini-session-2', 'g2-gemini-3'));
     expect(await adapter.getUsage(JSONL_RUNTIME)).toMatchObject({ inputTokens: 11, outputTokens: 9 });
   });
 
@@ -275,8 +342,8 @@ describe('Gemini/Qwen transcript adapter', () => {
     expect(started).toHaveLength(1);
     expect(started[0]?.payload).toMatchObject({ name: 'Gemini CLI subagent' });
     expect(started[0]?.payload.statusProvenance.quality).toBe('derived');
-    expect(started[0]?.parentAgentId).toBe('gemini:conn-test:gemini-parent-1');
-    expect(started[0]?.agentId).toBe('gemini:conn-test:gemini-sub-1');
+    expect(started[0]?.parentAgentId).toBe(`gemini:conn-test:${opaque('gemini-parent-1')}`);
+    expect(started[0]?.agentId).toBe(`gemini:conn-test:${opaque('gemini-sub-1')}`);
   });
 
   it('runs Qwen Code over the same parser and roots', async () => {
@@ -290,7 +357,7 @@ describe('Gemini/Qwen transcript adapter', () => {
     expect(adapter.id).toBe('qwen');
     const usage = eventsOfType(events, 'metric.usage');
     expect(usage).toHaveLength(2);
-    expect(usage[0]?.payload.usageKey).toBe('qwen:gemini-session-1:g-gemini-1');
+    expect(usage[0]?.payload.usageKey).toBe(usageKeyFor('qwen', 'gemini-session-1', 'g-gemini-1'));
     expect(eventsOfType(events, 'agent.started')[0]?.payload).toMatchObject({ name: 'Qwen Code' });
     expect(eventsOfType(events, 'alert.raised')[0]?.payload.title).toBe('Qwen Code reported an error');
     await expect(adapter.detect(new AbortController().signal)).resolves.toMatchObject({ detected: true });
@@ -325,5 +392,150 @@ describe('Gemini/Qwen transcript adapter', () => {
     const diagnostics = adapter.getDiagnostics();
     expect(diagnostics.oversizeFiles).toBeGreaterThanOrEqual(1);
     expect(diagnostics.invalidRecords).toBeGreaterThanOrEqual(1);
+  });
+
+  it('retains only session metadata when content capture is off', async () => {
+    const home = await makeHome('gemini-retention');
+    await copyFixture(home, join('.gemini', 'tmp', 'hash-alpha', 'chats', 'session-legacy-0001.json'), LEGACY_FIXTURE);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+
+    await adapter.connect(options);
+    await adapter.collect();
+
+    const retained = retainedStrings(adapter).join('\n');
+    expect(retained).not.toContain('Synthetic Gemini prompt');
+    expect(retained).not.toContain('Synthetic Gemini answer');
+    expect(retained).not.toContain('Synthetic reasoning detail');
+
+    const fileMeta = (adapter as unknown as { fileMeta: Map<string, { meta: Record<string, unknown> }> }).fileMeta;
+    const entries = [...fileMeta.values()];
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.meta).toMatchObject({ sessionId: 'gemini-session-1', messageCount: 4 });
+    expect(entries[0]?.meta).not.toHaveProperty('messages');
+  });
+
+  it('drops a tool call whose own timestamp precedes the boundary', async () => {
+    const home = await makeHome('gemini-tool-boundary');
+    const chats = join(home, '.gemini', 'tmp', 'hash-tools', 'chats');
+    await mkdir(chats, { recursive: true });
+    await writeFile(join(chats, 'session-tools-0006.json'), JSON.stringify({
+      sessionId: 'gemini-tools-1',
+      startTime: '2026-11-28T10:00:00.000Z',
+      messages: [
+        {
+          id: 't-user-1',
+          timestamp: '2026-11-28T10:00:01.000Z',
+          type: 'user',
+          content: 'Synthetic tool boundary prompt.',
+        },
+        {
+          id: 't-gemini-1',
+          timestamp: '2026-11-28T10:00:05.000Z',
+          type: 'gemini',
+          content: 'Synthetic tool boundary answer.',
+          toolCalls: [
+            { id: 'tool-old', name: 'shell', status: 'success', timestamp: '2026-11-27T23:59:00.000Z' },
+            { id: 'tool-new', name: 'read_file', status: 'success' },
+          ],
+        },
+      ],
+    }), 'utf8');
+
+    const { options } = makeConnection({ startedAt: '2026-11-28T10:00:00.000Z' });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    const tools = eventsOfType(await adapter.collect(), 'tool.completed');
+
+    expect(tools).toHaveLength(1);
+    expect(tools[0]?.payload.invocationId).toBe(opaque('tool-new'));
+    expect(tools[0]?.sourceTimestamp).toBe('2026-11-28T10:00:05.000Z');
+  });
+
+  it('derives runtime, agent and event ids from opaque hashes, never raw source values', async () => {
+    const home = await makeHome('gemini-ids');
+    await copyFixture(home, join('.gemini', 'tmp', 'hash-alpha', 'chats', 'session-legacy-0001.json'), LEGACY_FIXTURE);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+
+    await adapter.connect(options);
+    const events = await adapter.collect();
+    const sessions = await adapter.listSessions();
+
+    expect(sessions[0]?.id).toBe(LEGACY_RUNTIME);
+    expect(sessions[0]?.id).toMatch(/^gemini:conn-test:[0-9a-f]{16}$/);
+
+    const eventIds = events.flatMap((event) => {
+      const payload = event.payload as unknown as Record<string, unknown>;
+      const payloadIds = ['messageId', 'invocationId', 'usageKey', 'alertId']
+        .flatMap((key) => (typeof payload[key] === 'string' ? [payload[key] as string] : []));
+      return [
+        event.eventId, event.runtimeSessionId ?? '', event.agentId ?? '', event.parentAgentId ?? '',
+        event.correlationId ?? '', ...payloadIds,
+      ];
+    });
+    const allIds = [...eventIds, ...sessions.flatMap((session) => [session.id, ...session.agentIds])].join('\n');
+    expect(allIds).not.toContain('gemini-session-1');
+    expect(allIds).not.toContain('session-legacy-0001');
+    expect(allIds).not.toContain('project-alpha');
+  });
+
+  it('does not descend into a linked project directory during discovery', async () => {
+    const home = await makeHome('gemini-links');
+    await copyFixture(home, join('.gemini', 'tmp', 'hash-real', 'chats', 'session-legacy-0001.json'), LEGACY_FIXTURE);
+    const outside = await makeHome('gemini-links-target');
+    const outsideChats = join(outside, 'chats');
+    await mkdir(outsideChats, { recursive: true });
+    await writeFile(join(outsideChats, 'session-linked-9999.json'), JSON.stringify({
+      sessionId: 'gemini-linked-9999',
+      startTime: '2026-11-28T09:10:00.000Z',
+      messages: [{
+        id: 'linked-1',
+        timestamp: '2026-11-28T09:10:05.000Z',
+        type: 'gemini',
+        content: 'Synthetic linked session answer.',
+        tokens: { input: 1, output: 1, cached: 0, thoughts: 0, tool: 0, total: 2 },
+      }],
+    }), 'utf8');
+    const link = join(home, '.gemini', 'tmp', 'hash-linked');
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    try {
+      await symlink(outside, link, 'junction');
+      await adapter.connect(options);
+      const events = await adapter.collect();
+      const sessions = await adapter.listSessions();
+      expect(sessions.map((session) => session.sourceSessionId)).toEqual(['gemini-session-1']);
+      expect(eventsOfType(events, 'metric.usage')).toHaveLength(2);
+    } finally {
+      await removeLink(link);
+    }
+  });
+
+  it('keeps one poll inside the shared byte budget and finishes the rest on later polls', async () => {
+    const home = await makeHome('gemini-budget');
+    const chats = join(home, '.gemini', 'tmp', 'hash-budget', 'chats');
+    await mkdir(chats, { recursive: true });
+    const fileBytes = 6_000_000;
+    const files = ['session-budget-0001.jsonl', 'session-budget-0002.jsonl', 'session-budget-0003.jsonl'];
+    for (const name of files) await ensureFile(join(chats, name));
+
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0, chunkBytes: fileBytes });
+    await adapter.connect(options);
+    for (const [index, name] of files.entries()) {
+      await writeFile(join(chats, name), budgetJsonl(`gemini-budget-${index + 1}`, `gb-${index + 1}`, fileBytes), 'utf8');
+    }
+
+    // 16 MiB per poll fits only two 6 MB files; the third one waits for the next poll.
+    const first = eventsOfType(await adapter.collect(), 'metric.usage');
+    expect(first).toHaveLength(2);
+    const second = eventsOfType(await adapter.collect(), 'metric.usage');
+    expect(second).toHaveLength(1);
+    const third = eventsOfType(await adapter.collect(), 'metric.usage');
+    expect(third).toHaveLength(0);
+
+    const keys = new Set([...first, ...second].map((event) => event.payload.usageKey));
+    expect(keys.size).toBe(3);
   });
 });

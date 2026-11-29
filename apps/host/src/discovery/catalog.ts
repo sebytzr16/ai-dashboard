@@ -1,5 +1,9 @@
 import { join } from 'node:path';
 import type { Id } from '@aidash/contracts';
+import { clineRoots, kiloRoots, rooRoots } from '../adapters/cline/paths.js';
+import { copilotRoots } from '../adapters/copilot/paths.js';
+import { geminiRoots, qwenRoots } from '../adapters/gemini/paths.js';
+import { lmStudioRoots } from '../adapters/lmstudio/paths.js';
 import { openCodeDatabaseCandidates } from '../adapters/opencode/paths.js';
 
 export type ToolCatalogKind = 'cli' | 'ide' | 'extension' | 'desktop' | 'local-llm';
@@ -59,6 +63,22 @@ function definedPaths(...paths: readonly (CatalogPath | null)[]): CatalogPath[] 
   return paths.filter((path): path is CatalogPath => path !== null);
 }
 
+/**
+ * The options every adapter roots helper accepts. Discovery and the passive
+ * adapters must resolve the same candidates, so both use the same helper with
+ * facts from the injected host context only.
+ */
+function adapterPathOptions(ctx: CatalogContext): {
+  home: string; appData: string | null; env: NodeJS.ProcessEnv; platform: NodeJS.Platform;
+} {
+  return { home: ctx.home, appData: ctx.appData, env: ctx.env, platform: ctx.platform };
+}
+
+/** Exact directories, stat-checked as directories by discovery. */
+function rootDirectories(roots: readonly string[]): CatalogPath[] {
+  return roots.map((root) => directory(root));
+}
+
 export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
   // Adapters with live telemetry (some are being built in parallel).
   {
@@ -95,55 +115,49 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
     name: 'Gemini CLI',
     kind: 'cli',
     telemetry: 'adapter',
-    locations: (ctx) => [directory(join(ctx.home, '.gemini', 'tmp'))],
+    locations: (ctx) => rootDirectories(geminiRoots(adapterPathOptions(ctx))),
   },
   {
     integrationId: 'qwen',
     name: 'Qwen Code',
     kind: 'cli',
     telemetry: 'adapter',
-    locations: (ctx) => [directory(join(ctx.home, '.qwen', 'tmp'))],
+    locations: (ctx) => rootDirectories(qwenRoots(adapterPathOptions(ctx))),
   },
   {
     integrationId: 'copilot',
     name: 'GitHub Copilot CLI',
     kind: 'cli',
     telemetry: 'adapter',
-    locations: (ctx) => [directory(join(ctx.home, '.copilot', 'session-state'))],
+    locations: (ctx) => rootDirectories(copilotRoots(adapterPathOptions(ctx))),
   },
   {
     integrationId: 'lmstudio',
     name: 'LM Studio',
     kind: 'local-llm',
     telemetry: 'adapter',
-    locations: (ctx) => [
-      directory(join(ctx.home, '.lmstudio', 'conversations')),
-      directory(join(ctx.home, '.cache', 'lm-studio', 'conversations')),
-    ],
+    locations: (ctx) => rootDirectories(lmStudioRoots(adapterPathOptions(ctx))),
   },
   {
     integrationId: 'cline',
     name: 'Cline',
     kind: 'extension',
     telemetry: 'adapter',
-    locations: (ctx) => [
-      ...editorExtensionLocations(ctx, 'saoudrizwan.claude-dev'),
-      directory(join(ctx.home, '.cline', 'data')),
-    ],
+    locations: (ctx) => rootDirectories(clineRoots(adapterPathOptions(ctx))),
   },
   {
     integrationId: 'roo',
     name: 'Roo Code',
     kind: 'extension',
     telemetry: 'adapter',
-    locations: (ctx) => editorExtensionLocations(ctx, 'rooveterinaryinc.roo-cline'),
+    locations: (ctx) => rootDirectories(rooRoots(adapterPathOptions(ctx))),
   },
   {
     integrationId: 'kilo',
     name: 'Kilo Code',
     kind: 'extension',
     telemetry: 'adapter',
-    locations: (ctx) => editorExtensionLocations(ctx, 'kilocode.kilo-code'),
+    locations: (ctx) => rootDirectories(kiloRoots(adapterPathOptions(ctx))),
   },
 
   // Detected only: the path proves the tool is installed, but no telemetry adapter exists yet.

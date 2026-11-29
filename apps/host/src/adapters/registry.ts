@@ -1,7 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Adapter, AdapterHealthPayload } from '@aidash/contracts';
 import { createClaudeCodeAdapter } from './claude-code/index.js';
+import { createClineAdapter, createKiloAdapter, createRooAdapter } from './cline/index.js';
 import { createCodexAdapter } from './codex/index.js';
+import { createCopilotAdapter } from './copilot/index.js';
+import { createGeminiAdapter, createQwenAdapter } from './gemini/index.js';
+import { createLmStudioAdapter } from './lmstudio/index.js';
 import { createOpenCodeAdapter } from './opencode/index.js';
 
 export interface RetryOptions { signal: AbortSignal; attempts?: number; initialDelayMs?: number; maxDelayMs?: number }
@@ -196,6 +200,16 @@ export async function registerBuiltInAdapters(registry: AdapterRegistry): Promis
   register('codex', () => createCodexAdapter());
 
   register('opencode', () => createOpenCodeAdapter());
+
+  // Passive transcript adapters. Ids equal the catalog integration ids, so
+  // adapterServesIntegration() maps every enable request onto its adapter.
+  register('gemini', () => createGeminiAdapter());
+  register('qwen', () => createQwenAdapter());
+  register('copilot', () => createCopilotAdapter());
+  register('lmstudio', () => createLmStudioAdapter());
+  register('cline', () => createClineAdapter());
+  register('roo', () => createRooAdapter());
+  register('kilo', () => createKiloAdapter());
 
   return results;
 }

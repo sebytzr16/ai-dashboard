@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import type { AdapterDetection, Id, Timestamp } from '@aidash/contracts';
 import { TOOL_CATALOG } from './catalog.js';
@@ -47,7 +47,8 @@ function normalizePlatform(platform: NodeJS.Platform): CatalogPlatform {
 
 function defaultProbe(path: string, kind: DiscoveryEntry['kind']): DiscoveryProbeResult {
   try {
-    const stats = statSync(path);
+    const stats = lstatSync(path);
+    if (stats.isSymbolicLink()) return { exists: false, lastModifiedAt: null };
     const exists = kind === 'database' ? stats.isFile() : stats.isDirectory();
     return { exists, lastModifiedAt: exists ? new Date(stats.mtimeMs).toISOString() : null };
   } catch {

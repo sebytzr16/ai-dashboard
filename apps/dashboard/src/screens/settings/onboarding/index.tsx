@@ -5,11 +5,72 @@ import { EmptyState, StatusChip, Tag } from '../../../components/ui';
 import { loadIntegrations, connectIntegration } from '../api';
 import { WifiCard } from '../cards/WifiCard';
 import {
-  INTEGRATION_STATE_CHIP, WIZARD_STEP_LABELS, WIZARD_STEPS, buildIntegrationRows, errorText,
-  nextWizardStep, previousWizardStep, wizardProgress, wizardStepIndex,
+  DETECT_ONLY_LABEL, INTEGRATION_STATE_CHIP, WIZARD_STEP_LABELS, WIZARD_STEPS, buildIntegrationRows,
+  errorText, isDetectOnlyRow, nextWizardStep, previousWizardStep, wizardProgress, wizardStepIndex,
 } from '../logic';
 import type { IntegrationRow, WizardStep } from '../logic';
 import { SettingsError, Switch } from '../ui';
+
+export interface MonitorStepProps {
+  rows: readonly IntegrationRow[];
+  busyId: string | null;
+  onToggle: (row: IntegrationRow) => void;
+}
+
+/**
+ * "Choose what to monitor": only tools with live telemetry get a switch. A
+ * detection-only tool is listed honestly instead, because enabling it would
+ * start nothing.
+ */
+export function MonitorStep({ rows, busyId, onToggle }: MonitorStepProps) {
+  const controllable = rows.filter((row) => row.state === 'detected' || row.enabled).filter((row) => !isDetectOnlyRow(row));
+  const detectionOnly = rows.filter(isDetectOnlyRow);
+  return (
+    <div className="settings-stack">
+      <h2 className="settings-row-title">Choose what to monitor</h2>
+      <p className="settings-row-help">
+        Enabled tools are observed read-only. DeepSeek sessions are reported through the OpenCode adapter when that tool exposes them.
+      </p>
+      {controllable.length === 0 && detectionOnly.length === 0 ? (
+        <p className="xs muted">No detected tool can be enabled yet. Rescan on the previous step after opening a coding tool.</p>
+      ) : null}
+      {controllable.length > 0 ? (
+        <ul className="wizard-list" aria-label="Tools to monitor">
+          {controllable.map((row) => (
+            <li key={row.id} className="wizard-list-row">
+              <span className="wizard-list-text">
+                <span className="bold truncate">{row.name}</span>
+                <span className="xs muted">{row.detectedVersion ? `Version ${row.detectedVersion}` : 'Version not reported'}</span>
+              </span>
+              <span className="row">
+                {busyId === row.id ? <Loader2 size={15} className="settings-spin" aria-hidden="true" /> : null}
+                <Switch
+                  checked={row.enabled}
+                  label={`${row.enabled ? 'Disable' : 'Enable'} ${row.name}`}
+                  disabled={busyId !== null}
+                  onChange={() => onToggle(row)}
+                />
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {detectionOnly.length > 0 ? (
+        <ul className="wizard-list" aria-label="Detected tools without live telemetry">
+          {detectionOnly.map((row) => (
+            <li key={row.id} className="wizard-list-row">
+              <span className="wizard-list-text">
+                <span className="bold truncate">{row.name}</span>
+                <span className="xs muted">{row.detectedVersion ? `Version ${row.detectedVersion}` : 'Version not reported'}</span>
+              </span>
+              <Tag tone="neutral">{DETECT_ONLY_LABEL}</Tag>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
 
 export interface OnboardingWizardProps {
   hostname: string;
@@ -144,7 +205,9 @@ export function OnboardingWizard({
                   return (
                     <li key={row.id} className="wizard-list-row">
                       <span className="bold truncate">{row.name}</span>
-                      <StatusChip status={chip.status} label={chip.label} compact />
+                      {isDetectOnlyRow(row)
+                        ? <Tag tone="neutral">{DETECT_ONLY_LABEL}</Tag>
+                        : <StatusChip status={chip.status} label={chip.label} compact />}
                     </li>
                   );
                 })}
@@ -155,33 +218,7 @@ export function OnboardingWizard({
 
         {step === 'monitor' ? (
           <div className="settings-stack">
-            <h2 className="settings-row-title">Choose what to monitor</h2>
-            <p className="settings-row-help">
-              Enabled tools are observed read-only. DeepSeek sessions are reported through the OpenCode adapter when that tool exposes them.
-            </p>
-            {rows.filter((row) => row.state === 'detected' || row.enabled).length === 0 ? (
-              <p className="xs muted">No detected tool can be enabled yet. Rescan on the previous step after opening a coding tool.</p>
-            ) : (
-              <ul className="wizard-list" aria-label="Tools to monitor">
-                {rows.filter((row) => row.state === 'detected' || row.enabled).map((row) => (
-                  <li key={row.id} className="wizard-list-row">
-                    <span className="wizard-list-text">
-                      <span className="bold truncate">{row.name}</span>
-                      <span className="xs muted">{row.detectedVersion ? `Version ${row.detectedVersion}` : 'Version not reported'}</span>
-                    </span>
-                    <span className="row">
-                      {busyId === row.id ? <Loader2 size={15} className="settings-spin" aria-hidden="true" /> : null}
-                      <Switch
-                        checked={row.enabled}
-                        label={`${row.enabled ? 'Disable' : 'Enable'} ${row.name}`}
-                        disabled={busyId !== null}
-                        onChange={() => { void toggle(row); }}
-                      />
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
+            <MonitorStep rows={rows} busyId={busyId} onToggle={(row) => { void toggle(row); }} />
             <Tag tone={enabledCount > 0 ? 'mint' : 'neutral'}>
               {enabledCount > 0 ? `${enabledCount} enabled` : 'Nothing enabled yet'}
             </Tag>

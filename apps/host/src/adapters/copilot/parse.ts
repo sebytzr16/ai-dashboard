@@ -58,6 +58,7 @@ export interface CopilotLine {
   currentTokens: number | null;
   tool: CopilotToolEvent | null;
   content: string | null;
+  /** Parsed for diagnostics only; the adapter never publishes this text. */
   errorType: string | null;
   statusCode: number | null;
 }
@@ -136,7 +137,11 @@ export function parseCopilotLine(value: unknown): CopilotLine | null {
     selectedModel: data ? stringOrNull(data['selectedModel']) : null,
     cwd: context ? stringOrNull(context['cwd']) : null,
     turnId: data ? stringOrNull(data['turnId']) : null,
-    startedAt: data ? isoTimestampOrNull(data['startTime']) ?? isoTimestampOrNull(data['resumeTime']) : null,
+    startedAt: data
+      ? isoTimestampOrNull(data['startTime'])
+        ?? isoTimestampOrNull(data['resumeTime'])
+        ?? isoTimestampOrNull(data['sessionStartTime'])
+      : null,
     usage: null,
     modelUsage: [],
     currentTokens: data ? tokenOrNull(data['currentTokens']) : null,

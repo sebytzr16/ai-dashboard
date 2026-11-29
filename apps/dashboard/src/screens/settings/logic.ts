@@ -171,6 +171,24 @@ export function buildIntegrationRows(
   });
 }
 
+/**
+ * A tool that discovery found but that exposes no live capability has no telemetry
+ * adapter yet: it is detection-only. Detection-only tools are listed for the user
+ * but must never offer an enable control, because enabling would start nothing.
+ */
+export function hasLiveCapabilities(capabilities: AdapterCapabilities | null): boolean {
+  if (!capabilities) return false;
+  return Object.values(capabilities).some((supported) => supported);
+}
+
+/** True for a detected row whose integration has every capability false. */
+export function isDetectOnlyRow(row: IntegrationRow): boolean {
+  return row.state === 'detected' && !hasLiveCapabilities(row.capabilities);
+}
+
+/** Honest status text for a detection-only tool: detected, but nothing is observed. */
+export const DETECT_ONLY_LABEL = 'Detected - no live telemetry yet';
+
 /** Compact capability line for one tool, e.g. "tokens: exact · context: unavailable". */
 export function capabilitySummary(capabilities: AdapterCapabilities | null): string {
   if (!capabilities) return 'capabilities unknown';

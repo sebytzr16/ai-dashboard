@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -67,6 +67,40 @@ describe('DiscoveryService', () => {
       dsh: { detected: false },
     });
     expect(probed.every((path) => path.startsWith(`${home}${sep}`))).toBe(true);
+  });
+
+  it.for(['directory', 'database'] as const)('ignores a linked %s at a catalog path', async (kind, { skip }) => {
+    const home = fixtureHome();
+    const database = kind === 'database';
+    const integrationId = database ? 'opencode' : 'cursor';
+    const target = join(home, 'target');
+    const link = join(home, database ? 'linked.db' : '.cursor');
+    if (database) writeFileSync(target, 'fixture');
+    else mkdirSync(target);
+
+    let linked = false;
+    try {
+      try {
+        symlinkSync(target, link, database ? 'file' : process.platform === 'win32' ? 'junction' : 'dir');
+        linked = true;
+      } catch (error) {
+        if (!['EACCES', 'EPERM', 'ENOSYS', 'ENOTSUP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        skip();
+        return;
+      }
+      const service = new DiscoveryService({
+        home, appData: null, localAppData: null, platform: 'linux', env: database ? { OPENCODE_DB: link } : {},
+      });
+      const result = await service.detectDetailed(new AbortController().signal);
+      expect(result.find((entry) => entry.integrationId === integrationId)).toMatchObject({
+        found: false, lastSeen: null, kind,
+      });
+    } finally {
+      if (linked) unlinkSync(link);
+      if (database) unlinkSync(target);
+      else rmdirSync(target);
+      rmdirSync(home);
+    }
   });
 
   it('probes OPENCODE_DB instead of the default database when the host overrides the path', async () => {

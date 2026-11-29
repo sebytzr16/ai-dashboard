@@ -1,5 +1,6 @@
-import { readdir } from 'node:fs/promises';
-import type { Dirent, Stats } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, opendirSync, realpathSync } from 'node:fs';
+import type { Dirent, Dir, Stats } from 'node:fs';
 import { basename, join } from 'node:path';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
 import type {
@@ -24,7 +25,7 @@ const MAX_TASK_DIRS = 200;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_METADATA_BYTES = 1024 * 1024;
 /** Total source bytes one poll may read, so many changed tasks cannot stall the host. */
-const MAX_POLL_BYTES = 32 * 1024 * 1024;
+const MAX_POLL_BYTES = 16 * 1024 * 1024;
 const MAX_LISTED_SESSIONS = 128;
 const MAX_SESSIONS = 256;
 const MAX_CONTENT_TASKS = 32;
@@ -57,6 +58,14 @@ interface PollBudget {
   remainingBytes: number;
 }
 
+/** Which token counters the source actually reported for a task. */
+interface UsageObserved {
+  inputTokens: boolean;
+  outputTokens: boolean;
+  cacheReadTokens: boolean;
+  cacheWriteTokens: boolean;
+}
+
 export interface ClineAdapterConfig {
   id: Id;
   name: string;
@@ -72,6 +81,52 @@ export interface ClineAdapterOptions extends PassiveAdapterOptions {
 
 function isMissingFile(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT';
+}
+
+/** Opaque, stable identity for a task directory name; the raw name never leaves here. */
+function opaqueTaskId(taskId: string): string {
+  return createHash('sha256').update(taskId).digest('hex').slice(0, 16);
+}
+
+function resolveRealPath(pathValue: string): string | null {
+  try {
+    return realpathSync(pathValue);
+  } catch {
+    return null;
+  }
+}
+
+/** Opens a directory for streaming; a missing or unreadable root is simply absent. */
+function openDirectory(root: string): Dir | null {
+  try {
+    return opendirSync(root);
+  } catch {
+    return null;
+  }
+}
+
+/** Reads the next streamed entry; a vanished directory ends the listing. */
+function nextDirectoryEntry(directory: Dir): Dirent | null {
+  try {
+    return directory.readSync();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when a listed directory is a link, a junction or another reparse point,
+ * so it is never treated as (or descended into as) a task directory.
+ */
+function isLinkedDirectory(taskDir: string, expectedRealPath: string | null): boolean {
+  try {
+    if (lstatSync(taskDir).isSymbolicLink()) return true;
+  } catch {
+    return true; // Vanished or unreadable between listing and inspection.
+  }
+  if (process.platform !== 'win32' || expectedRealPath === null) return false;
+  const realPath = resolveRealPath(taskDir);
+  return realPath === null || realPath.toLowerCase() !== expectedRealPath.toLowerCase();
 }
 
 function pathOptions(options: ClineAdapterOptions): AdapterPathOptions {
@@ -108,9 +163,10 @@ function isRequestError(message: ClineTaskMessage): boolean {
  * per-task RAM buffer served through getMessageHistory when captureContent is
  * enabled; the `request` blob inside api_req_started rows is never used.
  *
- * Usage rows are deltas keyed `${taskId}:${ts}`, so a reseed after a rewrite
+ * Usage rows are deltas keyed `${taskHash}:${ts}`, so a reseed after a rewrite
  * cannot double count. Task start is the first in-boundary timestamp and
- * activity is the last one.
+ * activity is the last one. Session, agent, message and usage ids carry a
+ * digest of the task directory name, never the name itself.
  */
 export class ClineAdapter implements Adapter {
   readonly id: Id;
@@ -125,6 +181,7 @@ export class ClineAdapter implements Adapter {
   private readonly taskFiles = new Map<string, TaskFileState>();
   private readonly sessions = new Map<Id, TaskState>();
   private readonly usageTotals = new Map<Id, UsageTotals>();
+  private readonly usageObserved = new Map<Id, UsageObserved>();
   private readonly contentByAgent = new Map<Id, BoundedContentBuffer>();
   private readonly seenEvents = new BoundedIdSet(20_000);
   private readonly seenUsage = new BoundedIdSet(20_000);
@@ -192,6 +249,7 @@ export class ClineAdapter implements Adapter {
     this.taskFiles.clear();
     this.sessions.clear();
     this.usageTotals.clear();
+    this.usageObserved.clear();
     this.purgeContent();
     this.seenEvents.clear();
     this.seenUsage.clear();
@@ -267,14 +325,17 @@ export class ClineAdapter implements Adapter {
   async getUsage(runtimeSessionId: Id): Promise<UsagePayload | null> {
     const totals = this.usageTotals.get(runtimeSessionId);
     if (!totals) return null;
+    const observed = this.usageObserved.get(runtimeSessionId);
     const state = this.sessions.get(runtimeSessionId);
     return {
       usageMode: 'cumulative',
-      inputTokens: totals.inputTokens,
-      outputTokens: totals.outputTokens,
-      cacheReadTokens: totals.cacheReadTokens,
-      cacheWriteTokens: totals.cacheWriteTokens,
-      reasoningTokens: totals.reasoningTokens,
+      // A counter the source never reported stays unknown, never a zero.
+      inputTokens: observed?.inputTokens ? totals.inputTokens : null,
+      outputTokens: observed?.outputTokens ? totals.outputTokens : null,
+      cacheReadTokens: observed?.cacheReadTokens ? totals.cacheReadTokens : null,
+      cacheWriteTokens: observed?.cacheWriteTokens ? totals.cacheWriteTokens : null,
+      // The task format reports no reasoning counters.
+      reasoningTokens: null,
       usageKey: runtimeSessionId,
       attribution: 'self',
       ...(state?.model ? { model: state.model } : {}),
@@ -314,7 +375,7 @@ export class ClineAdapter implements Adapter {
 
   private async refreshTasks(events?: AdapterEvent[]): Promise<void> {
     try {
-      const discovered = await this.discoverTaskDirs();
+      const discovered = this.discoverTaskDirs();
       if (discovered === null) return; // No candidate root was readable; keep the last known set.
       this.taskDirs.clear();
       for (const taskDir of discovered) this.taskDirs.add(taskDir);
@@ -324,26 +385,32 @@ export class ClineAdapter implements Adapter {
     }
   }
 
-  /** Bounded discovery: at most MAX_TASK_DIRS non-symlink task directories. */
-  private async discoverTaskDirs(): Promise<Set<string> | null> {
+  /** Bounded discovery: streams the listing and stops at MAX_TASK_DIRS non-link task directories. */
+  private discoverTaskDirs(): Set<string> | null {
     const dirs = new Set<string>();
     let readableRoots = 0;
     for (const root of this.roots) {
       if (dirs.size >= MAX_TASK_DIRS) break;
-      let entries: Dirent[];
+      const directory = openDirectory(root);
+      if (directory === null) continue;
+      readableRoots++;
+      // Comparing against the resolved root keeps an allowed root that lives
+      // behind its own reparse point from looking like a linked task directory.
+      const resolvedRoot = resolveRealPath(root);
       try {
-        entries = await readdir(root, { withFileTypes: true });
-        readableRoots++;
-      } catch {
-        continue;
-      }
-      entries.sort((left, right) => left.name.localeCompare(right.name));
-      for (const entry of entries) {
-        if (dirs.size >= MAX_TASK_DIRS) break;
-        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-        const taskDir = join(root, entry.name);
-        if (!this.guard.isAllowed(taskDir)) continue;
-        dirs.add(taskDir);
+        for (;;) {
+          if (dirs.size >= MAX_TASK_DIRS) break;
+          const entry = nextDirectoryEntry(directory);
+          if (entry === null) break;
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+          const taskDir = join(root, entry.name);
+          const expectedRealPath = resolvedRoot === null ? null : join(resolvedRoot, entry.name);
+          if (isLinkedDirectory(taskDir, expectedRealPath)) continue;
+          if (!this.guard.isAllowed(taskDir)) continue;
+          dirs.add(taskDir);
+        }
+      } finally {
+        directory.closeSync();
       }
     }
     return readableRoots > 0 ? dirs : null;
@@ -357,6 +424,7 @@ export class ClineAdapter implements Adapter {
       if (this.taskDirs.has(state.taskDir)) continue;
       this.sessions.delete(state.runtimeSessionId);
       this.usageTotals.delete(state.runtimeSessionId);
+      this.usageObserved.delete(state.runtimeSessionId);
       const buffer = this.contentByAgent.get(state.runtimeSessionId);
       if (buffer) {
         buffer.purge();
@@ -368,6 +436,8 @@ export class ClineAdapter implements Adapter {
   private async processTask(taskDir: string, events: AdapterEvent[], budget: PollBudget): Promise<void> {
     const taskId = basename(taskDir);
     if (taskId.length === 0) return;
+    // Every id below is derived from this digest: the directory name never reaches an event.
+    const taskHash = opaqueTaskId(taskId);
     const fileState = this.taskFileStateFor(taskDir);
     const model = await this.readModel(taskDir, fileState, events, budget);
 
@@ -391,11 +461,12 @@ export class ClineAdapter implements Adapter {
     fileState.uiOversize = false;
     if (fileState.uiMtimeMs === info.mtimeMs && fileState.uiSize === info.size) return;
     // Defer to the next poll without recording the identity; the change is retried.
-    if (info.size > budget.remainingBytes) return;
+    const allowance = Math.min(MAX_FILE_BYTES, budget.remainingBytes);
+    if (info.size > allowance) return;
 
     let text: string;
     try {
-      text = await this.readText(filePath, MAX_FILE_BYTES);
+      text = await this.readText(filePath, allowance);
     } catch (error) {
       this.noteReadFailure(error, events);
       return;
@@ -421,7 +492,7 @@ export class ClineAdapter implements Adapter {
     for (let index = 0; index < messages.length; index++) {
       if (this.connection?.signal.aborted) return;
       const message = messages[index];
-      if (message) this.handleMessage(taskId, taskDir, message, index, model, events);
+      if (message) this.handleMessage(taskHash, taskDir, message, index, model, events);
     }
   }
 
@@ -460,11 +531,12 @@ export class ClineAdapter implements Adapter {
     if (fileState.metaLoaded && fileState.metaMtimeMs === info.mtimeMs && fileState.metaSize === info.size) {
       return fileState.model;
     }
-    if (info.size > budget.remainingBytes) return fileState.model;
+    const allowance = Math.min(MAX_METADATA_BYTES, budget.remainingBytes);
+    if (info.size > allowance) return fileState.model;
 
     let text: string;
     try {
-      text = await this.readText(filePath, MAX_METADATA_BYTES);
+      text = await this.readText(filePath, allowance);
     } catch (error) {
       this.noteReadFailure(error, events);
       fileState.metaLoaded = false;
@@ -489,27 +561,35 @@ export class ClineAdapter implements Adapter {
     return fileState.model;
   }
 
+  /**
+   * Reads at most `maxBytes` of a file. No single read asks for more than the
+   * remaining allowance plus one overflow-probe byte, so the hard ceiling and
+   * the poll budget are never exceeded by a whole chunk.
+   */
   private async readText(filePath: string, maxBytes: number): Promise<string> {
     const handle = await this.guard.openReadOnly(filePath);
     try {
-      const buffer = Buffer.allocUnsafe(this.chunkBytes);
       const chunks: Buffer[] = [];
       let total = 0;
       for (;;) {
-        const { bytesRead } = await handle.read(buffer, 0, this.chunkBytes, null);
+        const allowance = maxBytes + 1 - total;
+        if (allowance <= 0) break;
+        const size = Math.min(this.chunkBytes, allowance);
+        const buffer = Buffer.allocUnsafe(size);
+        const { bytesRead } = await handle.read(buffer, 0, size, null);
         if (bytesRead <= 0) break;
         total += bytesRead;
         if (total > maxBytes) throw new Error('Source file exceeds the bounded read cap');
         chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
       }
-      return Buffer.concat(chunks).toString('utf8');
+      return Buffer.concat(chunks, total).toString('utf8');
     } finally {
       await handle.close();
     }
   }
 
   private handleMessage(
-    taskId: string,
+    taskHash: string,
     taskDir: string,
     message: ClineTaskMessage,
     index: number,
@@ -525,8 +605,8 @@ export class ClineAdapter implements Adapter {
       return;
     }
 
-    const state = this.ensureTask(taskId, taskDir, timestamp, model, events);
-    const context = this.eventContext(taskId);
+    const state = this.ensureTask(taskHash, taskDir, timestamp, model, events);
+    const context = this.eventContext(taskHash);
     const messageId = `${message.ts}:${index}`;
 
     if (isRequestError(message)) {
@@ -548,7 +628,7 @@ export class ClineAdapter implements Adapter {
     if (message.type === 'say' && message.say === 'api_req_started' && usage) {
       const counted = usage.inputTokens !== null || usage.outputTokens !== null
         || usage.cacheReadTokens !== null || usage.cacheWriteTokens !== null;
-      const usageKey = `${taskId}:${message.ts}`;
+      const usageKey = `${taskHash}:${message.ts}`;
       if (counted && this.seenUsage.add(usageKey)) {
         const emitted = this.push(events, 'metric.usage', {
           usageMode: 'delta',
@@ -580,6 +660,14 @@ export class ClineAdapter implements Adapter {
             reasoningTokens: null,
           });
           this.usageTotals.set(state.runtimeSessionId, totals);
+          const observed = this.usageObserved.get(state.runtimeSessionId) ?? {
+            inputTokens: false, outputTokens: false, cacheReadTokens: false, cacheWriteTokens: false,
+          };
+          observed.inputTokens = observed.inputTokens || usage.inputTokens !== null;
+          observed.outputTokens = observed.outputTokens || usage.outputTokens !== null;
+          observed.cacheReadTokens = observed.cacheReadTokens || usage.cacheReadTokens !== null;
+          observed.cacheWriteTokens = observed.cacheWriteTokens || usage.cacheWriteTokens !== null;
+          this.usageObserved.set(state.runtimeSessionId, observed);
           if (usage.cost !== null) {
             this.costedRequests++;
             this.reportedCostUsd += usage.cost;
@@ -624,7 +712,7 @@ export class ClineAdapter implements Adapter {
   }
 
   private ensureTask(
-    taskId: string,
+    taskHash: string,
     taskDir: string,
     timestamp: Timestamp,
     model: string | null,
@@ -632,7 +720,7 @@ export class ClineAdapter implements Adapter {
   ): TaskState {
     const connection = this.connection;
     if (!connection) throw new Error('not connected');
-    const runtimeSessionId = `${this.id}:${connection.connectionId}:${taskId}`;
+    const runtimeSessionId = `${this.id}:${connection.connectionId}:${taskHash}`;
     let state = this.sessions.get(runtimeSessionId);
     if (!state) {
       if (this.sessions.size >= MAX_SESSIONS) {
@@ -641,7 +729,7 @@ export class ClineAdapter implements Adapter {
       }
       state = {
         runtimeSessionId,
-        sourceSessionId: taskId,
+        sourceSessionId: taskHash,
         taskDir,
         agentId: runtimeSessionId,
         name: this.name,
@@ -661,7 +749,7 @@ export class ClineAdapter implements Adapter {
         sourceTimestamp: timestamp,
         runtimeSessionId,
         agentId: runtimeSessionId,
-      }, this.eventContext(taskId));
+      }, this.eventContext(taskHash));
       return state;
     }
 
@@ -680,7 +768,7 @@ export class ClineAdapter implements Adapter {
         sourceTimestamp: timestamp,
         runtimeSessionId,
         agentId: state.agentId,
-      }, this.eventContext(taskId));
+      }, this.eventContext(taskHash));
     }
     return state;
   }

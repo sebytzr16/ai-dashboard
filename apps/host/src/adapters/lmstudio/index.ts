@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { readdir } from 'node:fs/promises';
-import type { Dirent, Stats } from 'node:fs';
-import { relative, join } from 'node:path';
+import { opendirSync } from 'node:fs';
+import type { Dir, Dirent, Stats } from 'node:fs';
+import { lstat, realpath } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
 import type {
   Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload,
@@ -20,14 +21,17 @@ import {
 } from './parse.js';
 import { lmStudioRoots } from './paths.js';
 
-const MAX_DIRS = 200;
+const MAX_LISTED_ENTRIES = 5000;
 const MAX_FILES = 500;
 const MAX_LISTED_SESSIONS = 128;
 const MAX_SESSIONS = 256;
+const MAX_BASELINES = 512;
 const MAX_USAGE_TOTALS = 64;
 const MAX_CONTENT_AGENTS = 32;
 const MAX_MESSAGE_TEXT = 16_384;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
+/** Shared read allowance for one poll; files beyond it are deferred to later polls. */
+const MAX_POLL_READ_BYTES = 16 * 1024 * 1024;
 const DEFAULT_READ_CHUNK_BYTES = 65_536;
 const DEFAULT_DISCOVERY_INTERVAL_MS = 5000;
 const MAX_DEPTH = 8;
@@ -59,10 +63,38 @@ interface DiscoveredFile {
   fileId: string;
 }
 
+interface PollBudget {
+  remainingBytes: number;
+}
+
+/** Raw shape of one message at the moment the WorkSession started. */
+interface BaselineMessage {
+  /** Number of versions the source entry carried. */
+  versionCount: number;
+  /** Version that was selected then. */
+  versionIndex: number;
+  /** Steps in that selected version. */
+  stepCount: number;
+}
+
+/** Metadata-only snapshot of a conversation as it existed before the boundary. */
+interface ConversationBaseline {
+  /** Number of raw message entries, including shapes the parser skips. */
+  messageCount: number;
+  messages: Map<number, BaselineMessage>;
+}
+
+/** Per-session counters plus which of them the source has actually reported. */
+interface SessionUsage {
+  totals: UsageTotals;
+  inputObserved: boolean;
+  outputObserved: boolean;
+}
+
 export interface LmStudioAdapterOptions extends PassiveAdapterOptions {
   /** Explicit conversation roots; defaults to lmStudioRoots({ home: homeDir }). */
   roots?: readonly string[];
-  /** Refuse to parse files larger than this many bytes (default 8 MiB). */
+  /** Refuse to parse files larger than this many bytes; clamped to the 8 MiB ceiling. */
   maxFileBytes?: number;
 }
 
@@ -82,15 +114,19 @@ function validEpochMs(value: number | null): number | null {
  * local inference server on 127.0.0.1:1234 is never contacted, and
  * `~/.lmstudio/.internal`, settings and credential files are never read.
  *
- * Whole-file JSON is re-read only when mtime or size changed; files above 8 MiB
- * are skipped and counted in diagnostics. One runtime session and agent map to
- * one conversation file; the session id is a hash of the file path relative to
- * its root, never the chat name.
+ * Whole-file JSON is re-read only when mtime or size changed; files above the
+ * hard 8 MiB ceiling are skipped and counted in diagnostics. Reads share a
+ * 16 MiB per-poll allowance, and files that do not fit are retried on a later
+ * poll. One runtime session and agent map to one conversation file; the session
+ * id is a hash of the file path relative to its root, never the chat name.
  *
- * WorkSession boundary: connect() seeds existing files (their usage identities
- * are recorded without emitting) and any conversation whose latest activity is
- * older than the boundary is dropped, so a new session never imports prior
- * turns. Stable event and usage identities keep a re-read from double counting.
+ * WorkSession boundary: connect() records a metadata-only baseline for every
+ * existing conversation (message count and, per message, version/step counts).
+ * Only turns and steps beyond that baseline are emitted, so an old conversation
+ * that receives a new message never republishes its history or its text. A
+ * conversation first seen after connect counts as new only when its createdAt is
+ * at or after the boundary; otherwise it is baselined the same way. Stable event
+ * and usage identities keep a re-read from double counting.
  *
  * Chat name, system prompt and message text are never placed in an event
  * payload. With capture enabled they live only in a bounded per-agent RAM
@@ -109,7 +145,8 @@ export class LmStudioAdapter implements Adapter {
   private readonly maxFileBytes: number;
   private readonly files = new Map<string, FileState>();
   private readonly sessions = new Map<Id, SessionState>();
-  private readonly usageTotals = new Map<Id, UsageTotals>();
+  private readonly baselines = new Map<string, ConversationBaseline>();
+  private readonly usageBySession = new Map<Id, SessionUsage>();
   private readonly contentByAgent = new Map<Id, BoundedContentBuffer>();
   private readonly seenEvents = new BoundedIdSet(20_000);
   private readonly seenUsage = new BoundedIdSet(20_000);
@@ -118,6 +155,8 @@ export class LmStudioAdapter implements Adapter {
   private health: AdapterHealthPayload = { status: 'disconnected', lastEventAt: null };
   private boundaryMs = Number.NaN;
   private lastDiscoveryAt = 0;
+  /** Rotating start offset so a poll that exhausts the read budget resumes fairly. */
+  private pollCursor = 0;
   private outOfBoundaryFiles = 0;
   private invalidFiles = 0;
   private oversizeFiles = 0;
@@ -135,7 +174,11 @@ export class LmStudioAdapter implements Adapter {
     });
     this.discoveryIntervalMs = Math.max(0, options.discoveryIntervalMs ?? DEFAULT_DISCOVERY_INTERVAL_MS);
     this.chunkBytes = Math.max(1, options.chunkBytes ?? DEFAULT_READ_CHUNK_BYTES);
-    this.maxFileBytes = Math.max(1, options.maxFileBytes ?? MAX_FILE_BYTES);
+    // The configurable limit can only tighten the hard ceiling, never raise it.
+    const requested = options.maxFileBytes !== undefined && Number.isFinite(options.maxFileBytes)
+      ? Math.trunc(options.maxFileBytes)
+      : MAX_FILE_BYTES;
+    this.maxFileBytes = Math.min(Math.max(1, requested), MAX_FILE_BYTES);
   }
 
   async detect(signal: AbortSignal): Promise<AdapterDetection> {
@@ -173,13 +216,15 @@ export class LmStudioAdapter implements Adapter {
     this.connection = null;
     this.files.clear();
     this.sessions.clear();
-    this.usageTotals.clear();
+    this.baselines.clear();
+    this.usageBySession.clear();
     this.purgeContent();
     this.seenEvents.clear();
     this.seenUsage.clear();
     this.seenContent.clear();
     this.seededFiles = 0;
     this.seededBytes = 0;
+    this.pollCursor = 0;
     this.boundaryMs = Number.NaN;
     this.health = { status: 'disconnected', lastEventAt: null };
   }
@@ -242,16 +287,17 @@ export class LmStudioAdapter implements Adapter {
   }
 
   async getUsage(runtimeSessionId: Id): Promise<UsagePayload | null> {
-    const totals = this.usageTotals.get(runtimeSessionId);
-    if (!totals) return null;
+    const usage = this.usageBySession.get(runtimeSessionId);
+    if (!usage) return null;
     const state = this.sessions.get(runtimeSessionId);
     return {
       usageMode: 'cumulative',
-      inputTokens: totals.inputTokens,
-      outputTokens: totals.outputTokens,
-      cacheReadTokens: totals.cacheReadTokens,
-      cacheWriteTokens: totals.cacheWriteTokens,
-      reasoningTokens: totals.reasoningTokens,
+      // A counter the source never reported stays unavailable; it is not zero.
+      inputTokens: usage.inputObserved ? usage.totals.inputTokens : null,
+      outputTokens: usage.outputObserved ? usage.totals.outputTokens : null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      reasoningTokens: null,
       usageKey: runtimeSessionId,
       attribution: 'self',
       ...(state?.model ? { model: state.model } : {}),
@@ -273,9 +319,17 @@ export class LmStudioAdapter implements Adapter {
         this.lastDiscoveryAt = now;
         await this.discover(false);
       }
-      for (const [filePath, state] of [...this.files]) {
+      const entries = [...this.files];
+      // One shared allowance per poll: files that do not fit are retried on a later
+      // poll, starting where this one stopped.
+      const budget: PollBudget = { remainingBytes: MAX_POLL_READ_BYTES };
+      const start = entries.length > 0 ? this.pollCursor % entries.length : 0;
+      this.pollCursor = entries.length > 0 ? (start + 1) % entries.length : 0;
+      for (let offset = 0; offset < entries.length; offset++) {
         if (connection.signal.aborted) break;
-        await this.pollFile(filePath, state, events);
+        const entry = entries[(start + offset) % entries.length];
+        if (!entry) continue;
+        await this.pollFile(entry[0], entry[1], events, budget);
       }
     } catch (error) {
       this.noteReadFailure(error, events);
@@ -303,13 +357,17 @@ export class LmStudioAdapter implements Adapter {
     };
   }
 
-  private async pollFile(filePath: string, state: FileState, events: AdapterEvent[]): Promise<void> {
+  private async pollFile(
+    filePath: string, state: FileState, events: AdapterEvent[], budget: PollBudget,
+  ): Promise<void> {
+    if (this.isHiddenSourcePath(filePath)) return;
     let info: Stats;
     try {
       info = await this.guard.statFile(filePath);
     } catch (error) {
       if (isMissingFile(error)) {
         this.files.delete(filePath);
+        this.baselines.delete(state.fileId);
         return;
       }
       this.noteReadFailure(error, events);
@@ -317,29 +375,34 @@ export class LmStudioAdapter implements Adapter {
     }
     if (info.mtimeMs === state.mtimeMs && info.size === state.size) return;
 
+    if (info.size > this.maxFileBytes) {
+      // The signature is consumed so an oversize document is not re-read every poll.
+      state.mtimeMs = info.mtimeMs;
+      state.size = info.size;
+      this.oversizeFiles++;
+      return;
+    }
+    // Not enough allowance left in this poll: leave the signature untouched and retry
+    // the change on a later poll instead of reading past the budget.
+    if (info.size > budget.remainingBytes) return;
+
     // The signature is consumed even when the file is unreadable or malformed, so a
     // permanently broken document cannot turn every poll into a full re-read.
     state.mtimeMs = info.mtimeMs;
     state.size = info.size;
 
-    if (info.size > this.maxFileBytes) {
-      this.oversizeFiles++;
-      return;
-    }
-
-    let text: string | null;
+    let text: string;
     try {
-      text = await this.readFileText(filePath);
+      const read = await this.readFileText(filePath, Math.min(this.maxFileBytes, budget.remainingBytes));
+      text = read.text;
+      budget.remainingBytes = Math.max(0, budget.remainingBytes - read.bytesRead);
     } catch (error) {
       if (isMissingFile(error)) {
         this.files.delete(filePath);
+        this.baselines.delete(state.fileId);
         return;
       }
       this.noteReadFailure(error, events);
-      return;
-    }
-    if (text === null) {
-      this.oversizeFiles++;
       return;
     }
 
@@ -349,7 +412,7 @@ export class LmStudioAdapter implements Adapter {
       return;
     }
     try {
-      this.processConversation(state.fileId, conversation, events, true);
+      this.processConversation(state.fileId, conversation, events);
     } catch (error) {
       this.noteReadFailure(error, events);
     }
@@ -358,8 +421,10 @@ export class LmStudioAdapter implements Adapter {
   private async discover(seed: boolean): Promise<void> {
     const discovered = await this.discoverFiles();
     const present = new Set(discovered.map((file) => file.path));
-    for (const filePath of [...this.files.keys()]) {
-      if (!present.has(filePath)) this.files.delete(filePath);
+    for (const [filePath, state] of [...this.files]) {
+      if (present.has(filePath)) continue;
+      this.files.delete(filePath);
+      this.baselines.delete(state.fileId);
     }
     const pending: Array<{ path: string; state: FileState; mtimeMs: number }> = [];
     for (const file of discovered) {
@@ -384,131 +449,253 @@ export class LmStudioAdapter implements Adapter {
     // Newest conversations first, so the bounded seed budget covers what is most
     // likely to continue during this WorkSession.
     pending.sort((left, right) => right.mtimeMs - left.mtimeMs);
-    for (const item of pending) await this.seedFile(item.path, item.state);
+    for (const item of pending) {
+      const handled = await this.seedFile(item.path, item.state);
+      // A file the seed budget did not reach is read (and baselined) by the first poll.
+      if (!handled) {
+        item.state.mtimeMs = -1;
+        item.state.size = -1;
+      }
+    }
   }
 
   /**
-   * Registers the identities a pre-existing document would emit, so a later
-   * re-read of the same conversation only reports turns from this WorkSession.
-   * Bounded by file count and total bytes; oversize or unreadable files are left
-   * to the boundary filter.
+   * Records the metadata-only baseline of a pre-existing document: how many
+   * messages it had and, per message, how many versions/steps. A later re-read
+   * of the same conversation therefore only reports turns added during this
+   * WorkSession, and content of the baselined turns is never captured.
+   *
+   * Bounded by file count and total bytes. Returns true when the document was
+   * consumed (including invalid ones), false when the seed budget deferred it.
    */
-  private async seedFile(filePath: string, state: FileState): Promise<void> {
-    if (this.seededFiles >= MAX_SEED_FILES || state.size > this.maxFileBytes) return;
-    if (this.seededBytes + state.size > MAX_SEED_BYTES) return;
-    let text: string | null;
-    try {
-      text = await this.readFileText(filePath);
-    } catch (error) {
-      if (!isMissingFile(error)) this.noteReadFailure(error);
-      return;
+  private async seedFile(filePath: string, state: FileState): Promise<boolean> {
+    if (this.isHiddenSourcePath(filePath)) return true;
+    // Out of seed slots: leave the file for the first poll instead of pretending it was read.
+    if (this.seededFiles >= MAX_SEED_FILES) return false;
+    if (state.size > this.maxFileBytes) {
+      this.oversizeFiles++;
+      return true;
     }
-    if (text === null) return;
-    const conversation = parseDocument(text);
-    if (!conversation) return;
+    if (this.seededBytes + state.size > MAX_SEED_BYTES) return false;
     this.seededFiles++;
     this.seededBytes += state.size;
-    this.processConversation(state.fileId, conversation, [], false);
+    let text: string;
+    try {
+      text = (await this.readFileText(filePath, this.maxFileBytes)).text;
+    } catch (error) {
+      if (!isMissingFile(error)) this.noteReadFailure(error);
+      return true;
+    }
+    const conversation = parseDocument(text);
+    if (!conversation) return true;
+    this.recordBaseline(state.fileId, conversation);
+    return true;
   }
 
+  /**
+   * Bounded discovery that walks one directory entry at a time instead of
+   * materializing whole listings. Dot-prefixed segments (LM Studio's
+   * `.internal`) are rejected, as are symlinked/junctioned directories.
+   */
   private async discoverFiles(): Promise<DiscoveredFile[]> {
     const files: DiscoveredFile[] = [];
-    let directories = 0;
+    let listed = 0;
 
-    const visit = async (root: string, directory: string, depth: number): Promise<void> => {
-      if (depth > MAX_DEPTH || directories >= MAX_DIRS || files.length >= MAX_FILES) return;
-      directories++;
-      let entries: Dirent[];
+    const visit = async (root: string, directory: string, realDirectory: string, depth: number): Promise<void> => {
+      if (depth > MAX_DEPTH || listed >= MAX_LISTED_ENTRIES || files.length >= MAX_FILES) return;
+      let handle: Dir;
       try {
-        entries = await readdir(directory, { withFileTypes: true });
+        handle = opendirSync(directory);
       } catch {
         return;
       }
-      entries.sort((left, right) => left.name.localeCompare(right.name));
-      for (const entry of entries) {
-        if (files.length >= MAX_FILES) return;
-        if (entry.isSymbolicLink()) continue;
-        const fullPath = join(directory, entry.name);
-        if (entry.isDirectory()) {
-          await visit(root, fullPath, depth + 1);
-        } else if (entry.isFile() && entry.name.toLowerCase().endsWith(LM_STUDIO_CONVERSATION_SUFFIX)) {
-          if (!this.guard.isAllowed(fullPath)) continue;
-          files.push({ path: fullPath, fileId: fileIdFor(root, fullPath) });
+      try {
+        for (;;) {
+          if (listed >= MAX_LISTED_ENTRIES || files.length >= MAX_FILES) return;
+          let entry: Dirent | null;
+          try {
+            entry = handle.readSync();
+          } catch {
+            return;
+          }
+          if (entry === null) return;
+          listed++;
+          // Directories and files below a dot segment are never inspected.
+          if (entry.name.startsWith('.')) continue;
+          if (entry.isSymbolicLink()) continue;
+          const fullPath = join(directory, entry.name);
+          if (entry.isDirectory()) {
+            if (!this.guard.isAllowed(fullPath)) continue;
+            // Never descend into a linked directory (junctions included on Windows).
+            const childReal = await this.unalteredRealPath(realDirectory, entry.name, fullPath);
+            if (childReal === null) continue;
+            await visit(root, fullPath, childReal, depth + 1);
+          } else if (entry.isFile() && entry.name.toLowerCase().endsWith(LM_STUDIO_CONVERSATION_SUFFIX)) {
+            if (!this.guard.isAllowed(fullPath) || this.isHiddenSourcePath(fullPath)) continue;
+            files.push({ path: fullPath, fileId: fileIdFor(root, fullPath) });
+          }
+        }
+      } finally {
+        try {
+          handle.closeSync();
+        } catch {
+          // Already closed or unreadable: nothing left to release.
         }
       }
     };
 
     for (const root of this.roots) {
       if (files.length >= MAX_FILES) break;
-      await visit(root, root, 0);
+      const realRoot = (await this.realPathOrNull(root)) ?? resolve(root);
+      await visit(root, root, realRoot, 0);
     }
     return files;
   }
 
-  private async readFileText(filePath: string): Promise<string | null> {
+  /** True when any path segment below a known root starts with a dot. */
+  private isHiddenSourcePath(filePath: string): boolean {
+    for (const root of this.roots) {
+      const rel = relative(resolve(root), resolve(filePath));
+      if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+      return rel.split(/[\\/]+/).some((segment) => segment.length > 0 && segment.startsWith('.'));
+    }
+    // Not under any root: treat as unreadable rather than trusting the caller.
+    return true;
+  }
+
+  private async realPathOrNull(filePath: string): Promise<string | null> {
+    try {
+      return await realpath(filePath);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Returns the real path of a child directory, or null when the entry is
+   * linked/junctioned and must not be descended into.
+   */
+  private async unalteredRealPath(parentReal: string, name: string, fullPath: string): Promise<string | null> {
+    let info: Stats;
+    try {
+      info = await lstat(fullPath);
+    } catch {
+      return null;
+    }
+    if (info.isSymbolicLink()) return null;
+    if (process.platform !== 'win32') return resolve(fullPath);
+    const real = await this.realPathOrNull(fullPath);
+    if (real === null) return null;
+    // A junction's real path points somewhere else; a short-name prefix is
+    // expected to differ, so compare against the parent's real path instead.
+    return real.toLowerCase() === join(parentReal, name).toLowerCase() ? real : null;
+  }
+
+  /** Reads at most `maxBytes` from the start of the file, never past the allowance. */
+  private async readFileText(filePath: string, maxBytes: number): Promise<{ text: string; bytesRead: number }> {
     const handle = await this.guard.openReadOnly(filePath);
     try {
       const chunks: Buffer[] = [];
       let total = 0;
       for (;;) {
-        const remaining = this.maxFileBytes + 1 - total;
+        const remaining = maxBytes - total;
         if (remaining <= 0) break;
         const size = Math.min(this.chunkBytes, remaining);
         const buffer = Buffer.allocUnsafe(size);
-        const { bytesRead } = await handle.read(buffer, 0, size, total);
+        const { bytesRead } = await handle.read(buffer, 0, size, null);
         if (bytesRead <= 0) break;
-        chunks.push(buffer.subarray(0, bytesRead));
+        chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
         total += bytesRead;
       }
-      if (total > this.maxFileBytes) return null;
-      return Buffer.concat(chunks, total).toString('utf8');
+      return { text: Buffer.concat(chunks, total).toString('utf8'), bytesRead: total };
     } finally {
       await handle.close().catch(() => undefined);
     }
   }
 
   private processConversation(
-    fileId: string, conversation: LmStudioConversation, events: AdapterEvent[], live: boolean,
+    fileId: string, conversation: LmStudioConversation, events: AdapterEvent[],
   ): void {
     const connection = this.connection;
     if (!connection) return;
     const activityMs = latestActivityMs(conversation);
     if (activityMs === null || !this.withinBoundaryMs(activityMs)) {
       this.outOfBoundaryFiles++;
+      if (!this.baselines.has(fileId)) this.recordBaseline(fileId, conversation);
       return;
     }
+
+    const baseline = this.baselines.get(fileId) ?? null;
+    if (baseline === null && !this.withinBoundaryMs(conversation.createdAtMs)) {
+      // First sighting after connect: only a conversation created at or after the
+      // boundary is new. An older one is baselined so its historical turns are never
+      // republished with the latest activity timestamp.
+      this.recordBaseline(fileId, conversation);
+      return;
+    }
+
+    const plan = conversation.messages.map((message) => {
+      const seen = baseline?.messages.get(message.index);
+      const isNew = baseline === null
+        || message.index >= baseline.messageCount
+        || (seen !== undefined && message.versionCount > seen.versionCount);
+      // Steps present at baseline stay baselined. Selecting a version that already
+      // existed then reveals nothing new, so its steps are ignored too.
+      const stepFloor = isNew
+        ? 0
+        : seen === undefined || message.versionIndex !== seen.versionIndex
+          ? Number.POSITIVE_INFINITY
+          : seen.stepCount;
+      return { message, isNew, stepFloor };
+    });
+
+    const hasNewTurn = plan.some(({ message, isNew, stepFloor }) => {
+      if (message.role === 'user') return isNew;
+      if (message.role !== 'assistant') return false;
+      return isNew || message.steps.some((step, index) => index >= stepFloor && step.stats !== null);
+    });
+    if (!hasNewTurn) {
+      this.recordBaseline(fileId, conversation);
+      return;
+    }
+
     const timestamp = new Date(activityMs).toISOString();
     const runtimeSessionId = this.runtimeIdFor(connection, fileId);
     const context = this.eventContext(fileId);
-    const state = live ? this.ensureSession(fileId, conversation, timestamp, events) : null;
-    const model = conversation.modelIdentifier ?? state?.model ?? null;
+    const state = this.ensureSession(fileId, conversation, timestamp, events);
+    const model = conversation.modelIdentifier ?? state.model;
+    const usage = this.usageFor(runtimeSessionId);
 
-    for (const message of conversation.messages) {
+    for (const { message, isNew, stepFloor } of plan) {
       const messageId = `${fileId}:${message.index}`;
       if (message.role === 'user') {
-        const created = this.emit(events, live, 'prompt.created', { messageId, redacted: true }, {
+        if (!isNew) continue;
+        const created = this.emit(events, 'prompt.created', { messageId, redacted: true }, {
           eventId: `prompt:${runtimeSessionId}:${messageId}`,
           sourceTimestamp: timestamp,
           runtimeSessionId,
           agentId: runtimeSessionId,
         }, context);
-        if (created && live) this.captureContent(runtimeSessionId, 'prompt', messageId, timestamp, message.content);
+        if (created) this.captureContent(runtimeSessionId, 'prompt', messageId, timestamp, message.content);
         continue;
       }
       if (message.role !== 'assistant') continue;
 
-      const completed = this.emit(events, live, 'response.completed', {
-        messageId,
-        ...(model ? { model } : {}),
-        redacted: true,
-      }, {
-        eventId: `response:${runtimeSessionId}:${messageId}:completed`,
-        sourceTimestamp: timestamp,
-        runtimeSessionId,
-        agentId: runtimeSessionId,
-      }, context);
+      if (isNew) {
+        this.emit(events, 'response.completed', {
+          messageId,
+          ...(model ? { model } : {}),
+          redacted: true,
+        }, {
+          eventId: `response:${runtimeSessionId}:${messageId}:completed`,
+          sourceTimestamp: timestamp,
+          runtimeSessionId,
+          agentId: runtimeSessionId,
+        }, context);
+      }
 
       for (const [stepIndex, step] of message.steps.entries()) {
+        if (stepIndex < stepFloor) continue;
         const stats = step.stats;
         if (!stats) continue;
         const inputTokens = stats.promptTokensCount;
@@ -517,17 +704,15 @@ export class LmStudioAdapter implements Adapter {
         if (inputTokens === null && outputTokens === null) continue;
         const usageKey = `${fileId}:${message.index}:${message.versionIndex}:${stepIndex}`;
         if (!this.seenUsage.add(usageKey)) continue;
-        if (!live) continue;
 
-        const totals = this.usageTotals.get(runtimeSessionId) ?? {
-          inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
-        };
-        addUsage(totals, {
+        addUsage(usage.totals, {
           inputTokens, outputTokens, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
         });
-        this.rememberUsage(runtimeSessionId, totals);
+        if (inputTokens !== null) usage.inputObserved = true;
+        if (outputTokens !== null) usage.outputObserved = true;
+        this.rememberUsage(runtimeSessionId, usage);
 
-        this.emit(events, live, 'metric.usage', {
+        this.emit(events, 'metric.usage', {
           usageMode: 'delta',
           inputTokens,
           outputTokens,
@@ -545,13 +730,14 @@ export class LmStudioAdapter implements Adapter {
         }, context);
       }
 
-      if (completed && live && message.steps.some((step) => step.stats !== null)) {
+      // Content is captured for turns reported during this WorkSession only.
+      if (isNew && message.steps.some((step) => step.stats !== null)) {
         this.captureContent(runtimeSessionId, 'response', messageId, timestamp, responseText(message));
       }
     }
 
     if (conversation.tokenCount !== null) {
-      this.emit(events, live, 'metric.context', {
+      this.emit(events, 'metric.context', {
         usedTokens: conversation.tokenCount,
         maxTokens: null,
       }, {
@@ -562,6 +748,25 @@ export class LmStudioAdapter implements Adapter {
         quality: 'derived',
       }, context);
     }
+
+    this.recordBaseline(fileId, conversation);
+  }
+
+  /** Stores the metadata-only shape a conversation had before this WorkSession saw it. */
+  private recordBaseline(fileId: string, conversation: LmStudioConversation): void {
+    const messages = new Map<number, BaselineMessage>();
+    for (const message of conversation.messages) {
+      messages.set(message.index, {
+        versionCount: message.versionCount,
+        versionIndex: message.versionIndex,
+        stepCount: message.steps.length,
+      });
+    }
+    if (!this.baselines.has(fileId) && this.baselines.size >= MAX_BASELINES) {
+      const oldest = this.baselines.keys().next().value;
+      if (oldest !== undefined) this.baselines.delete(oldest);
+    }
+    this.baselines.set(fileId, { messageCount: conversation.messageCount, messages });
   }
 
   private ensureSession(
@@ -590,7 +795,7 @@ export class LmStudioAdapter implements Adapter {
         lastObservedAt: timestamp,
       };
       this.sessions.set(runtimeSessionId, state);
-      this.emit(events, true, 'agent.started', {
+      this.emit(events, 'agent.started', {
         status: 'active',
         statusProvenance: {
           quality: 'derived',
@@ -618,13 +823,14 @@ export class LmStudioAdapter implements Adapter {
       state.model = model;
       if (state.announcedModel !== model) {
         state.announcedModel = model;
-        this.emit(events, true, 'agent.status', {
+        this.emit(events, 'agent.status', {
           status: 'active',
           statusProvenance: { quality: 'exact', method: 'reported' },
           name: AGENT_NAME,
           model,
         }, {
-          eventId: `agent:${runtimeSessionId}:model:${model}`,
+          // The source model string is hashed like every other source value in an id.
+          eventId: `agent:${runtimeSessionId}:model:${digest16(model)}`,
           sourceTimestamp: timestamp,
           runtimeSessionId,
           agentId: runtimeSessionId,
@@ -634,12 +840,20 @@ export class LmStudioAdapter implements Adapter {
     return state;
   }
 
-  private rememberUsage(runtimeSessionId: Id, totals: UsageTotals): void {
-    if (!this.usageTotals.has(runtimeSessionId) && this.usageTotals.size >= MAX_USAGE_TOTALS) {
-      const oldest = this.usageTotals.keys().next().value;
-      if (oldest !== undefined) this.usageTotals.delete(oldest);
+  private usageFor(runtimeSessionId: Id): SessionUsage {
+    return this.usageBySession.get(runtimeSessionId) ?? {
+      totals: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 },
+      inputObserved: false,
+      outputObserved: false,
+    };
+  }
+
+  private rememberUsage(runtimeSessionId: Id, usage: SessionUsage): void {
+    if (!this.usageBySession.has(runtimeSessionId) && this.usageBySession.size >= MAX_USAGE_TOTALS) {
+      const oldest = this.usageBySession.keys().next().value;
+      if (oldest !== undefined) this.usageBySession.delete(oldest);
     }
-    this.usageTotals.set(runtimeSessionId, totals);
+    this.usageBySession.set(runtimeSessionId, usage);
   }
 
   private captureContent(
@@ -692,10 +906,10 @@ export class LmStudioAdapter implements Adapter {
   }
 
   private emit<K extends EventType>(
-    events: AdapterEvent[], live: boolean, type: K, payload: EventPayloads[K], details: EventDetails, context: EventContext,
+    events: AdapterEvent[], type: K, payload: EventPayloads[K], details: EventDetails, context: EventContext,
   ): boolean {
     if (!this.seenEvents.add(details.eventId)) return false;
-    if (live) events.push(makeEvent(context, type, payload, details));
+    events.push(makeEvent(context, type, payload, details));
     return true;
   }
 
@@ -717,18 +931,22 @@ export class LmStudioAdapter implements Adapter {
   private pushHealth(events: AdapterEvent[], status: AdapterHealthPayload['status'], reason: string): void {
     const connection = this.connection;
     if (!connection) return;
-    this.emit(events, true, 'adapter.health', { status, lastEventAt: this.health.lastEventAt, reason }, {
+    this.emit(events, 'adapter.health', { status, lastEventAt: this.health.lastEventAt, reason }, {
       eventId: `health:${this.id}:${connection.connectionId}:${this.readFailures}:${status}`,
       severity: status === 'failed' ? 'critical' : 'warning',
     }, this.eventContext(null));
   }
 }
 
+/** Opaque identity for a source string: sha256 hex, first 16 chars. */
+function digest16(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
 /** Stable conversation identity: a digest of the path relative to its root, never the chat name. */
 function fileIdFor(root: string, filePath: string): string {
   const relativePath = relative(root, filePath).replace(/\\/g, '/');
-  const normalized = process.platform === 'win32' ? relativePath.toLowerCase() : relativePath;
-  return createHash('sha256').update(normalized).digest('hex').slice(0, 16);
+  return digest16(process.platform === 'win32' ? relativePath.toLowerCase() : relativePath);
 }
 
 function parseDocument(text: string): LmStudioConversation | null {

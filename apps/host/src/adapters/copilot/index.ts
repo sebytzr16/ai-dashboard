@@ -1,5 +1,6 @@
-import { readdir } from 'node:fs/promises';
-import type { Dirent } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { opendirSync } from 'node:fs';
+import type { Dir } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
@@ -19,6 +20,7 @@ import {
   SUPPORTED_COPILOT_VERSIONS, parseCopilotLine, sessionIdFromPath,
   type CopilotLine, type CopilotModelUsage,
 } from './parse.js';
+import { isLinkedDirectory } from './links.js';
 import { copilotRoots } from './paths.js';
 
 export { copilotRoots } from './paths.js';
@@ -32,9 +34,16 @@ const MAX_TOOL_STATE = 2048;
 const MAX_CONTENT_AGENTS = 32;
 const MAX_MESSAGE_TEXT = 16_384;
 const MAX_USAGE_TOTALS = 64;
+const MAX_USAGE_MODES = 5000;
+/** Hard per-file read ceiling and shared per-poll read budget. */
+const MAX_READ_BYTES = 8 * 1024 * 1024;
+const POLL_BYTE_BUDGET = 16 * 1024 * 1024;
+
+type UsageMode = 'delta' | 'cumulative';
 
 interface SessionState {
   runtimeSessionId: Id;
+  sessionHash: string;
   sourceSessionId: string;
   agentId: Id;
   projectId?: Id;
@@ -42,12 +51,20 @@ interface SessionState {
   model: string | null;
   announcedModel: string | null;
   startedAt: Timestamp | null;
+  /** A session.start/resume/sessionStartTime was actually observed. */
+  startObserved: boolean;
   lastObservedAt: Timestamp | null;
   endedAt: Timestamp | null;
-  /** assistant.usage lines seen for this session (delta mode wins). */
-  sawDeltaUsage: boolean;
-  /** shutdown modelMetrics were already used for this session (never both modes). */
-  sawCumulativeUsage: boolean;
+  /** The session was already known before its evicted metadata was recreated. */
+  reappeared: boolean;
+}
+
+interface UsageObservation {
+  inputTokens: boolean;
+  outputTokens: boolean;
+  cacheReadTokens: boolean;
+  cacheWriteTokens: boolean;
+  reasoningTokens: boolean;
 }
 
 interface ToolState {
@@ -62,6 +79,26 @@ function isMissingFile(error: unknown): boolean {
 
 function emptyTotals(): UsageTotals {
   return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
+}
+
+function emptyObservation(): UsageObservation {
+  return {
+    inputTokens: false, outputTokens: false, cacheReadTokens: false, cacheWriteTokens: false, reasoningTokens: false,
+  };
+}
+
+/** Stable opaque identity for a raw source value (never the source string itself). */
+function opaqueId(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
+/** Fixed reason codes only: the source error text is never published. */
+function sessionErrorCode(statusCode: number | null): string {
+  if (statusCode === 429) return 'rate_limited';
+  if (statusCode === 401 || statusCode === 403) return 'auth';
+  if (statusCode !== null && statusCode >= 500 && statusCode < 600) return 'server';
+  if (statusCode !== null && statusCode >= 400 && statusCode < 500) return 'client';
+  return 'error';
 }
 
 /**
@@ -79,8 +116,10 @@ function emptyTotals(): UsageTotals {
  * earlier prompts (T13). Truncation/rotation reseeds from byte 0; stable event
  * and usage identities keep already-counted usage from being counted twice.
  *
- * Usage mode is per session: assistant.usage deltas when they exist, otherwise
- * session.shutdown.modelMetrics as cumulative values. The two are never mixed.
+ * Usage mode is per session and survives metadata eviction: assistant.usage
+ * deltas when they exist, otherwise session.shutdown.modelMetrics as cumulative
+ * values, but only for a full-file read of a session that began after the
+ * boundary. The two modes are never mixed.
  *
  * Prompt/response/system text is never placed in an event payload. With
  * capture enabled it lives only in a bounded per-agent RAM buffer served through
@@ -100,7 +139,13 @@ export class CopilotAdapter implements Adapter {
   private readonly sessions = new Map<Id, SessionState>();
   private readonly toolState = new Map<string, ToolState>();
   private readonly usageTotals = new Map<Id, UsageTotals>();
-  private readonly cumulativeUsage = new Map<Id, Map<string, UsageTotals>>();
+  private readonly deltaObserved = new Map<Id, UsageObservation>();
+  private readonly cumulativeUsage = new Map<Id, Map<string, CopilotModelUsage>>();
+  /** Usage mode survives session-metadata eviction; keyed by opaque session hash (LRU). */
+  private readonly usageModeBySession = new Map<string, UsageMode>();
+  private readonly knownSessionHashes = new BoundedIdSet(MAX_USAGE_MODES);
+  private readonly startedBeforeBoundary = new BoundedIdSet(MAX_USAGE_MODES);
+  private readonly fileFromZero = new Map<string, boolean>();
   private readonly contentByAgent = new Map<Id, BoundedContentBuffer>();
   private readonly seenEvents = new BoundedIdSet(20_000);
   private readonly seenUsage = new BoundedIdSet(20_000);
@@ -113,6 +158,7 @@ export class CopilotAdapter implements Adapter {
   private outOfBoundaryLines = 0;
   private invalidLines = 0;
   private readFailures = 0;
+  private pollContinuation: string | null = null;
 
   constructor(options: PassiveAdapterOptions = {}) {
     const roots = options.homeDir
@@ -121,7 +167,7 @@ export class CopilotAdapter implements Adapter {
       : copilotRoots({ home: homedir(), env: process.env, platform: process.platform });
     this.rootDir = roots[0] ?? join(homedir(), '.copilot', 'session-state');
     this.discoveryIntervalMs = Math.max(0, options.discoveryIntervalMs ?? 5000);
-    this.chunkBytes = Math.max(1, options.chunkBytes ?? DEFAULT_READ_CHUNK_BYTES);
+    this.chunkBytes = Math.max(1, Math.min(options.chunkBytes ?? DEFAULT_READ_CHUNK_BYTES, MAX_READ_BYTES));
     this.maxTailers = Math.max(1, options.maxTailers ?? 200);
     this.guard = createRootGuard(this.rootDir, options);
   }
@@ -144,6 +190,7 @@ export class CopilotAdapter implements Adapter {
     await this.disconnect();
     this.connection = options;
     this.boundaryMs = Date.parse(options.boundary.startedAt);
+    this.pollContinuation = null;
     this.health = { status: 'connecting', lastEventAt: null };
     await this.discover(true);
     this.lastDiscoveryAt = Date.now();
@@ -158,7 +205,13 @@ export class CopilotAdapter implements Adapter {
     this.sessions.clear();
     this.toolState.clear();
     this.usageTotals.clear();
+    this.deltaObserved.clear();
     this.cumulativeUsage.clear();
+    this.usageModeBySession.clear();
+    this.knownSessionHashes.clear();
+    this.startedBeforeBoundary.clear();
+    this.fileFromZero.clear();
+    this.pollContinuation = null;
     this.purgeContent();
     this.seenEvents.clear();
     this.seenUsage.clear();
@@ -230,21 +283,51 @@ export class CopilotAdapter implements Adapter {
   async getUsage(runtimeSessionId: Id): Promise<UsagePayload | null> {
     const state = this.sessions.get(runtimeSessionId);
     const cumulative = this.cumulativeUsage.get(runtimeSessionId);
-    let totals: UsageTotals | null = null;
-    if (cumulative) {
-      totals = emptyTotals();
-      for (const entry of cumulative.values()) addUsage(totals, entry);
-    } else {
-      totals = this.usageTotals.get(runtimeSessionId) ?? null;
+    if (cumulative && cumulative.size > 0) {
+      const totals = emptyTotals();
+      const observed = emptyObservation();
+      for (const entry of cumulative.values()) {
+        if (entry.inputTokens !== null) {
+          totals.inputTokens += entry.inputTokens;
+          observed.inputTokens = true;
+        }
+        if (entry.outputTokens !== null) {
+          totals.outputTokens += entry.outputTokens;
+          observed.outputTokens = true;
+        }
+        if (entry.cacheReadTokens !== null) {
+          totals.cacheReadTokens += entry.cacheReadTokens;
+          observed.cacheReadTokens = true;
+        }
+        if (entry.cacheWriteTokens !== null) {
+          totals.cacheWriteTokens += entry.cacheWriteTokens;
+          observed.cacheWriteTokens = true;
+        }
+      }
+      return {
+        usageMode: 'cumulative',
+        inputTokens: observed.inputTokens ? totals.inputTokens : null,
+        outputTokens: observed.outputTokens ? totals.outputTokens : null,
+        cacheReadTokens: observed.cacheReadTokens ? totals.cacheReadTokens : null,
+        cacheWriteTokens: observed.cacheWriteTokens ? totals.cacheWriteTokens : null,
+        reasoningTokens: null,
+        usageKey: runtimeSessionId,
+        attribution: 'self',
+        ...(state?.model ? { model: state.model } : {}),
+        provider: 'github',
+      };
     }
+
+    const totals = this.usageTotals.get(runtimeSessionId);
     if (!totals) return null;
+    const observed = this.deltaObserved.get(runtimeSessionId) ?? emptyObservation();
     return {
       usageMode: 'cumulative',
-      inputTokens: totals.inputTokens,
-      outputTokens: totals.outputTokens,
-      cacheReadTokens: totals.cacheReadTokens,
-      cacheWriteTokens: totals.cacheWriteTokens,
-      reasoningTokens: totals.reasoningTokens,
+      inputTokens: observed.inputTokens ? totals.inputTokens : null,
+      outputTokens: observed.outputTokens ? totals.outputTokens : null,
+      cacheReadTokens: observed.cacheReadTokens ? totals.cacheReadTokens : null,
+      cacheWriteTokens: observed.cacheWriteTokens ? totals.cacheWriteTokens : null,
+      reasoningTokens: observed.reasoningTokens ? totals.reasoningTokens : null,
       usageKey: runtimeSessionId,
       attribution: 'self',
       ...(state?.model ? { model: state.model } : {}),
@@ -267,19 +350,42 @@ export class CopilotAdapter implements Adapter {
         this.lastDiscoveryAt = now;
         await this.discover(false, events);
       }
-      for (const [filePath, tailer] of [...this.tailers]) {
-        if (connection.signal.aborted) break;
+      const entries = [...this.tailers];
+      let start = 0;
+      if (this.pollContinuation !== null) {
+        const found = entries.findIndex(([filePath]) => filePath === this.pollContinuation);
+        start = found >= 0 ? found : 0;
+      }
+      let remaining = POLL_BYTE_BUDGET;
+      let continuation: string | null = null;
+      for (let index = start; index < entries.length; index++) {
+        if (connection.signal.aborted) {
+          continuation = entries[index]?.[0] ?? null;
+          break;
+        }
+        const pair = entries[index];
+        if (!pair) break;
+        const [filePath, tailer] = pair;
+        // The tailer reads at most chunkBytes, so this check guarantees the
+        // shared budget is never exceeded; unread files resume next poll.
+        if (remaining < this.chunkBytes) {
+          continuation = filePath;
+          break;
+        }
         let result: JsonlPollResult;
         try {
           result = await tailer.poll();
         } catch (error) {
           if (isMissingFile(error)) {
             this.tailers.delete(filePath);
+            this.fileFromZero.delete(filePath);
             continue;
           }
           this.noteReadFailure(error, events);
           continue;
         }
+        remaining = Math.max(0, remaining - result.bytesRead);
+        if (result.truncated || result.rotated) this.fileFromZero.set(filePath, true);
         for (const record of result.records) {
           if (connection.signal.aborted) break;
           const line = parseCopilotLine(record.value);
@@ -290,6 +396,7 @@ export class CopilotAdapter implements Adapter {
           this.handleLine(filePath, line, events);
         }
       }
+      this.pollContinuation = continuation;
     } catch (error) {
       this.noteReadFailure(error, events);
     }
@@ -301,7 +408,7 @@ export class CopilotAdapter implements Adapter {
   }
 
   private async discover(seedAtEnd: boolean, events?: AdapterEvent[]): Promise<void> {
-    const files = await this.discoverFiles();
+    const files = this.discoverFiles();
     for (const filePath of files) {
       if (this.tailers.has(filePath)) continue;
       if (this.tailers.size >= this.maxTailers) break;
@@ -309,6 +416,7 @@ export class CopilotAdapter implements Adapter {
       try {
         await tailer.seed(seedAtEnd);
         this.tailers.set(filePath, tailer);
+        this.fileFromZero.set(filePath, !seedAtEnd || tailer.position === 0);
       } catch (error) {
         if (isMissingFile(error)) continue;
         // A symlinked events.jsonl is skipped by policy, not reported as a failure.
@@ -318,22 +426,33 @@ export class CopilotAdapter implements Adapter {
     }
   }
 
-  private async discoverFiles(): Promise<string[]> {
-    let entries: Dirent[];
+  /** Iterates the session-state directory without materializing the whole listing. */
+  private discoverFiles(): string[] {
+    const files: string[] = [];
+    let sessionDirs = 0;
+    let opened: Dir | null = null;
     try {
-      entries = await readdir(this.rootDir, { withFileTypes: true });
+      opened = opendirSync(this.rootDir);
     } catch {
       return [];
     }
-    const files: string[] = [];
-    let sessionDirs = 0;
-    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
-      if (sessionDirs >= MAX_SESSION_DIRS || files.length >= MAX_FILES) break;
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      sessionDirs++;
-      const filePath = join(this.rootDir, entry.name, SESSION_EVENTS_FILE);
-      if (!this.guard.isAllowed(filePath)) continue;
-      files.push(filePath);
+    if (opened === null) return [];
+    const dir = opened;
+    try {
+      for (;;) {
+        const entry = dir.readSync();
+        if (entry === null) break;
+        if (sessionDirs >= MAX_SESSION_DIRS || files.length >= MAX_FILES) break;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const sessionDir = join(this.rootDir, entry.name);
+        if (isLinkedDirectory(sessionDir)) continue;
+        sessionDirs++;
+        const filePath = join(sessionDir, SESSION_EVENTS_FILE);
+        if (!this.guard.isAllowed(filePath)) continue;
+        files.push(filePath);
+      }
+    } finally {
+      dir.closeSync();
     }
     return files;
   }
@@ -343,18 +462,24 @@ export class CopilotAdapter implements Adapter {
     if (!connection) return;
     if (line.copilotVersion) this.sourceVersion = line.copilotVersion;
     const timestamp = line.timestamp;
+    const sessionId = line.sessionId ?? sessionIdFromPath(filePath);
     if (!timestamp || !this.withinBoundary(timestamp)) {
+      if (line.startedAt !== null) {
+        const startedMs = Date.parse(line.startedAt);
+        if (Number.isFinite(startedMs) && startedMs < this.boundaryMs) {
+          this.startedBeforeBoundary.add(opaqueId(sessionId));
+        }
+      }
       this.outOfBoundaryLines++;
       return;
     }
 
-    const sessionId = line.sessionId ?? sessionIdFromPath(filePath);
     const state = this.ensureSession(sessionId, line, timestamp, events);
     const context = this.eventContext(sessionId);
 
     if (line.currentTokens !== null) {
       this.push(events, 'metric.context', { usedTokens: line.currentTokens, maxTokens: null }, {
-        eventId: `context:${state.runtimeSessionId}:${line.id ?? timestamp}`,
+        eventId: `context:${state.runtimeSessionId}:${opaqueId(line.id ?? timestamp)}`,
         sourceTimestamp: timestamp,
         projectId: state.projectId,
         runtimeSessionId: state.runtimeSessionId,
@@ -398,7 +523,7 @@ export class CopilotAdapter implements Adapter {
           activity: 'aborted',
           ...(state.model ? { model: state.model } : {}),
         }, {
-          eventId: `abort:${state.runtimeSessionId}:${line.id ?? timestamp}`,
+          eventId: `abort:${state.runtimeSessionId}:${opaqueId(line.id ?? timestamp)}`,
           sourceTimestamp: timestamp,
           projectId: state.projectId,
           runtimeSessionId: state.runtimeSessionId,
@@ -406,7 +531,7 @@ export class CopilotAdapter implements Adapter {
         }, context);
         break;
       case 'session.shutdown':
-        this.handleShutdown(state, sessionId, line, timestamp, events);
+        this.handleShutdown(state, sessionId, line, timestamp, events, this.fileFromZero.get(filePath) ?? false);
         break;
       default:
         // session.start/resume only establish the session above; hook, mode and
@@ -418,12 +543,15 @@ export class CopilotAdapter implements Adapter {
   private ensureSession(sessionId: string, line: CopilotLine, timestamp: Timestamp, events: AdapterEvent[]): SessionState {
     const connection = this.connection;
     if (!connection) throw new Error('not connected');
-    const runtimeSessionId = `${this.id}:${connection.connectionId}:${sessionId}`;
+    const sessionHash = opaqueId(sessionId);
+    const runtimeSessionId = `${this.id}:${connection.connectionId}:${sessionHash}`;
     const context = this.eventContext(sessionId);
     const model = line.selectedModel ?? line.usage?.model ?? null;
 
     let state = this.sessions.get(runtimeSessionId);
     if (!state) {
+      const reappeared = this.knownSessionHashes.has(sessionHash);
+      this.knownSessionHashes.add(sessionHash);
       if (this.sessions.size >= 256) {
         const oldest = this.sessions.keys().next().value;
         if (oldest !== undefined) this.sessions.delete(oldest);
@@ -431,17 +559,18 @@ export class CopilotAdapter implements Adapter {
       const projectId = projectIdFor(this.id, line.cwd);
       state = {
         runtimeSessionId,
-        sourceSessionId: sessionId,
+        sessionHash,
+        sourceSessionId: sessionHash,
         agentId: runtimeSessionId,
         ...(projectId ? { projectId } : {}),
         name: this.name,
         model,
         announcedModel: null,
         startedAt: line.startedAt ?? timestamp,
+        startObserved: line.startedAt !== null,
         lastObservedAt: timestamp,
         endedAt: null,
-        sawDeltaUsage: false,
-        sawCumulativeUsage: false,
+        reappeared,
       };
       this.sessions.set(runtimeSessionId, state);
       this.push(events, 'agent.started', {
@@ -462,8 +591,12 @@ export class CopilotAdapter implements Adapter {
       state.lastObservedAt = timestamp;
     }
     if (state.endedAt !== null && Date.parse(timestamp) > Date.parse(state.endedAt)) state.endedAt = null;
-    const observedStart = line.startedAt ?? timestamp;
-    if (state.startedAt === null || Date.parse(observedStart) < Date.parse(state.startedAt)) state.startedAt = observedStart;
+    if (line.startedAt !== null) {
+      state.startObserved = true;
+      if (state.startedAt === null || Date.parse(line.startedAt) < Date.parse(state.startedAt)) {
+        state.startedAt = line.startedAt;
+      }
+    }
     if (model && model !== state.model) state.model = model;
     if (line.cwd && !state.projectId) {
       const projectId = projectIdFor(this.id, line.cwd);
@@ -477,7 +610,7 @@ export class CopilotAdapter implements Adapter {
         name: state.name,
         model,
       }, {
-        eventId: `agent:${runtimeSessionId}:model:${model}`,
+        eventId: `agent:${runtimeSessionId}:model:${opaqueId(model)}`,
         sourceTimestamp: timestamp,
         projectId: state.projectId,
         runtimeSessionId,
@@ -499,7 +632,7 @@ export class CopilotAdapter implements Adapter {
       activity,
       ...(state.model ? { model: state.model } : {}),
     }, {
-      eventId: `activity:${state.runtimeSessionId}:${activityKey}:${status}`,
+      eventId: `activity:${state.runtimeSessionId}:${opaqueId(activityKey)}:${status}`,
       sourceTimestamp: timestamp,
       projectId: state.projectId,
       runtimeSessionId: state.runtimeSessionId,
@@ -513,10 +646,11 @@ export class CopilotAdapter implements Adapter {
     const usage = line.usage;
     if (!usage) return;
     // Per-session usage mode is fixed by the first usage source seen; never both.
-    if (state.sawCumulativeUsage) return;
-    const usageKey = line.id ?? `${sessionId}:usage:${timestamp}`;
+    // The mode map survives session-metadata eviction.
+    if (this.usageModeFor(state.sessionHash) === 'cumulative') return;
+    this.rememberUsageMode(state.sessionHash, 'delta');
+    const usageKey = line.id ?? `${state.sessionHash}:usage:${timestamp}`;
     if (!this.seenUsage.add(usageKey)) return;
-    state.sawDeltaUsage = true;
     const model = usage.model ?? state.model;
 
     const emitted = this.push(events, 'metric.usage', {
@@ -531,7 +665,7 @@ export class CopilotAdapter implements Adapter {
       ...(model ? { model } : {}),
       provider: 'github',
     }, {
-      eventId: `usage:${state.runtimeSessionId}:${usageKey}`,
+      eventId: `usage:${state.runtimeSessionId}:${opaqueId(usageKey)}`,
       sourceTimestamp: timestamp,
       projectId: state.projectId,
       runtimeSessionId: state.runtimeSessionId,
@@ -548,6 +682,12 @@ export class CopilotAdapter implements Adapter {
       reasoningTokens: null,
     });
     this.rememberDeltaTotals(state.runtimeSessionId, totals);
+    const observed = this.deltaObserved.get(state.runtimeSessionId) ?? emptyObservation();
+    if (usage.inputTokens !== null) observed.inputTokens = true;
+    if (usage.outputTokens !== null) observed.outputTokens = true;
+    if (usage.cacheReadTokens !== null) observed.cacheReadTokens = true;
+    if (usage.cacheWriteTokens !== null) observed.cacheWriteTokens = true;
+    this.rememberDeltaObserved(state.runtimeSessionId, observed);
   }
 
   private recordToolStart(
@@ -563,12 +703,12 @@ export class CopilotAdapter implements Adapter {
     }
     this.toolState.set(key, { name: tool.name, invocationId, startedAt: Date.parse(timestamp) });
     this.push(events, 'tool.started', { tool: tool.name, invocationId }, {
-      eventId: `tool:${state.runtimeSessionId}:${invocationId}:started`,
+      eventId: `tool:${state.runtimeSessionId}:${opaqueId(invocationId)}:started`,
       sourceTimestamp: timestamp,
       projectId: state.projectId,
       runtimeSessionId: state.runtimeSessionId,
       agentId: state.agentId,
-      correlationId: `${this.id}:${sessionId}:${invocationId}`,
+      correlationId: `${this.id}:${state.sessionHash}:${opaqueId(invocationId)}`,
     }, this.eventContext(sessionId));
   }
 
@@ -590,12 +730,12 @@ export class CopilotAdapter implements Adapter {
       invocationId,
       ...(durationMs !== null ? { durationMs } : {}),
     }, {
-      eventId: `tool:${state.runtimeSessionId}:${invocationId}:${failed ? 'failed' : 'completed'}`,
+      eventId: `tool:${state.runtimeSessionId}:${opaqueId(invocationId)}:${failed ? 'failed' : 'completed'}`,
       sourceTimestamp: timestamp,
       projectId: state.projectId,
       runtimeSessionId: state.runtimeSessionId,
       agentId: state.agentId,
-      correlationId: `${this.id}:${sessionId}:${invocationId}`,
+      correlationId: `${this.id}:${state.sessionHash}:${opaqueId(invocationId)}`,
       severity: failed ? 'warning' : 'info',
     }, this.eventContext(sessionId));
   }
@@ -603,14 +743,11 @@ export class CopilotAdapter implements Adapter {
   private recordSessionError(
     state: SessionState, sessionId: string, line: CopilotLine, timestamp: Timestamp, events: AdapterEvent[],
   ): void {
-    // errorType and statusCode only; the free-text message is never parsed.
-    const detail = line.errorType ?? 'unknown error';
-    const reason = line.statusCode !== null
-      ? `Copilot session error: ${detail} (${line.statusCode})`
-      : `Copilot session error: ${detail}`;
+    // Only statusCode selects a fixed reason code; error text is never published.
+    const reason = sessionErrorCode(line.statusCode);
     this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason };
     this.push(events, 'adapter.health', { status: 'degraded', lastEventAt: this.health.lastEventAt, reason }, {
-      eventId: `error:${state.runtimeSessionId}:${line.id ?? timestamp}`,
+      eventId: `error:${state.runtimeSessionId}:${opaqueId(line.id ?? timestamp)}`,
       sourceTimestamp: timestamp,
       projectId: state.projectId,
       runtimeSessionId: state.runtimeSessionId,
@@ -621,6 +758,7 @@ export class CopilotAdapter implements Adapter {
 
   private handleShutdown(
     state: SessionState, sessionId: string, line: CopilotLine, timestamp: Timestamp, events: AdapterEvent[],
+    fromZero: boolean,
   ): void {
     state.endedAt = timestamp;
     this.push(events, 'agent.stopped', {
@@ -629,16 +767,25 @@ export class CopilotAdapter implements Adapter {
       name: state.name,
       ...(state.model ? { model: state.model } : {}),
     }, {
-      eventId: `agent:${state.runtimeSessionId}:stopped:${line.id ?? timestamp}`,
+      eventId: `agent:${state.runtimeSessionId}:stopped:${opaqueId(line.id ?? timestamp)}`,
       sourceTimestamp: timestamp,
       projectId: state.projectId,
       runtimeSessionId: state.runtimeSessionId,
       agentId: state.agentId,
     }, this.eventContext(sessionId));
 
-    if (state.sawDeltaUsage || state.sawCumulativeUsage) return;
+    const mode = this.usageModeFor(state.sessionHash);
+    if (mode !== undefined) return;
+    // An evicted session that reappears without a remembered usage mode may have
+    // emitted deltas earlier; never fall back to its lifetime totals.
+    if (state.reappeared) return;
+    if (this.startedBeforeBoundary.has(state.sessionHash)) return;
     if (line.modelUsage.length === 0) return;
-    state.sawCumulativeUsage = true;
+    // Lifetime modelMetrics are only safe when this poll saw the whole file and
+    // the session itself began at/after the WorkSession boundary.
+    if (!fromZero) return;
+    if (!this.startedWithinBoundary(state)) return;
+    this.rememberUsageMode(state.sessionHash, 'cumulative');
     for (const entry of line.modelUsage) {
       this.emitCumulativeUsage(state, sessionId, entry, timestamp, events);
     }
@@ -648,13 +795,7 @@ export class CopilotAdapter implements Adapter {
     state: SessionState, sessionId: string, entry: CopilotModelUsage, timestamp: Timestamp, events: AdapterEvent[],
   ): void {
     const perModel = this.cumulativeFor(state.runtimeSessionId);
-    perModel.set(entry.model, {
-      inputTokens: entry.inputTokens ?? 0,
-      outputTokens: entry.outputTokens ?? 0,
-      cacheReadTokens: entry.cacheReadTokens ?? 0,
-      cacheWriteTokens: entry.cacheWriteTokens ?? 0,
-      reasoningTokens: 0,
-    });
+    perModel.set(entry.model, { ...entry });
 
     // The cumulative value can grow after a resume, so identity includes the
     // reported totals; a re-read of the same shutdown still deduplicates.
@@ -669,13 +810,13 @@ export class CopilotAdapter implements Adapter {
       cacheReadTokens: entry.cacheReadTokens,
       cacheWriteTokens: entry.cacheWriteTokens,
       reasoningTokens: null,
-      usageKey: `${sessionId}:${entry.model}`,
-      counterEpoch: `${sessionId}:${entry.model}`,
+      usageKey: `${state.sessionHash}:${entry.model}`,
+      counterEpoch: `${state.sessionHash}:${entry.model}`,
       attribution: 'self',
       model: entry.model,
       provider: 'github',
     }, {
-      eventId: `usage:${state.runtimeSessionId}:cumulative:${entry.model}:${fingerprint}`,
+      eventId: `usage:${state.runtimeSessionId}:cumulative:${opaqueId(entry.model)}:${fingerprint}`,
       sourceTimestamp: timestamp,
       projectId: state.projectId,
       runtimeSessionId: state.runtimeSessionId,
@@ -691,14 +832,47 @@ export class CopilotAdapter implements Adapter {
     this.usageTotals.set(runtimeSessionId, totals);
   }
 
-  private cumulativeFor(runtimeSessionId: Id): Map<string, UsageTotals> {
+  private rememberDeltaObserved(runtimeSessionId: Id, observed: UsageObservation): void {
+    if (!this.deltaObserved.has(runtimeSessionId) && this.deltaObserved.size >= MAX_USAGE_TOTALS) {
+      const oldest = this.deltaObserved.keys().next().value;
+      if (oldest !== undefined) this.deltaObserved.delete(oldest);
+    }
+    this.deltaObserved.set(runtimeSessionId, observed);
+  }
+
+  private usageModeFor(sessionHash: string): UsageMode | undefined {
+    const mode = this.usageModeBySession.get(sessionHash);
+    if (mode === undefined) return undefined;
+    // Refresh LRU position.
+    this.usageModeBySession.delete(sessionHash);
+    this.usageModeBySession.set(sessionHash, mode);
+    return mode;
+  }
+
+  private rememberUsageMode(sessionHash: string, mode: UsageMode): void {
+    this.usageModeBySession.delete(sessionHash);
+    this.usageModeBySession.set(sessionHash, mode);
+    while (this.usageModeBySession.size > MAX_USAGE_MODES) {
+      const oldest = this.usageModeBySession.keys().next().value;
+      if (oldest === undefined) break;
+      this.usageModeBySession.delete(oldest);
+    }
+  }
+
+  private startedWithinBoundary(state: SessionState): boolean {
+    if (!state.startObserved || state.startedAt === null || !Number.isFinite(this.boundaryMs)) return false;
+    const startedMs = Date.parse(state.startedAt);
+    return Number.isFinite(startedMs) && startedMs >= this.boundaryMs;
+  }
+
+  private cumulativeFor(runtimeSessionId: Id): Map<string, CopilotModelUsage> {
     let perModel = this.cumulativeUsage.get(runtimeSessionId);
     if (!perModel) {
       if (this.cumulativeUsage.size >= MAX_USAGE_TOTALS) {
         const oldest = this.cumulativeUsage.keys().next().value;
         if (oldest !== undefined) this.cumulativeUsage.delete(oldest);
       }
-      perModel = new Map<string, UsageTotals>();
+      perModel = new Map<string, CopilotModelUsage>();
       this.cumulativeUsage.set(runtimeSessionId, perModel);
     }
     return perModel;
@@ -746,7 +920,7 @@ export class CopilotAdapter implements Adapter {
       workSessionId: connection?.workSessionId ?? 'unknown',
       sourceVersion: this.sourceVersion,
       method: 'jsonl',
-      sourceSessionId,
+      sourceSessionId: sourceSessionId === null ? null : opaqueId(sourceSessionId),
     };
   }
 

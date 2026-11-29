@@ -52,6 +52,8 @@ export interface LmStudioMessage {
   index: number;
   /** Position of the currently selected version; part of the usage identity. */
   versionIndex: number;
+  /** Raw number of versions the source entry carried, selected or not. */
+  versionCount: number;
   role: string | null;
   type: string | null;
   content: string | null;
@@ -67,6 +69,8 @@ export interface LmStudioConversation {
   tokenCount: number | null;
   /** `lastUsedModel.identifier`, the model that produced the latest turn. */
   modelIdentifier: string | null;
+  /** Number of raw entries in the source `messages` array, including skipped shapes. */
+  messageCount: number;
   messages: readonly LmStudioMessage[];
 }
 
@@ -132,6 +136,7 @@ function parseMessage(value: unknown, index: number): LmStudioMessage | null {
   return {
     index,
     versionIndex: selected,
+    versionCount: versions.length,
     role,
     type,
     content: boundedText(version['content']),
@@ -158,6 +163,7 @@ export function parseConversation(value: unknown): LmStudioConversation | null {
     assistantLastMessagedAtMs: epochMsOrNull(value['assistantLastMessagedAt']),
     tokenCount: tokenOrNull(value['tokenCount']),
     modelIdentifier: lastUsedModel ? stringOrNull(lastUsedModel['identifier']) : null,
+    messageCount: rawMessages.length,
     messages,
   };
 }

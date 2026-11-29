@@ -1,5 +1,6 @@
-import { readdir } from 'node:fs/promises';
-import type { Dirent, Stats } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, opendirSync, realpathSync } from 'node:fs';
+import type { Dir, Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
@@ -17,7 +18,7 @@ import { createRootGuard, type PassiveAdapterOptions } from '../shared/passiveOp
 import { PollScheduler } from '../shared/pollScheduler.js';
 import {
   SUPPORTED_GEMINI_VERSIONS, parseGeminiJsonlRecord, parseGeminiSessionFile, sessionIdFromFilename,
-  type GeminiMessage, type GeminiSessionMeta,
+  type GeminiMessage, type GeminiSessionMeta, type GeminiUsageSummary,
 } from './parse.js';
 import { geminiRoots, qwenRoots, type GeminiPathOptions } from './paths.js';
 
@@ -33,6 +34,8 @@ const MAX_CONTENT_AGENTS = 32;
 const MAX_MESSAGE_TEXT = 16_384;
 const MAX_MESSAGES_PER_FILE = 10_000;
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
+/** Total source bytes one poll may read; unread files continue on later polls. */
+const MAX_POLL_BYTES = 16 * 1024 * 1024;
 
 interface AdapterIdentity {
   id: 'gemini' | 'qwen';
@@ -78,13 +81,105 @@ interface JsonFileState {
 
 interface FileMeta {
   sourceSessionId: string;
-  meta: GeminiSessionMeta | null;
+  /** Session metadata only: ids, times, kind and counts. Message text is never retained here. */
+  meta: FileSessionMeta;
+}
+
+interface FileSessionMeta {
+  sessionId: string | null;
+  startTime: Timestamp | null;
+  lastUpdated: Timestamp | null;
+  kind: string | null;
+  parentSessionId: string | null;
+  messageCount: number;
+}
+
+interface UsageObservation {
+  inputTokens: boolean;
+  outputTokens: boolean;
+  cacheReadTokens: boolean;
+  cacheWriteTokens: boolean;
+  reasoningTokens: boolean;
+}
+
+interface UsageState {
+  totals: UsageTotals;
+  observed: UsageObservation;
+}
+
+/** Byte allowance shared by every file read in one poll. */
+interface PollBudget {
+  remainingBytes: number;
 }
 
 type ToolEventType = 'tool.started' | 'tool.completed' | 'tool.failed';
 
 function isMissingFile(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT';
+}
+
+/** Opaque identity for a source-supplied value; the raw string never reaches an id. */
+function opaqueId(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
+function fileMetaFrom(meta: GeminiSessionMeta): FileSessionMeta {
+  return {
+    sessionId: meta.sessionId,
+    startTime: meta.startTime,
+    lastUpdated: meta.lastUpdated,
+    kind: meta.kind,
+    parentSessionId: meta.parentSessionId,
+    messageCount: meta.messages?.length ?? 0,
+  };
+}
+
+function samePath(left: string, right: string): boolean {
+  const normalize = (value: string): string => {
+    const trimmed = value.replace(/[\\/]+$/, '');
+    return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+  };
+  return normalize(left) === normalize(right);
+}
+
+/** Opens a directory for streaming iteration; unreadable directories are skipped. */
+function openDirectory(dirPath: string): Dir | null {
+  try {
+    return opendirSync(dirPath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when a directory entry is a symlink/junction (or cannot be inspected), so
+ * discovery never descends into, or reads through, a linked directory. On Windows
+ * a directory whose resolved target leaves its real parent is skipped as well.
+ */
+function isLinkedEntry(parentDir: string, name: string): boolean {
+  const joined = join(parentDir, name);
+  let info: Stats;
+  try {
+    info = lstatSync(joined);
+  } catch {
+    return true;
+  }
+  if (info.isSymbolicLink()) return true;
+  if (process.platform !== 'win32' || !info.isDirectory()) return false;
+  try {
+    const resolvedParent = realpathSync(parentDir);
+    return !samePath(realpathSync(joined), join(resolvedParent, name));
+  } catch {
+    return true;
+  }
+}
+
+function noteObservedUsage(observed: UsageObservation, usage: GeminiUsageSummary): void {
+  if (usage.inputTokens !== null) observed.inputTokens = true;
+  if (usage.outputTokens !== null) observed.outputTokens = true;
+  if (usage.cacheReadTokens !== null) observed.cacheReadTokens = true;
+  if (usage.cacheWriteTokens !== null) observed.cacheWriteTokens = true;
+  if (usage.reasoningTokens !== null) observed.reasoningTokens = true;
 }
 
 function toolEventType(status: string | null): ToolEventType {
@@ -131,7 +226,7 @@ class GeminiTranscriptAdapter implements Adapter {
   private readonly jsonFiles = new Map<string, JsonFileState>();
   private readonly fileMeta = new Map<string, FileMeta>();
   private readonly sessions = new Map<Id, SessionState>();
-  private readonly usageTotals = new Map<Id, UsageTotals>();
+  private readonly usageTotals = new Map<Id, UsageState>();
   private readonly contentByAgent = new Map<Id, BoundedContentBuffer>();
   private readonly seenEvents = new BoundedIdSet(20_000);
   private readonly seenUsage = new BoundedIdSet(20_000);
@@ -157,7 +252,7 @@ class GeminiTranscriptAdapter implements Adapter {
     const roots = identity.roots(pathOptions);
     this.rootDir = roots[0] ?? join(homedir(), identity.configDirectory, 'tmp');
     this.discoveryIntervalMs = Math.max(0, options.discoveryIntervalMs ?? 5000);
-    this.chunkBytes = Math.max(1, options.chunkBytes ?? DEFAULT_READ_CHUNK_BYTES);
+    this.chunkBytes = Math.max(1, Math.min(options.chunkBytes ?? DEFAULT_READ_CHUNK_BYTES, MAX_JSON_BYTES));
     this.maxFiles = Math.max(1, Math.min(options.maxTailers ?? MAX_FILES, MAX_FILES));
     this.guard = createRootGuard(this.rootDir, options);
   }
@@ -271,16 +366,17 @@ class GeminiTranscriptAdapter implements Adapter {
   }
 
   async getUsage(runtimeSessionId: Id): Promise<UsagePayload | null> {
-    const totals = this.usageTotals.get(runtimeSessionId);
-    if (!totals) return null;
+    const entry = this.usageTotals.get(runtimeSessionId);
+    if (!entry) return null;
+    const { totals, observed } = entry;
     const state = this.sessions.get(runtimeSessionId);
     return {
       usageMode: 'cumulative',
-      inputTokens: totals.inputTokens,
-      outputTokens: totals.outputTokens,
-      cacheReadTokens: totals.cacheReadTokens,
-      cacheWriteTokens: totals.cacheWriteTokens,
-      reasoningTokens: totals.reasoningTokens,
+      inputTokens: observed.inputTokens ? totals.inputTokens : null,
+      outputTokens: observed.outputTokens ? totals.outputTokens : null,
+      cacheReadTokens: observed.cacheReadTokens ? totals.cacheReadTokens : null,
+      cacheWriteTokens: observed.cacheWriteTokens ? totals.cacheWriteTokens : null,
+      reasoningTokens: observed.reasoningTokens ? totals.reasoningTokens : null,
       usageKey: runtimeSessionId,
       attribution: 'self',
       ...(state?.model ? { model: state.model } : {}),
@@ -302,8 +398,12 @@ class GeminiTranscriptAdapter implements Adapter {
         this.lastDiscoveryAt = now;
         await this.discover(false, events);
       }
+      const budget: PollBudget = { remainingBytes: MAX_POLL_BYTES };
       for (const [filePath, tailer] of [...this.tailers]) {
         if (connection.signal.aborted) break;
+        // Defer to a later poll when a full chunk no longer fits: the read never
+        // crosses the remaining allowance, and the file stays queued.
+        if (budget.remainingBytes < this.chunkBytes) break;
         let result: JsonlPollResult;
         try {
           result = await tailer.poll();
@@ -316,6 +416,7 @@ class GeminiTranscriptAdapter implements Adapter {
           this.noteReadFailure(error, events);
           continue;
         }
+        budget.remainingBytes = Math.max(0, budget.remainingBytes - result.bytesRead);
         for (const record of result.records) {
           if (connection.signal.aborted) break;
           this.handleJsonlRecord(filePath, record.value, events);
@@ -323,7 +424,7 @@ class GeminiTranscriptAdapter implements Adapter {
       }
       for (const [filePath, state] of [...this.jsonFiles]) {
         if (connection.signal.aborted) break;
-        await this.pollJsonFile(filePath, state, events);
+        await this.pollJsonFile(filePath, state, events, budget);
       }
     } catch (error) {
       this.noteReadFailure(error, events);
@@ -340,7 +441,7 @@ class GeminiTranscriptAdapter implements Adapter {
   }
 
   private async discover(seedAtEnd: boolean, events?: AdapterEvent[]): Promise<void> {
-    const files = await this.discoverFiles();
+    const files = this.discoverFiles();
     for (const filePath of files) {
       if (this.tailers.has(filePath) || this.jsonFiles.has(filePath)) continue;
       if (this.fileCount() >= this.maxFiles) break;
@@ -358,40 +459,61 @@ class GeminiTranscriptAdapter implements Adapter {
     }
   }
 
-  private async discoverFiles(): Promise<string[]> {
+  /**
+   * Bounded, streaming discovery: directory handles are iterated entry by entry,
+   * the caps count every entry examined (not only matches), and symlinked or
+   * junctioned directories are never descended into.
+   */
+  private discoverFiles(): string[] {
     const files: string[] = [];
-    let projectEntries: Dirent[];
+    const root = openDirectory(this.rootDir);
+    if (!root) return files;
+    let rootEntries = 0;
     try {
-      projectEntries = await readdir(this.rootDir, { withFileTypes: true });
-    } catch {
-      return files;
-    }
-
-    let projectCount = 0;
-    for (const projectEntry of projectEntries.sort((left, right) => left.name.localeCompare(right.name))) {
-      if (projectCount >= MAX_PROJECT_DIRS || files.length >= MAX_FILES) break;
-      if (!projectEntry.isDirectory() || projectEntry.isSymbolicLink()) continue;
-      projectCount++;
-      const chatsDir = join(this.rootDir, projectEntry.name, 'chats');
-      let entries: Dirent[];
-      try {
-        entries = await readdir(chatsDir, { withFileTypes: true });
-      } catch {
-        continue;
+      while (rootEntries < MAX_PROJECT_DIRS && files.length < MAX_FILES) {
+        const entry = root.readSync();
+        if (!entry) break;
+        rootEntries++;
+        if (!entry.isDirectory()) continue;
+        if (isLinkedEntry(this.rootDir, entry.name)) continue;
+        this.listChatFiles(join(this.rootDir, entry.name), files);
       }
-      for (const entry of entries) {
-        if (files.length >= MAX_FILES) break;
-        if (!entry.isFile() || entry.isSymbolicLink()) continue;
-        if (!/^session-.+\.(?:json|jsonl)$/i.test(entry.name)) continue;
-        const filePath = join(chatsDir, entry.name);
-        if (!this.guard.isAllowed(filePath)) continue;
-        if (!files.includes(filePath)) files.push(filePath);
-      }
+    } finally {
+      root.closeSync();
     }
     return files;
   }
 
-  private async pollJsonFile(filePath: string, state: JsonFileState, events: AdapterEvent[]): Promise<void> {
+  /** Lists `session-*.json[l]` files of one project, bounded by MAX_FILES entries. */
+  private listChatFiles(projectDir: string, files: string[]): void {
+    if (isLinkedEntry(projectDir, 'chats')) return;
+    const chatsDir = join(projectDir, 'chats');
+    const dir = openDirectory(chatsDir);
+    if (!dir) return;
+    let entriesSeen = 0;
+    try {
+      while (entriesSeen < MAX_FILES && files.length < MAX_FILES) {
+        const entry = dir.readSync();
+        if (!entry) break;
+        entriesSeen++;
+        if (!entry.isFile()) continue;
+        if (!/^session-.+\.(?:json|jsonl)$/i.test(entry.name)) continue;
+        if (isLinkedEntry(chatsDir, entry.name)) continue;
+        const filePath = join(chatsDir, entry.name);
+        if (!this.guard.isAllowed(filePath)) continue;
+        if (!files.includes(filePath)) files.push(filePath);
+      }
+    } finally {
+      dir.closeSync();
+    }
+  }
+
+  private async pollJsonFile(
+    filePath: string,
+    state: JsonFileState,
+    events: AdapterEvent[],
+    budget: PollBudget,
+  ): Promise<void> {
     let info: Stats;
     try {
       info = await this.guard.statFile(filePath);
@@ -412,6 +534,8 @@ class GeminiTranscriptAdapter implements Adapter {
       return;
     }
     if (state.size === info.size && state.mtimeMs === info.mtimeMs) return;
+    // Defer to a later poll without recording the identity; the change is retried.
+    if (info.size > budget.remainingBytes) return;
 
     let text: string | null;
     try {
@@ -420,6 +544,7 @@ class GeminiTranscriptAdapter implements Adapter {
       this.noteReadFailure(error, events);
       return;
     }
+    budget.remainingBytes = Math.max(0, budget.remainingBytes - info.size);
     // A file that changed under the reader is retried on the next poll.
     if (text === null) return;
     state.size = info.size;
@@ -437,10 +562,10 @@ class GeminiTranscriptAdapter implements Adapter {
       this.invalidFiles++;
       return;
     }
-    const sourceSessionId = meta.sessionId ?? sessionIdFromFilename(filePath);
-    this.fileMeta.set(filePath, { sourceSessionId, meta });
-    const session = this.ensureSession(sourceSessionId, meta);
-    this.applyMeta(session, meta, events);
+    // Only metadata survives this call; the parsed messages are handled once and dropped.
+    const fileMeta = this.rememberFileMeta(filePath, meta);
+    const session = this.ensureSession(fileMeta.sourceSessionId, fileMeta.meta);
+    this.applyMeta(session, fileMeta.meta, events);
     if (meta.messages) this.handleMessages(session, meta.messages, events);
   }
 
@@ -469,10 +594,9 @@ class GeminiTranscriptAdapter implements Adapter {
     }
 
     if (record.kind === 'metadata') {
-      const sourceSessionId = record.meta.sessionId ?? sessionIdFromFilename(filePath);
-      this.fileMeta.set(filePath, { sourceSessionId, meta: record.meta });
-      const session = this.ensureSession(sourceSessionId, record.meta);
-      this.applyMeta(session, record.meta, events);
+      const fileMeta = this.rememberFileMeta(filePath, record.meta);
+      const session = this.ensureSession(fileMeta.sourceSessionId, fileMeta.meta);
+      this.applyMeta(session, fileMeta.meta, events);
       if (record.meta.messages) this.handleMessages(session, record.meta.messages, events);
       return;
     }
@@ -489,10 +613,24 @@ class GeminiTranscriptAdapter implements Adapter {
     this.handleMessage(session, record.message, events);
   }
 
-  private ensureSession(sourceSessionId: string, meta: GeminiSessionMeta | null): SessionState {
+  /**
+   * Stores only the session metadata for a file; parsed message objects (and the
+   * prompt/response text they carry) are never kept beyond the current poll.
+   */
+  private rememberFileMeta(filePath: string, meta: GeminiSessionMeta): FileMeta {
+    const existing = this.fileMeta.get(filePath);
+    const fileMeta: FileMeta = {
+      sourceSessionId: meta.sessionId ?? existing?.sourceSessionId ?? sessionIdFromFilename(filePath),
+      meta: fileMetaFrom(meta),
+    };
+    this.fileMeta.set(filePath, fileMeta);
+    return fileMeta;
+  }
+
+  private ensureSession(sourceSessionId: string, meta: FileSessionMeta | null): SessionState {
     const connection = this.connection;
     if (!connection) throw new Error('not connected');
-    const runtimeSessionId = `${this.id}:${connection.connectionId}:${sourceSessionId}`;
+    const runtimeSessionId = `${this.id}:${connection.connectionId}:${opaqueId(sourceSessionId)}`;
 
     let state = this.sessions.get(runtimeSessionId);
     if (!state) {
@@ -507,7 +645,7 @@ class GeminiTranscriptAdapter implements Adapter {
         sourceSessionId,
         agentId: runtimeSessionId,
         parentAgentId: isSubagent
-          ? `${this.id}:${connection.connectionId}:${parentSourceId}`
+          ? `${this.id}:${connection.connectionId}:${opaqueId(parentSourceId)}`
           : null,
         name: isSubagent ? `${this.name} subagent` : this.name,
         model: null,
@@ -521,13 +659,13 @@ class GeminiTranscriptAdapter implements Adapter {
     return state;
   }
 
-  private applyMeta(state: SessionState, meta: GeminiSessionMeta, events: AdapterEvent[]): void {
+  private applyMeta(state: SessionState, meta: FileSessionMeta, events: AdapterEvent[]): void {
     if (meta.startTime) this.noteStartedAt(state, meta.startTime);
     if (meta.lastUpdated) this.observeLastUpdated(state, meta.lastUpdated);
     if (meta.parentSessionId && meta.kind !== 'main' && state.parentAgentId === null) {
       const connection = this.connection;
       if (connection) {
-        state.parentAgentId = `${this.id}:${connection.connectionId}:${meta.parentSessionId}`;
+        state.parentAgentId = `${this.id}:${connection.connectionId}:${opaqueId(meta.parentSessionId)}`;
         state.name = `${this.name} subagent`;
       }
     }
@@ -557,13 +695,14 @@ class GeminiTranscriptAdapter implements Adapter {
     this.startAgent(state, timestamp, events);
     this.announceModel(state, timestamp, events);
 
-    const messageId = message.id ?? `${state.sourceSessionId}:${message.type}:${timestamp}`;
+    // Source ids never reach an id string directly: the message key is a digest.
+    const messageKey = opaqueId(message.id ?? `${state.sourceSessionId}:${message.type}:${timestamp}`);
     if (message.type === 'user') {
-      this.handlePrompt(state, message, messageId, timestamp, events);
+      this.handlePrompt(state, message, messageKey, timestamp, events);
     } else if (message.type === 'gemini') {
-      this.handleResponse(state, message, messageId, timestamp, events);
+      this.handleResponse(state, message, messageKey, timestamp, events);
     } else if (message.type === 'error') {
-      this.handleError(state, messageId, timestamp, events);
+      this.handleError(state, messageKey, timestamp, events);
     }
   }
 
@@ -596,7 +735,7 @@ class GeminiTranscriptAdapter implements Adapter {
       name: state.name,
       model,
     }, {
-      eventId: `agent:${state.runtimeSessionId}:model:${model}`,
+      eventId: `agent:${state.runtimeSessionId}:model:${opaqueId(model)}`,
       sourceTimestamp: timestamp,
       runtimeSessionId: state.runtimeSessionId,
       agentId: state.agentId,
@@ -605,32 +744,34 @@ class GeminiTranscriptAdapter implements Adapter {
   }
 
   private handlePrompt(
-    state: SessionState, message: GeminiMessage, messageId: string, timestamp: Timestamp, events: AdapterEvent[],
+    state: SessionState, message: GeminiMessage, messageKey: string, timestamp: Timestamp, events: AdapterEvent[],
   ): void {
     const model = message.model ?? state.model;
     this.push(events, 'prompt.created', {
-      messageId,
+      messageId: messageKey,
       ...(model ? { model } : {}),
     }, {
-      eventId: `prompt:${state.runtimeSessionId}:${messageId}`,
+      eventId: `prompt:${state.runtimeSessionId}:${messageKey}`,
       sourceTimestamp: timestamp,
       runtimeSessionId: state.runtimeSessionId,
       agentId: state.agentId,
       ...(state.parentAgentId ? { parentAgentId: state.parentAgentId } : {}),
     }, this.eventContext(state.sourceSessionId));
 
-    if (message.content) this.capture(state, 'prompt', messageId, message.content, timestamp, model);
+    if (this.connection?.captureContent && message.content) {
+      this.capture(state, 'prompt', messageKey, message.content, timestamp, model);
+    }
   }
 
   private handleResponse(
-    state: SessionState, message: GeminiMessage, messageId: string, timestamp: Timestamp, events: AdapterEvent[],
+    state: SessionState, message: GeminiMessage, messageKey: string, timestamp: Timestamp, events: AdapterEvent[],
   ): void {
     const model = message.model ?? state.model;
     this.push(events, 'response.completed', {
-      messageId,
+      messageId: messageKey,
       ...(model ? { model } : {}),
     }, {
-      eventId: `response:${state.runtimeSessionId}:${messageId}:completed`,
+      eventId: `response:${state.runtimeSessionId}:${messageKey}:completed`,
       sourceTimestamp: timestamp,
       runtimeSessionId: state.runtimeSessionId,
       agentId: state.agentId,
@@ -638,7 +779,7 @@ class GeminiTranscriptAdapter implements Adapter {
     }, this.eventContext(state.sourceSessionId));
 
     const tokens = message.tokens;
-    const usageKey = `${this.id}:${state.sourceSessionId}:${messageId}`;
+    const usageKey = `${this.id}:${opaqueId(state.sourceSessionId)}:${messageKey}`;
     if (tokens && this.seenUsage.add(usageKey)) {
       const emitted = this.push(events, 'metric.usage', {
         usageMode: 'delta',
@@ -651,7 +792,7 @@ class GeminiTranscriptAdapter implements Adapter {
         attribution: 'self',
         ...(model ? { model } : {}),
       }, {
-        eventId: `usage:${state.runtimeSessionId}:${messageId}`,
+        eventId: `usage:${state.runtimeSessionId}:${messageKey}`,
         sourceTimestamp: timestamp,
         runtimeSessionId: state.runtimeSessionId,
         agentId: state.agentId,
@@ -659,15 +800,20 @@ class GeminiTranscriptAdapter implements Adapter {
       }, this.eventContext(state.sourceSessionId));
 
       if (emitted) {
-        const totals = this.usageTotals.get(state.runtimeSessionId) ?? {
-          inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
+        const entry = this.usageTotals.get(state.runtimeSessionId) ?? {
+          totals: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 },
+          observed: {
+            inputTokens: false, outputTokens: false, cacheReadTokens: false, cacheWriteTokens: false,
+            reasoningTokens: false,
+          },
         };
-        addUsage(totals, tokens);
-        this.rememberUsage(state.runtimeSessionId, totals);
+        addUsage(entry.totals, tokens);
+        noteObservedUsage(entry.observed, tokens);
+        this.rememberUsage(state.runtimeSessionId, entry);
 
         if (tokens.totalTokens !== null) {
           this.push(events, 'metric.context', { usedTokens: tokens.totalTokens, maxTokens: null }, {
-            eventId: `context:${state.runtimeSessionId}:${messageId}`,
+            eventId: `context:${state.runtimeSessionId}:${messageKey}`,
             sourceTimestamp: timestamp,
             runtimeSessionId: state.runtimeSessionId,
             agentId: state.agentId,
@@ -679,15 +825,19 @@ class GeminiTranscriptAdapter implements Adapter {
     }
 
     message.toolCalls.forEach((call, index) => {
-      this.recordTool(state, call.id ?? `${messageId}:tool:${index}`, call.name, call.status, call.timestamp ?? timestamp, events);
+      this.recordTool(
+        state, call.id ?? `${messageKey}:tool:${index}`, call.name, call.status, call.timestamp, timestamp, events,
+      );
     });
 
-    const responseText = mergeText(message.content, message.thoughts);
-    if (responseText) this.capture(state, 'response', messageId, responseText, timestamp, model);
+    if (this.connection?.captureContent) {
+      const responseText = mergeText(message.content, message.thoughts);
+      if (responseText) this.capture(state, 'response', messageKey, responseText, timestamp, model);
+    }
   }
 
-  private handleError(state: SessionState, messageId: string, timestamp: Timestamp, events: AdapterEvent[]): void {
-    const alertId = `alert:${state.runtimeSessionId}:error:${messageId}`;
+  private handleError(state: SessionState, messageKey: string, timestamp: Timestamp, events: AdapterEvent[]): void {
+    const alertId = `alert:${state.runtimeSessionId}:error:${messageKey}`;
     this.push(events, 'alert.raised', {
       alertId,
       ruleId: `${this.id}:session-error`,
@@ -707,20 +857,33 @@ class GeminiTranscriptAdapter implements Adapter {
     invocationId: string,
     tool: string,
     status: string | null,
-    timestamp: Timestamp,
+    callTimestamp: Timestamp | null,
+    parentTimestamp: Timestamp,
     events: AdapterEvent[],
   ): void {
     const type = toolEventType(status);
     const suffix = type === 'tool.started' ? 'started' : type === 'tool.completed' ? 'completed' : 'failed';
-    const sourceTimestamp = this.withinBoundary(timestamp) ? timestamp : (state.lastObservedAt ?? timestamp);
-    const payload: EventPayloads['tool.completed'] = { tool, invocationId };
+    // A call that carries its own timestamp is published at that time only: one that
+    // happened before the boundary belongs to an earlier session and is dropped, never
+    // re-stamped with the parent message's newer time.
+    let sourceTimestamp: Timestamp;
+    if (callTimestamp !== null) {
+      if (!this.withinBoundary(callTimestamp)) return;
+      sourceTimestamp = callTimestamp;
+    } else {
+      sourceTimestamp = this.withinBoundary(parentTimestamp)
+        ? parentTimestamp
+        : (state.lastObservedAt ?? parentTimestamp);
+    }
+    const invocationKey = opaqueId(invocationId);
+    const payload: EventPayloads['tool.completed'] = { tool, invocationId: invocationKey };
     const details: EventDetails = {
-      eventId: `tool:${state.runtimeSessionId}:${invocationId}:${suffix}`,
+      eventId: `tool:${state.runtimeSessionId}:${invocationKey}:${suffix}`,
       sourceTimestamp,
       runtimeSessionId: state.runtimeSessionId,
       agentId: state.agentId,
       ...(state.parentAgentId ? { parentAgentId: state.parentAgentId } : {}),
-      correlationId: `${this.id}:${state.sourceSessionId}:${invocationId}`,
+      correlationId: `${this.id}:${opaqueId(state.sourceSessionId)}:${invocationKey}`,
       severity: type === 'tool.failed' ? 'warning' : 'info',
     };
     const context = this.eventContext(state.sourceSessionId);
@@ -741,7 +904,7 @@ class GeminiTranscriptAdapter implements Adapter {
     const key = contentFingerprint(state.runtimeSessionId, kind, messageId, text);
     if (!this.seenContent.add(key)) return;
     this.contentFor(state.runtimeSessionId).appendOrExtend({
-      id: `${this.id}:${state.runtimeSessionId}:${kind}:${messageId}`,
+      id: `${state.runtimeSessionId}:${kind}:${messageId}`,
       kind,
       observedAt: timestamp,
       text: text.slice(0, MAX_MESSAGE_TEXT),
@@ -750,12 +913,12 @@ class GeminiTranscriptAdapter implements Adapter {
     });
   }
 
-  private rememberUsage(runtimeSessionId: Id, totals: UsageTotals): void {
+  private rememberUsage(runtimeSessionId: Id, entry: UsageState): void {
     if (!this.usageTotals.has(runtimeSessionId) && this.usageTotals.size >= MAX_USAGE_TOTALS) {
       const oldest = this.usageTotals.keys().next().value;
       if (oldest !== undefined) this.usageTotals.delete(oldest);
     }
-    this.usageTotals.set(runtimeSessionId, totals);
+    this.usageTotals.set(runtimeSessionId, entry);
   }
 
   private contentFor(agentId: Id): BoundedContentBuffer {

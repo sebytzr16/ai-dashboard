@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { AdapterEvent } from '@aidash/contracts';
 import { createCopilotAdapter } from '../../src/adapters/copilot/index.js';
+import { isLinkedDirectory } from '../../src/adapters/copilot/links.js';
 import { copilotRoots } from '../../src/adapters/copilot/paths.js';
 import {
   cleanupTempDirs, copyFixture, ensureFile, eventsOfType, FIXTURES, jsonLine, makeConnection, makeHome,
@@ -10,10 +12,18 @@ import {
 
 afterAll(cleanupTempDirs);
 
+function opaque(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
 const SESSION_ID = '33333333-3333-3333-3333-333333333333';
 const SESSION_ID_2 = '44444444-4444-4444-4444-444444444444';
-const RUNTIME_ID = `copilot:conn-test:${SESSION_ID}`;
-const RUNTIME_ID_2 = `copilot:conn-test:${SESSION_ID_2}`;
+const SESSION_ID_3 = 'session-directory-name-5';
+const SESSION_HASH = opaque(SESSION_ID);
+const SESSION_HASH_2 = opaque(SESSION_ID_2);
+const SESSION_HASH_3 = opaque(SESSION_ID_3);
+const RUNTIME_ID = `copilot:conn-test:${SESSION_HASH}`;
+const RUNTIME_ID_2 = `copilot:conn-test:${SESSION_HASH_2}`;
 const BOUNDARY = '2026-11-28T09:00:00.000Z';
 const MAIN_FIXTURE = 'copilot/session-main/events.jsonl';
 const CUMULATIVE_FIXTURE = 'copilot/session-cumulative/events.jsonl';
@@ -114,7 +124,7 @@ describe('CopilotAdapter', () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0]).toMatchObject({
       id: RUNTIME_ID,
-      sourceSessionId: SESSION_ID,
+      sourceSessionId: SESSION_HASH,
       startedAt: '2026-11-28T10:00:00.000Z',
       endedAt: '2026-11-28T10:00:12.000Z',
       lastObservedAt: '2026-11-28T10:00:12.000Z',
@@ -161,7 +171,8 @@ describe('CopilotAdapter', () => {
     const usage = eventsOfType(events, 'metric.usage');
     expect(usage).toHaveLength(2);
     expect(usage.every((event) => event.payload.usageMode === 'cumulative')).toBe(true);
-    expect(usage.map((event) => event.payload.usageKey)).toEqual([`${SESSION_ID_2}:model-a`, `${SESSION_ID_2}:model-b`]);
+    expect(usage.map((event) => event.payload.usageKey))
+      .toEqual([`${SESSION_HASH_2}:model-a`, `${SESSION_HASH_2}:model-b`]);
     expect(usage[0]?.payload).toMatchObject({
       inputTokens: 100, outputTokens: 40, cacheReadTokens: 5, cacheWriteTokens: 0, model: 'model-a',
     });
@@ -302,5 +313,295 @@ describe('CopilotAdapter', () => {
     }
     expect(usage).toHaveLength(1);
     expect(usage[0]?.payload.usageKey).toBe('evt-after-oversize');
+  });
+
+  it('maps session errors to fixed reason codes and never publishes error text', async () => {
+    const home = await makeHome('copilot-errors');
+    const file = await emptySessionFile(home, SESSION_ID);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCopilotAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    const secret = 'quota exceeded for user@example.com';
+    const cases: Array<{ statusCode: number | null; reason: string }> = [
+      { statusCode: 429, reason: 'rate_limited' },
+      { statusCode: 401, reason: 'auth' },
+      { statusCode: 500, reason: 'server' },
+      { statusCode: 418, reason: 'client' },
+      { statusCode: null, reason: 'error' },
+    ];
+    const lines = cases.map((item, index) => jsonLine({
+      type: 'session.error',
+      data: { errorType: secret, ...(item.statusCode === null ? {} : { statusCode: item.statusCode }) },
+      id: `evt-error-${index}`,
+      timestamp: new Date(Date.parse('2026-11-28T10:00:00.000Z') + index * 1000).toISOString(),
+      parentId: null,
+    })).join('');
+    await appendFile(file, lines, 'utf8');
+
+    const events = await adapter.collect();
+    expect(eventsOfType(events, 'adapter.health').map((event) => event.payload.reason))
+      .toEqual(cases.map((item) => item.reason));
+    expect(JSON.stringify(events)).not.toContain(secret);
+  });
+
+  it('keeps usage mode across session eviction and suppresses unknown shutdown fallback', async () => {
+    const home = await makeHome('copilot-evict');
+    const file = await emptySessionFile(home, SESSION_ID);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCopilotAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    const starts: string[] = [];
+    for (let index = 0; index < 260; index++) {
+      starts.push(jsonLine({
+        type: 'session.start',
+        data: {
+          sessionId: `session-${index}`,
+          startTime: '2026-11-28T10:00:00.000Z',
+          copilotVersion: '0.0.353',
+        },
+        id: `evt-start-${index}`,
+        timestamp: '2026-11-28T10:00:00.000Z',
+        parentId: null,
+      }));
+      if (index === 1) {
+        starts.push(jsonLine({
+          type: 'assistant.usage',
+          data: { inputTokens: 4, outputTokens: 2 },
+          id: 'evt-delta-1',
+          timestamp: '2026-11-28T10:00:01.000Z',
+          parentId: null,
+        }));
+      }
+    }
+    await appendFile(file, starts.join(''), 'utf8');
+    await adapter.collect();
+
+    // session-0 metadata was evicted; its usage mode is unknown, so a shutdown
+    // must not fall back to lifetime modelMetrics.
+    await appendFile(file, jsonLine({
+      type: 'session.shutdown',
+      data: {
+        sessionId: 'session-0',
+        sessionStartTime: '2026-11-28T10:00:00.000Z',
+        modelMetrics: { 'model-a': { usage: { inputTokens: 999, outputTokens: 999 } } },
+      },
+      id: 'evt-shutdown-0',
+      timestamp: '2026-11-28T10:00:05.000Z',
+      parentId: null,
+    }) + jsonLine({
+      type: 'session.shutdown',
+      data: {
+        sessionId: 'session-1',
+        sessionStartTime: '2026-11-28T10:00:00.000Z',
+        modelMetrics: { 'model-a': { usage: { inputTokens: 999, outputTokens: 999 } } },
+      },
+      id: 'evt-shutdown-1',
+      timestamp: '2026-11-28T10:00:06.000Z',
+      parentId: null,
+    }), 'utf8');
+
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(0);
+  });
+
+  it('uses shutdown modelMetrics only for a full-file read of a session that began after the boundary', async () => {
+    const home = await makeHome('copilot-shutdown-pre');
+    const file = await emptySessionFile(home, SESSION_ID);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCopilotAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    await appendFile(file, jsonLine({
+      type: 'session.shutdown',
+      data: {
+        sessionId: SESSION_ID,
+        sessionStartTime: '2026-11-28T08:30:00.000Z',
+        modelMetrics: { 'model-a': { usage: { inputTokens: 100, outputTokens: 40 } } },
+      },
+      id: 'evt-shutdown-pre',
+      timestamp: '2026-11-28T10:00:00.000Z',
+      parentId: null,
+    }), 'utf8');
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(0);
+
+    // Without a session.start/sessionStartTime there is no proof the session
+    // began after the boundary, so lifetime totals are not used.
+    const unknownHome = await makeHome('copilot-shutdown-unknown-start');
+    const unknownFile = await emptySessionFile(unknownHome, SESSION_ID_3);
+    const unknown = createCopilotAdapter({ homeDir: unknownHome, discoveryIntervalMs: 0 });
+    await unknown.connect(makeConnection({ startedAt: BOUNDARY }).options);
+    await appendFile(unknownFile, jsonLine({
+      type: 'session.shutdown',
+      data: {
+        sessionId: SESSION_ID_3,
+        modelMetrics: { 'model-a': { usage: { inputTokens: 100, outputTokens: 40 } } },
+      },
+      id: 'evt-shutdown-unknown-start',
+      timestamp: '2026-11-28T10:00:00.000Z',
+      parentId: null,
+    }), 'utf8');
+    expect(eventsOfType(await unknown.collect(), 'metric.usage')).toHaveLength(0);
+
+    // An EOF-seeded file hides earlier assistant.usage rows, so its shutdown
+    // totals include pre-boundary usage and must be skipped.
+    const seededHome = await makeHome('copilot-shutdown-eof');
+    const seededFile = join(seededHome, '.copilot', 'session-state', SESSION_ID_2, 'events.jsonl');
+    await mkdir(join(seededHome, '.copilot', 'session-state', SESSION_ID_2), { recursive: true });
+    await writeFile(
+      seededFile,
+      jsonLine({
+        type: 'session.start',
+        data: { sessionId: SESSION_ID_2, startTime: '2026-11-28T10:00:00.000Z' },
+        id: 'evt-seed-start',
+        timestamp: '2026-11-28T10:00:00.000Z',
+        parentId: null,
+      }) + jsonLine(usageLine('evt-seed-usage', 5, 5, '2026-11-28T10:00:01.000Z')),
+      'utf8',
+    );
+    const seeded = createCopilotAdapter({ homeDir: seededHome, discoveryIntervalMs: 0 });
+    await seeded.connect(makeConnection({ startedAt: BOUNDARY }).options);
+    await appendFile(seededFile, jsonLine({
+      type: 'session.shutdown',
+      data: {
+        sessionId: SESSION_ID_2,
+        sessionStartTime: '2026-11-28T10:00:00.000Z',
+        modelMetrics: { 'model-a': { usage: { inputTokens: 100, outputTokens: 40 } } },
+      },
+      id: 'evt-shutdown-eof',
+      timestamp: '2026-11-28T10:05:00.000Z',
+      parentId: null,
+    }), 'utf8');
+
+    expect(eventsOfType(await seeded.collect(), 'metric.usage')).toHaveLength(0);
+  });
+
+  it('hashes session ids and directory names in every published id', async () => {
+    const home = await makeHome('copilot-ids');
+    const file = await emptySessionFile(home, SESSION_ID_3);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCopilotAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    await appendFile(file, jsonLine({
+      type: 'session.start',
+      data: { startTime: '2026-11-28T10:00:00.000Z', selectedModel: 'model-1' },
+      id: 'evt-id-start',
+      timestamp: '2026-11-28T10:00:00.000Z',
+      parentId: null,
+    }) + jsonLine({
+      type: 'assistant.usage',
+      data: { inputTokens: 3, outputTokens: 2 },
+      id: 'evt-id-usage',
+      timestamp: '2026-11-28T10:00:01.000Z',
+      parentId: 'evt-id-start',
+    }), 'utf8');
+
+    const events = await adapter.collect();
+    expect(JSON.stringify(events)).not.toContain(SESSION_ID_3);
+    const sessions = await adapter.listSessions();
+    expect(sessions[0]?.id).toBe(`copilot:conn-test:${SESSION_HASH_3}`);
+    expect(sessions[0]?.sourceSessionId).toBe(SESSION_HASH_3);
+  });
+
+  it('caps each poll at the shared byte budget and resumes remaining files later', async () => {
+    const home = await makeHome('copilot-budget');
+    const ids = Array.from({ length: 200 }, (_, index) => `budget-session-${index}`);
+    const files = new Map<string, string>();
+    for (const id of ids) files.set(id, await emptySessionFile(home, id));
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCopilotAdapter({ homeDir: home, discoveryIntervalMs: 0, maxTailers: 500 });
+    await adapter.connect(options);
+
+    const padding = '\n'.repeat(100 * 1024);
+    await Promise.all(ids.map((id, index) => appendFile(
+      files.get(id) as string,
+      jsonLine(usageLine(`budget-usage-${index}`, 1, 1, '2026-11-28T10:00:00.000Z')) + padding,
+      'utf8',
+    )));
+
+    const first = eventsOfType(await adapter.collect(), 'metric.usage');
+    expect(first.length).toBeGreaterThan(0);
+    expect(first.length).toBeLessThan(ids.length);
+    let total = first.length;
+    for (let attempt = 0; attempt < 4 && total < ids.length; attempt++) {
+      total += eventsOfType(await adapter.collect(), 'metric.usage').length;
+    }
+    expect(total).toBe(ids.length);
+  });
+
+  it('returns null for usage counters the source never reported', async () => {
+    const home = await makeHome('copilot-partial-delta');
+    const file = await emptySessionFile(home, SESSION_ID);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCopilotAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    await appendFile(file, jsonLine({
+      type: 'assistant.usage',
+      data: { model: 'model-1', outputTokens: 7 },
+      id: 'evt-partial-delta',
+      timestamp: '2026-11-28T10:00:00.000Z',
+      parentId: null,
+    }), 'utf8');
+    await adapter.collect();
+    expect(await adapter.getUsage(RUNTIME_ID)).toMatchObject({
+      inputTokens: null,
+      outputTokens: 7,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      reasoningTokens: null,
+    });
+
+    const cumulativeHome = await makeHome('copilot-partial-cumulative');
+    const cumulativeFile = await emptySessionFile(cumulativeHome, SESSION_ID_2);
+    const cumulative = createCopilotAdapter({ homeDir: cumulativeHome, discoveryIntervalMs: 0 });
+    await cumulative.connect(makeConnection({ startedAt: BOUNDARY }).options);
+    await appendFile(cumulativeFile, jsonLine({
+      type: 'session.shutdown',
+      data: {
+        sessionId: SESSION_ID_2,
+        sessionStartTime: '2026-11-28T10:00:00.000Z',
+        modelMetrics: { 'model-1': { usage: { inputTokens: 12 } } },
+      },
+      id: 'evt-partial-cumulative',
+      timestamp: '2026-11-28T10:00:05.000Z',
+      parentId: null,
+    }), 'utf8');
+    expect(eventsOfType(await cumulative.collect(), 'metric.usage')).toHaveLength(1);
+    expect(await cumulative.getUsage(RUNTIME_ID_2)).toMatchObject({
+      inputTokens: 12,
+      outputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      reasoningTokens: null,
+    });
+  });
+});
+
+describe('isLinkedDirectory', () => {
+  it('skips symlinks, Windows junctions and unreadable entries', () => {
+    const path = 'C:\\demo\\session';
+    expect(isLinkedDirectory(path, {
+      lstat: () => ({ isSymbolicLink: () => true }),
+      realpath: (value) => value,
+    }, 'win32')).toBe(true);
+
+    expect(isLinkedDirectory(path, {
+      lstat: () => ({ isSymbolicLink: () => false }),
+      realpath: () => 'C:\\elsewhere',
+    }, 'win32')).toBe(true);
+
+    expect(isLinkedDirectory(path, {
+      lstat: () => ({ isSymbolicLink: () => false }),
+      realpath: () => 'c:\\DEMO\\session',
+    }, 'win32')).toBe(false);
+
+    expect(isLinkedDirectory(path, {
+      lstat: () => {
+        throw new Error('unreadable');
+      },
+      realpath: (value) => value,
+    }, 'linux')).toBe(true);
   });
 });

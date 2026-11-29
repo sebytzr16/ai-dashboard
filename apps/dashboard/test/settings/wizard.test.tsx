@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { OnboardingWizard } from '../../src/screens/settings/onboarding';
-import { settingsFixture } from './fixtures';
+import { CAPABILITY_KEYS } from '@aidash/contracts';
+import type { AdapterCapabilities, IntegrationsResponse, ToolIntegration } from '@aidash/contracts';
+import { MonitorStep, OnboardingWizard } from '../../src/screens/settings/onboarding';
+import { buildIntegrationRows } from '../../src/screens/settings/logic';
+import { claudeTool, settingsFixture } from './fixtures';
 
 const noop = (): void => undefined;
 
@@ -46,5 +49,36 @@ describe('first-run wizard', () => {
 
     const unknown = renderWizard(null, 'done');
     expect(unknown).toContain('Mode unknown');
+  });
+
+  it('lists a detect-only tool without an enable switch', () => {
+    const noCapabilities = Object.fromEntries(
+      CAPABILITY_KEYS.map((key) => [key, false]),
+    ) as AdapterCapabilities;
+    const detectOnlyTool: ToolIntegration = {
+      id: 'cursor',
+      name: 'Cursor',
+      supportedVersions: [],
+      detectedVersion: null,
+      capabilities: noCapabilities,
+    };
+    const data: IntegrationsResponse = {
+      integrations: [claudeTool, detectOnlyTool],
+      connections: [],
+      detected: [
+        { integrationId: 'claude-code', found: true, lastSeen: '2026-11-28T09:00:00.000Z' },
+        { integrationId: 'cursor', found: true, lastSeen: '2026-11-28T09:00:00.000Z' },
+      ],
+      health: {},
+      discovery: 'ok',
+    };
+
+    const rows = buildIntegrationRows(data, []);
+    const html = renderToStaticMarkup(<MonitorStep rows={rows} busyId={null} onToggle={noop} />);
+
+    expect(html).toContain('Enable Claude Code');
+    expect(html).toContain('Detected - no live telemetry yet');
+    expect(html).not.toContain('Enable Cursor');
+    expect(html.match(/role="switch"/g)).toHaveLength(1);
   });
 });

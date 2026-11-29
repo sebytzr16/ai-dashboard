@@ -1,11 +1,11 @@
 import { Loader2, RefreshCw, Terminal } from 'lucide-react';
 import { useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
-import type { AdapterCapabilities, IntegrationsResponse, ToolIntegration } from '@aidash/contracts';
+import type { IntegrationsResponse, ToolIntegration } from '@aidash/contracts';
 import { EmptyState, Panel, StatusChip, Tag, formatRelativeAge } from '../../../components/ui';
 import { connectIntegration } from '../api';
 import {
-  INTEGRATION_STATE_CHIP, buildIntegrationRows, capabilitySummary, errorText,
+  INTEGRATION_STATE_CHIP, buildIntegrationRows, capabilitySummary, errorText, isDetectOnlyRow,
 } from '../logic';
 import type { IntegrationRow } from '../logic';
 import { SettingsError, Switch } from '../ui';
@@ -16,19 +16,6 @@ export interface IntegrationsCardProps {
   loading: boolean;
   error: string | null;
   onRefresh: () => void | Promise<void>;
-}
-
-function hasLiveCapabilities(capabilities: AdapterCapabilities | null): boolean {
-  if (!capabilities) return false;
-  return Object.values(capabilities).some((supported) => supported);
-}
-
-/**
- * A tool that discovery found but that exposes no live capability has no telemetry
- * adapter yet: it is detection-only and must not offer an enable control.
- */
-function isDetectOnlyRow(row: IntegrationRow): boolean {
-  return row.state === 'detected' && !hasLiveCapabilities(row.capabilities);
 }
 
 export function IntegrationsCard({ data, fallback, loading, error, onRefresh }: IntegrationsCardProps) {
