@@ -1,4 +1,5 @@
 import { LineChart } from '../../components/charts/LineChart';
+import { collapseRows, usePanelCollapsed } from '../../components/ui';
 import type { SpeedSeries } from './helpers';
 import { RateLegend } from './parts';
 
@@ -9,6 +10,8 @@ export interface SpeedSeriesPanelProps {
 
 /** One compact uPlot per agent; extra agents are folded into the "Others" series. */
 export function SpeedSeriesPanel({ series, foldedCount }: SpeedSeriesPanelProps) {
+  // A collapsed card keeps the first three charts; the folded-agents note stays visible.
+  const collapsed = usePanelCollapsed();
   if (series.length === 0) {
     return (
       <div className="chart-empty" role="status">
@@ -16,10 +19,11 @@ export function SpeedSeriesPanel({ series, foldedCount }: SpeedSeriesPanelProps)
       </div>
     );
   }
+  const visible = collapseRows([...series], collapsed, 3).visible;
   return (
     <>
       <div className="perf-series-grid">
-        {series.map((entry) => (
+        {visible.map((entry) => (
           <div className="perf-series" key={entry.id}>
             <RateLegend label={entry.label} latest={entry.latest} />
             <LineChart

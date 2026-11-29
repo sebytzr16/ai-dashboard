@@ -6,7 +6,8 @@ import { useEffect, useState } from 'react';
 import type { AgentInstance, DashboardSnapshot, Measured, MetricSample } from '@aidash/contracts';
 import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatTile, Tag, Tooltip,
-  formatClock, formatCompact, formatCurrency, formatNumber, formatPercent, formatRate,
+  collapseRows, formatClock, formatCompact, formatCurrency, formatNumber, formatPercent, formatRate,
+  usePanelCollapsed,
 } from '../../components/ui';
 import { BarBreakdown } from '../../components/charts/BarBreakdown';
 import type { BarItem } from '../../components/charts/BarBreakdown';
@@ -409,55 +410,87 @@ export function TokenBreakdownPanel({
     label: nameOf(share.agent, share.index),
     value: share.value,
   }));
+  const modelItems = barItems(byModel);
+  const providerItems = barItems(byProvider);
+  const rowTotal = Math.max(modelItems.length, providerItems.length, segmentItems.length, shareSegments.length);
   return (
     <Panel
       className="perf-wide"
       title="Token breakdown"
       subtitle="Filtered agents; the host reconciles duplicate usage"
+      collapsible={{ storageKey: 'performance.token-breakdown', total: rowTotal }}
     >
-      <div className="perf-breakdown">
-        <div className="perf-breakdown-col">
-          <h3 className="perf-subhead">By model</h3>
-          <BarBreakdown items={barItems(byModel)} label="Tokens by model" unit="tokens" />
-        </div>
-        <div className="perf-breakdown-col">
-          <h3 className="perf-subhead">By provider</h3>
-          <BarBreakdown items={barItems(byProvider)} label="Tokens by provider" unit="tokens" tone="cyan" />
-        </div>
-        <div className="perf-breakdown-col">
-          <h3 className="perf-subhead">Segments</h3>
-          <BarBreakdown items={segmentItems} label="Token segments" unit="tokens" />
-        </div>
-        <div className="perf-breakdown-col perf-share">
-          <h3 className="perf-subhead">Agent share</h3>
-          <div className="perf-share-body">
-            <Donut
-              segments={shareSegments}
-              label="Share of total tokens by agent"
-              size={124}
-              showLegend={false}
-              {...(totalKnown === null ? {} : { centerValue: formatCompact(totalKnown) ?? '' })}
-              centerLabel="tokens"
-            />
-            {shareSegments.length > 0 ? (
-              <ul className="donut-legend perf-share-legend" aria-label="Token share by agent">
-                {shareSegments.map((segment, index) => (
-                  <li className="donut-legend-row" key={`${segment.label}-${index}`}>
-                    <span
-                      className="donut-legend-swatch"
-                      aria-hidden="true"
-                      style={{ background: SHARE_SWATCHES[index % SHARE_SWATCHES.length] }}
-                    />
-                    <span className="donut-legend-label" title={segment.label}>{segment.label}</span>
-                    <span className="donut-legend-value">{formatCompact(segment.value)}</span>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-          </div>
+      <TokenBreakdownBody
+        modelItems={modelItems}
+        providerItems={providerItems}
+        segmentItems={segmentItems}
+        shareSegments={shareSegments}
+        totalKnown={totalKnown}
+      />
+    </Panel>
+  );
+}
+
+interface TokenBreakdownBodyProps {
+  modelItems: readonly BarItem[];
+  providerItems: readonly BarItem[];
+  segmentItems: readonly BarItem[];
+  shareSegments: readonly { label: string; value: number }[];
+  totalKnown: number | null;
+}
+
+/** Collapsed cards keep the three biggest rows of every list, including the share legend. */
+function TokenBreakdownBody({
+  modelItems, providerItems, segmentItems, shareSegments, totalKnown,
+}: TokenBreakdownBodyProps) {
+  const collapsed = usePanelCollapsed();
+  const model = collapseRows([...modelItems], collapsed, 3).visible;
+  const provider = collapseRows([...providerItems], collapsed, 3).visible;
+  const segments = collapseRows([...segmentItems], collapsed, 3).visible;
+  const legend = collapseRows([...shareSegments], collapsed, 3).visible;
+  return (
+    <div className="perf-breakdown">
+      <div className="perf-breakdown-col">
+        <h3 className="perf-subhead">By model</h3>
+        <BarBreakdown items={model} label="Tokens by model" unit="tokens" />
+      </div>
+      <div className="perf-breakdown-col">
+        <h3 className="perf-subhead">By provider</h3>
+        <BarBreakdown items={provider} label="Tokens by provider" unit="tokens" tone="cyan" />
+      </div>
+      <div className="perf-breakdown-col">
+        <h3 className="perf-subhead">Segments</h3>
+        <BarBreakdown items={segments} label="Token segments" unit="tokens" />
+      </div>
+      <div className="perf-breakdown-col perf-share">
+        <h3 className="perf-subhead">Agent share</h3>
+        <div className="perf-share-body">
+          <Donut
+            segments={[...shareSegments]}
+            label="Share of total tokens by agent"
+            size={124}
+            showLegend={false}
+            {...(totalKnown === null ? {} : { centerValue: formatCompact(totalKnown) ?? '' })}
+            centerLabel="tokens"
+          />
+          {legend.length > 0 ? (
+            <ul className="donut-legend perf-share-legend" aria-label="Token share by agent">
+              {legend.map((segment, index) => (
+                <li className="donut-legend-row" key={`${segment.label}-${index}`}>
+                  <span
+                    className="donut-legend-swatch"
+                    aria-hidden="true"
+                    style={{ background: SHARE_SWATCHES[index % SHARE_SWATCHES.length] }}
+                  />
+                  <span className="donut-legend-label" title={segment.label}>{segment.label}</span>
+                  <span className="donut-legend-value">{formatCompact(segment.value)}</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </div>
       </div>
-    </Panel>
+    </div>
   );
 }
 
@@ -470,33 +503,47 @@ export interface ContextOccupancyPanelProps {
 type ReportedContextRow = AgentContextRow & { context: NonNullable<AgentContextRow['context']> };
 
 export function ContextOccupancyPanel({ rows, nameOf }: ContextOccupancyPanelProps) {
+  const reportedCount = rows.filter((row) => row.context !== null).length;
+  // The grouped "Not reported" line counts as one visible entry, never collapsed away.
+  const total = reportedCount + (reportedCount < rows.length ? 1 : 0);
+  return (
+    <Panel
+      title="Context occupancy"
+      subtitle="Sorted by usage; ratios need both used and capacity"
+      collapsible={{ storageKey: 'performance.context', total }}
+    >
+      <ContextOccupancyBody rows={rows} nameOf={nameOf} />
+    </Panel>
+  );
+}
+
+/** Collapsed keeps the three highest-usage agents; the grouped missing line stays visible. */
+function ContextOccupancyBody({ rows, nameOf }: ContextOccupancyPanelProps) {
+  const collapsed = usePanelCollapsed();
   const reported = rows.filter((row): row is ReportedContextRow => row.context !== null);
   const missing = rows.filter((row) => row.context === null);
-  return (
-    <Panel title="Context occupancy" subtitle="Sorted by usage; ratios need both used and capacity">
-      {rows.length === 0 ? (
-        <p className="muted small">No agents match these filters.</p>
-      ) : (
-        <div className="perf-context-list">
-          {reported.map((row) => (
-            <ContextMeter
-              key={row.agent.id}
-              used={row.context.used}
-              max={row.context.max}
-              label={nameOf(row.agent, row.index)}
-              segments={18}
-              quality={row.context.quality}
-            />
-          ))}
-          {missing.length > 0 ? (
-            <p className="perf-context-missing xs muted">
-              <span className="bold">Not reported:</span>{' '}
-              {missing.map((row) => nameOf(row.agent, row.index)).join(', ')}
-            </p>
-          ) : null}
-        </div>
-      )}
-    </Panel>
+  const visible = collapseRows(reported, collapsed, 3).visible;
+  return rows.length === 0 ? (
+    <p className="muted small">No agents match these filters.</p>
+  ) : (
+    <div className="perf-context-list">
+      {visible.map((row) => (
+        <ContextMeter
+          key={row.agent.id}
+          used={row.context.used}
+          max={row.context.max}
+          label={nameOf(row.agent, row.index)}
+          segments={18}
+          quality={row.context.quality}
+        />
+      ))}
+      {missing.length > 0 ? (
+        <p className="perf-context-missing xs muted">
+          <span className="bold">Not reported:</span>{' '}
+          {missing.map((row) => nameOf(row.agent, row.index)).join(', ')}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
@@ -574,38 +621,46 @@ export function QuotaPanel({ rows, nameOf }: QuotaPanelProps) {
       title="Quotas"
       subtitle="Only values the source reports"
       badge={rows.length > 0 ? <Tag tone="cyan">reported by source</Tag> : null}
+      collapsible={{ storageKey: 'performance.quotas', total: rows.length }}
     >
-      {rows.length === 0 ? (
-        <EmptyState
-          title="No quota data reported"
-          description="This dashboard never infers provider or subscription quotas."
-        />
-      ) : (
-        <div className="perf-quota-list">
-          {rows.map((row) => (
-            <div className="perf-quota" key={row.agent.id}>
-              <div className="row">
-                <span className="bold truncate">{nameOf(row.agent, row.index)}</span>
-                <span className="push tabular">
-                  {formatPercent(row.percent)}
-                  <QualityBadge
-                    quality={row.quality}
-                    {...(row.asOf === undefined ? {} : { asOf: row.asOf })}
-                  />
-                </span>
-              </div>
-              <span className="perf-quota-track" aria-hidden="true">
-                <span style={{ width: `${Math.min(100, Math.max(0, row.percent))}%` }} />
-              </span>
-              <span className="xs muted">
-                {row.note ?? 'Reset time not reported'}
-                {row.asOf ? ` · as of ${formatClock(row.asOf)}` : ''}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
+      <QuotaBody rows={rows} nameOf={nameOf} />
     </Panel>
+  );
+}
+
+/** One row per reporting agent; a collapsed card keeps the first three. */
+function QuotaBody({ rows, nameOf }: QuotaPanelProps) {
+  const collapsed = usePanelCollapsed();
+  const visible = collapseRows([...rows], collapsed, 3).visible;
+  return rows.length === 0 ? (
+    <EmptyState
+      title="No quota data reported"
+      description="This dashboard never infers provider or subscription quotas."
+    />
+  ) : (
+    <div className="perf-quota-list">
+      {visible.map((row) => (
+        <div className="perf-quota" key={row.agent.id}>
+          <div className="row">
+            <span className="bold truncate">{nameOf(row.agent, row.index)}</span>
+            <span className="push tabular">
+              {formatPercent(row.percent)}
+              <QualityBadge
+                quality={row.quality}
+                {...(row.asOf === undefined ? {} : { asOf: row.asOf })}
+              />
+            </span>
+          </div>
+          <span className="perf-quota-track" aria-hidden="true">
+            <span style={{ width: `${Math.min(100, Math.max(0, row.percent))}%` }} />
+          </span>
+          <span className="xs muted">
+            {row.note ?? 'Reset time not reported'}
+            {row.asOf ? ` · as of ${formatClock(row.asOf)}` : ''}
+          </span>
+        </div>
+      ))}
+    </div>
   );
 }
 
