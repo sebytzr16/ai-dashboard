@@ -25,7 +25,7 @@ vi.mock('../../src/store', () => ({
 }));
 
 beforeEach(() => {
-  holder.state = {};
+  holder.state = { snapshot: null, events: [], privacyMode: false };
 });
 
 const SOURCE: EventSource = {
