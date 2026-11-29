@@ -8,7 +8,7 @@ import type { PairBeginResponse } from '@aidash/contracts';
 import { AuthService, requireAuth } from '../../src/auth/AuthService.js';
 import { registerPairingRoutes } from '../../src/app/routes/pairing.js';
 
-const FAKE_LAN = '203.0.113.10';
+const FAKE_LAN = '192.168.1.10';
 const LOOPBACK_HOST = '127.0.0.1:4317';
 const LAN_HOST = `${FAKE_LAN}:4317`;
 const cleanup: Array<() => Promise<void> | void> = [];

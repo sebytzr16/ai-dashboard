@@ -1,27 +1,26 @@
 import { networkInterfaces } from 'node:os';
-import { isIPv4 } from 'node:net';
-import { isLoopbackAddress } from '../auth/request.js';
+import { isIPv4, isIPv6 } from 'node:net';
 
-/** An approved IPv4 interface address the host may bind to for LAN pairing. */
+/** A private interface address the host may bind to for LAN pairing. */
 export interface LanInterface {
   name: string;
   address: string;
-  family: 'IPv4';
+  family: 'IPv4' | 'IPv6';
   netmask: string;
   cidr: string | null;
   mac: string;
 }
 
-/** IPv4, non-internal interface addresses only. Loopback is never a LAN choice. */
+/** Private, non-internal interface addresses. */
 export function listLanInterfaces(): LanInterface[] {
   const result: LanInterface[] = [];
   for (const [name, entries] of Object.entries(networkInterfaces())) {
     for (const entry of entries ?? []) {
-      if (entry.family !== 'IPv4' || entry.internal || !isLanAddress(entry.address)) continue;
+      if (entry.internal || !isLanAddress(entry.address)) continue;
       result.push({
         name,
         address: entry.address,
-        family: 'IPv4',
+        family: entry.family,
         netmask: entry.netmask,
         cidr: entry.cidr ?? null,
         mac: entry.mac,
@@ -31,11 +30,17 @@ export function listLanInterfaces(): LanInterface[] {
   return result;
 }
 
-/** First usable LAN address, or null when the host is offline/loopback only. */
+/** Prefer a private IPv4 address, then an IPv6 ULA if available. */
 export function primaryLanAddress(): string | null {
-  return listLanInterfaces()[0]?.address ?? null;
+  const interfaces = listLanInterfaces();
+  return interfaces.find(({ family }) => family === 'IPv4')?.address ?? interfaces[0]?.address ?? null;
 }
 
 export function isLanAddress(address: string): boolean {
-  return isIPv4(address) && address !== '0.0.0.0' && !isLoopbackAddress(address);
+  if (isIPv4(address)) {
+    const [first, second = 0] = address.split('.').map(Number);
+    return first === 10 || (first === 172 && second >= 16 && second <= 31) ||
+      (first === 192 && second === 168);
+  }
+  return /^f[cd][\da-f]{2}:/i.test(address) && !address.includes('%') && isIPv6(address);
 }

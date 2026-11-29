@@ -7,12 +7,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import WebSocket from 'ws';
 import type { DashboardSnapshot, PairBeginResponse, PairCompleteResponse, ServerMessage } from '@aidash/contracts';
 import { buildApp } from '../src/app.js';
+import { formatUrlHost } from '../src/auth/request.js';
 import { primaryLanAddress } from '../src/settings/LanInterfaces.js';
 import { SettingsService } from '../src/settings/SettingsService.js';
 
 const allowedOrigin = 'http://127.0.0.1:5173';
-const LAN_ADDRESS = '203.0.113.10';
-const LAN_CLIENT = '203.0.113.20';
+const LAN_ADDRESS = '192.168.1.10';
+const LAN_CLIENT = '192.168.1.20';
 let app: Awaited<ReturnType<typeof buildApp>>;
 let base: string;
 let dataDir: string;
@@ -22,7 +23,7 @@ const sockets = new Set<WebSocket>();
 vi.mock('../src/settings/LanInterfaces.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/settings/LanInterfaces.js')>(),
   listLanInterfaces: () => [
-    { name: 'Test LAN', address: '203.0.113.10', family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '' },
+    { name: 'Test LAN', address: LAN_ADDRESS, family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '' },
   ],
 }));
 
@@ -368,6 +369,7 @@ it.each([false, true])('gates Vite origins on dev=%s and refuses pairing without
 });
 
 it.skipIf(localLan === null)('serves the pairing URL on the bound LAN interface', async () => {
+  if (localLan === null) return;
   const directory = mkdtempSync(join(tmpdir(), 'aidash-listen-'));
   const host = await buildApp({ mode: 'demo', dataDir: directory, port: 0, bindAddress: localLan });
   let shutdown: Promise<void> | undefined;
@@ -379,7 +381,7 @@ it.skipIf(localLan === null)('serves the pairing URL on the bound LAN interface'
     expect(response.status).toBe(200);
     const { pairingUrl, code } = await response.json() as PairBeginResponse;
     const url = new URL(pairingUrl);
-    expect(url.hostname).toBe(localLan);
+    expect(url.hostname).toBe(new URL(`http://${formatUrlHost(localLan)}`).hostname);
     expect(url.port).toBe(new URL(address).port);
     const paired = await fetch(new URL('/api/v1/pair/complete', url), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },

@@ -8,7 +8,7 @@ import { AuthService } from '../../src/auth/AuthService.js';
 import type { AuthServiceOptions } from '../../src/auth/AuthService.js';
 import { SlidingWindowLimiter } from '../../src/auth/rateLimit.js';
 
-const FAKE_LAN = '203.0.113.10';
+const FAKE_LAN = '192.168.1.10';
 const INVALID_INVITATION = { code: 'invalid_invitation', statusCode: 400, message: 'Pairing invitation is invalid' };
 const dirs: string[] = [];
 const services: AuthService[] = [];
@@ -79,6 +79,19 @@ describe('pairing invitations', () => {
     await expect(auth.begin({}, '::1')).resolves.toBeDefined();
   });
 
+  it('applies the private address check to pairing and the LAN Host header', async () => {
+    const publicAddress = '203.0.113.10';
+    const publicAuth = makeAuth({ lanAddress: () => publicAddress });
+    await expect(publicAuth.begin()).rejects.toMatchObject({ code: 'lan_unavailable', statusCode: 409 });
+    expect(publicAuth.checkRequestOrigin(fakeRequest({ host: `${publicAddress}:4317` }))).toBe(false);
+
+    const ulaAuth = makeAuth({ lanAddress: () => 'FD12:0:0:0:0:0:0:10' });
+    const invitation = await ulaAuth.begin();
+    const url = new URL(invitation.pairingUrl);
+    expect(url.host).toBe('[fd12::10]:4317');
+    expect(ulaAuth.checkRequestOrigin(fakeRequest({ host: url.host, origin: url.origin }))).toBe(true);
+  });
+
   it('puts the secret in the URL fragment and returns a six-digit confirmation code', async () => {
     const auth = makeAuth({ port: 4999, lanAddress: () => '192.168.1.20' });
     const invitation = await auth.begin({ label: 'Tablet' }, '127.0.0.1');
@@ -93,23 +106,27 @@ describe('pairing invitations', () => {
     expect(new Date(invitation.expiresAt).getTime()).toBeGreaterThan(Date.now());
   });
 
-  it('expires a reservation while the device store write is pending', async () => {
+  it.each([
+    { limit: 'reservation TTL', ttlMs: 100, reservedAtMs: 50, expiresAtMs: 150 },
+    { limit: 'QR expiration plus write grace', ttlMs: 120_000, reservedAtMs: 119_999, expiresAtMs: 130_000 },
+  ])('frees the invitation slot at the $limit during a pending write', async ({ ttlMs, reservedAtMs, expiresAtMs }) => {
     let now = 0;
-    const auth = makeAuth({ now: () => now, invitationTtlMs: 100, maxInvitations: 1 });
+    const auth = makeAuth({ now: () => now, invitationTtlMs: ttlMs, maxInvitations: 1 });
     const invitation = await auth.begin();
-    now = 50;
+    now = reservedAtMs;
     let failWrite!: (error: Error) => void;
     const write = new Promise<void>((_resolve, reject) => { failWrite = reject; });
     const deviceStore = auth as unknown as { writeDevices(): Promise<void> };
-    vi.spyOn(deviceStore, 'writeDevices').mockReturnValueOnce(write);
+    const writeDevices = vi.spyOn(deviceStore, 'writeDevices').mockReturnValueOnce(write);
     const pending = auth.complete({
       code: secretFrom(invitation.pairingUrl), confirmationCode: invitation.code, deviceName: 'Tablet',
     }, FAKE_LAN);
     const rejected = expect(pending).rejects.toThrow('Write failed');
     try {
-      now = 149;
+      now = expiresAtMs - 1;
       await expect(auth.begin()).rejects.toMatchObject({ code: 'invitation_limit' });
-      now = 150;
+      expect(writeDevices).toHaveBeenCalledOnce();
+      now = expiresAtMs;
       await expect(auth.begin()).resolves.toHaveProperty('pairingUrl');
     } finally {
       failWrite(new Error('Write failed'));
@@ -291,7 +308,7 @@ describe('HTTP admission', () => {
     const auth = makeAuth();
     expect(auth.admit(fakeRequest({ remoteAddress: FAKE_LAN, host: '127.0.0.1:4317' })))
       .toEqual({ ok: false, status: 403 });
-    for (const host of ['127.rebind.example:4317', '203.0.113.11:4317']) {
+    for (const host of ['127.rebind.example:4317', '192.168.1.11:4317']) {
       expect(auth.admit(fakeRequest({ host }))).toEqual({ ok: false, status: 403 });
     }
     expect(auth.authorize(fakeRequest({ host: '[0:0:0:0:0:0:0:1]:4317' }))).not.toBeNull();

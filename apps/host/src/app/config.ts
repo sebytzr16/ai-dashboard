@@ -45,7 +45,7 @@ export function resolveLanAddress(settings: DashboardSettings, override?: string
     ? (settings.lanEnabled ? settings.lanInterface ?? primaryLanAddress() : null)
     : override;
   if (address !== null && !isLanAddress(address)) {
-    throw new Error('The LAN listener requires a specific IPv4 interface address');
+    throw new Error('The LAN listener requires a private interface address');
   }
   if (override === undefined && settings.lanInterface !== null && address !== null &&
       !listLanInterfaces().some((entry) => entry.address === address)) {

@@ -11,7 +11,7 @@ import { registerSettingsRoutes } from '../../src/app/routes/settings.js';
 import { resolveLanAddress } from '../../src/app/config.js';
 import { listLanInterfaces, primaryLanAddress } from '../../src/settings/LanInterfaces.js';
 
-const FAKE_LAN = '203.0.113.10';
+const FAKE_LAN = '192.168.1.10';
 const LOOPBACK_HOST = '127.0.0.1:4317';
 const LAN_HOST = `${FAKE_LAN}:4317`;
 const cleanup: Array<() => Promise<void> | void> = [];

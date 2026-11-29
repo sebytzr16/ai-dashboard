@@ -161,8 +161,13 @@ export class AlertEngine {
       this.watches.set(agent.id, watch);
       if (!isRunning(agent.status)) continue;
       const silenceMs = nowMs - lastActivity;
-      if (silenceMs < stallMs) continue;
-      const alert = this.raise(`possibly_stalled:${agent.id}`, settings, {
+      const key = `possibly_stalled:${agent.id}`;
+      if (silenceMs < stallMs) {
+        const resolved = this.resolve(key);
+        if (resolved) alerts.push(resolved);
+        continue;
+      }
+      const alert = this.raise(key, settings, {
         id: `alert:possibly_stalled:${agent.id}`,
         ruleId: 'possibly_stalled',
         title: 'Agent possibly stalled',

@@ -32,4 +32,24 @@ describe('live alert thresholds', () => {
     const updated = { ...settings, thresholds: { ...settings.thresholds, stallMinutes: 4 } };
     expect(engine.sweep(projection.agentList(), updated, afterFourMinutes)).toMatchObject([{ ruleId: 'possibly_stalled' }]);
   });
+
+  it('reports the resolution of a stall alert when the live threshold increases', () => {
+    const engine = new AlertEngine();
+    const projection = new Projection();
+    const settings = defaultSettings();
+    const started = normalizedEvent('agent.started', {
+      name: 'Agent', status: 'active', statusProvenance: statusProvenance(),
+    }, { agentId: 'agent' });
+    projection.reset(started.workSessionId);
+    projection.apply(started);
+    engine.evaluate(started, settings);
+
+    const alertId = 'alert:possibly_stalled:agent';
+    const now = Date.parse(started.observedTimestamp) + settings.thresholds.stallMinutes * 60_000;
+    expect(engine.sweep(projection.agentList(), settings, now)).toMatchObject([{ id: alertId, state: 'active' }]);
+
+    const updated = { ...settings, thresholds: { ...settings.thresholds, stallMinutes: settings.thresholds.stallMinutes + 1 } };
+    expect(engine.sweep(projection.agentList(), updated, now)).toMatchObject([{ id: alertId, state: 'resolved' }]);
+    expect(engine.sweep(projection.agentList(), updated, now)).toEqual([]);
+  });
 });

@@ -68,8 +68,8 @@ function harness(options: {
 describe('GET /api/v1/agents/:id/conversation', () => {
   it('serves captured content only on admitted loopback transport for both routes', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'aidash-conversation-'));
-    const lanAddress = '203.0.113.10';
-    const tablet = '203.0.113.20';
+    const lanAddress = '192.168.1.10';
+    const tablet = '192.168.1.20';
     const auth = new AuthService([], { dataDir, lanAddress: () => lanAddress });
     const { app, content, session } = harness({ captureContent: true, auth });
     const prompt = 'test prompt for local display';

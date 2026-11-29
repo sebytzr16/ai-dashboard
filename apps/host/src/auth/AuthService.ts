@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { isIP } from 'node:net';
 import { join } from 'node:path';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type {
@@ -78,6 +77,7 @@ interface DevicesFile {
 }
 
 const DEFAULT_INVITATION_TTL_MS = 120_000;
+const INVITATION_WRITE_GRACE_MS = 10_000;
 const DEFAULT_MAX_INVITATIONS = 32;
 const DEFAULT_MAX_DEVICES = 32;
 const PAIRING_LIMIT = 5;
@@ -114,7 +114,7 @@ function validText(value: unknown, maxLength: number): value is string {
  *
  * At rest only SHA-256 token digests are persisted; plaintext tokens are returned
  * once to the pairing client. The invitation secret lives in the QR URL fragment
- * (never a query string) and is held in memory for at most two minutes.
+ * (never a query string) and is represented in memory by its digest.
  */
 export class AuthService {
   readonly filePath: string;
@@ -434,7 +434,9 @@ export class AuthService {
 
   private hostAllowed(host: ParsedHost, local: boolean): boolean {
     if (isLoopbackHostname(host.hostname)) return local;
-    return isIP(host.hostname) !== 0 && host.hostname === this.options.lanAddress?.();
+    const lanAddress = this.options.lanAddress?.();
+    if (!lanAddress || !isLanAddress(lanAddress)) return false;
+    return host.hostname === parseHostHeader(formatUrlHost(lanAddress), false)?.hostname;
   }
 
   private originAllowed(origin: string, host: ParsedHost, local: boolean): boolean {
@@ -453,7 +455,8 @@ export class AuthService {
     for (const [digest, invitation] of this.invitations) {
       const expiresAt = invitation.reservedAtMs === null
         ? invitation.expiresAtMs
-        : invitation.reservedAtMs + this.invitationTtlMs;
+        : Math.min(invitation.expiresAtMs + INVITATION_WRITE_GRACE_MS,
+          invitation.reservedAtMs + this.invitationTtlMs);
       if (now >= expiresAt) this.invitations.delete(digest);
     }
   }
