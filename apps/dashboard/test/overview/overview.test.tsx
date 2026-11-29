@@ -145,12 +145,12 @@ const AGENTS: readonly AgentInstance[] = [{
 }];
 
 describe('KPI row layout', () => {
-  it('puts the six tiles in one row, 3x2 and 2x3 at the design breakpoints', () => {
-    expect(overviewCss).toMatch(/\.stat-grid\.overview-stats\s*\{[^}]*repeat\(2, minmax\(0, 1fr\)\)/);
+  it('puts the six tiles in one row landscape and 3x2 portrait at the design breakpoints', () => {
+    expect(overviewCss).toMatch(/\.page\.overview-fit > \.overview-stats\s*\{[^}]*repeat\(2, minmax\(0, 1fr\)\)/);
     expect(overviewCss).toMatch(/@media \(min-width: 600px\)[\s\S]*?repeat\(3, minmax\(0, 1fr\)\)/);
-    expect(overviewCss).toMatch(/@media \(min-width: 1200px\)[\s\S]*?repeat\(6, minmax\(0, 1fr\)\)/);
+    expect(overviewCss).toMatch(/@media \(min-width: 1100px\)[\s\S]*?repeat\(6, minmax\(0, 1fr\)\)/);
     // The responsive rules must target the row the Overview screen renders.
-    expect(overviewCss).toContain('.stat-grid.overview-stats');
+    expect(overviewCss).toContain('.page.overview-fit > .overview-stats');
   });
 });
 
