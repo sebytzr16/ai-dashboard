@@ -31,6 +31,7 @@ function isRunning(status: AgentStatus): boolean {
 export class AlertEngine {
   private readonly watches = new Map<string, AgentWatch>();
   private readonly raised = new Map<string, Alert>();
+  private readonly adapterHealthSources = new Map<string, string>();
   private readonly failures = new Map<string, FailureWindow>();
   private readonly acknowledged = new Set<string>();
 
@@ -117,10 +118,12 @@ export class AlertEngine {
             workSessionId: event.workSessionId,
             raisedAt: event.observedTimestamp,
           });
-          if (alert) alerts.push(alert);
-        } else if (payload.status === 'healthy') {
-          const resolved = this.resolve(key);
-          if (resolved) alerts.push(resolved);
+          if (alert) {
+            this.adapterHealthSources.set(event.source.connectionId, event.source.integrationId);
+            alerts.push(alert);
+          }
+        } else if (payload.status === 'healthy' || payload.status === 'disconnected') {
+          alerts.push(...this.resolveAdapterHealth((connectionId) => connectionId === event.source.connectionId));
         }
         break;
       }
@@ -142,6 +145,17 @@ export class AlertEngine {
       }
       default:
         break;
+    }
+    return alerts;
+  }
+
+  resolveAdapterHealth(matches: (connectionId: string, integrationId: string) => boolean): readonly Alert[] {
+    const alerts: Alert[] = [];
+    for (const [connectionId, integrationId] of this.adapterHealthSources) {
+      if (!matches(connectionId, integrationId)) continue;
+      this.adapterHealthSources.delete(connectionId);
+      const alert = this.resolve(`adapter_health:${connectionId}`);
+      if (alert) alerts.push(alert);
     }
     return alerts;
   }
@@ -201,6 +215,9 @@ export class AlertEngine {
     }
     for (const [key, alert] of this.raised) {
       if (alert.workSessionId === workSessionId) this.raised.delete(key);
+    }
+    for (const connectionId of this.adapterHealthSources.keys()) {
+      if (!this.raised.has(`adapter_health:${connectionId}`)) this.adapterHealthSources.delete(connectionId);
     }
     this.failures.clear();
     this.acknowledged.clear();

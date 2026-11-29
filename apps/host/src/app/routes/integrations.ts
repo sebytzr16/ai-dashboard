@@ -119,9 +119,9 @@ export function registerIntegrationRoutes(
   }
 
   function knownConnection(integrationId: Id, view: DashboardSnapshot): Connection | null {
-    const recorded = enablement.get(integrationId)?.connection;
+    const recorded = enablement.get(integrationId);
     return snapshotConnection(integrationId, view) ??
-      deps.automaticConnection?.(integrationId, recorded?.label) ?? recorded ?? null;
+      deps.automaticConnection?.(integrationId, recorded?.label) ?? recorded?.connection ?? null;
   }
 
   function disabledConnection(integrationId: Id, existing: Connection | null, label?: string): Connection {
@@ -212,8 +212,8 @@ export function registerIntegrationRoutes(
           !view.integrations.some((tool) => tool.id === parsed.integrationId)) {
         return reply.code(404).send({ code: 'integration_not_detected', message: 'Integration was not detected on this machine' });
       }
-      const disabled = disabledConnection(parsed.integrationId, existing, parsed.label);
-      enablement.record(parsed.integrationId, false, disabled);
+      const disabled = disabledConnection(parsed.integrationId, existing, parsed.label ?? enablement.get(parsed.integrationId)?.label);
+      await enablement.record(parsed.integrationId, false, disabled);
       return reply.code(200).send({ connection: disabled });
     }
 
@@ -226,11 +226,15 @@ export function registerIntegrationRoutes(
     }
 
     const state = enablement.get(parsed.integrationId);
-    if (state?.enabled === true && state.connection) {
-      return reply.code(200).send({ connection: state.connection });
+    if (state?.enabled === true) {
+      // An enabled tool whose adapter is not running (after a host restart or a
+      // failed adapter start) must be restarted, so wake the listeners up again.
+      enablement.notifyEnabled(parsed.integrationId);
+      const current = knownConnection(parsed.integrationId, snapshot()) ?? state.connection;
+      if (current) return reply.code(200).send({ connection: current });
     }
     try {
-      const connection = await setEnabled(parsed.integrationId, true, parsed.label);
+      const connection = await setEnabled(parsed.integrationId, true, parsed.label ?? state?.label);
       const normalized: Connection = {
         id: connection.id,
         integrationId: connection.integrationId,
@@ -238,7 +242,7 @@ export function registerIntegrationRoutes(
         health: connection.health,
         ...(connection.projectId ? { projectId: connection.projectId } : {}),
       };
-      enablement.record(parsed.integrationId, true, normalized);
+      await enablement.record(parsed.integrationId, true, normalized);
       return reply.code(200).send({ connection: normalized });
     } catch {
       return reply.code(500).send({ code: 'connection_failed', message: 'Integration could not be enabled' });

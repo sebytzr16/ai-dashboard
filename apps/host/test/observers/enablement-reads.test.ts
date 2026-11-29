@@ -59,8 +59,10 @@ function alertFor(agentId: string): Alert {
 }
 
 describe('enablement-filtered snapshot reads', () => {
-  it('hides a disabled integration from agents, samples, rollups, notes, alerts and conversation lookups', () => {
+  it('hides a disabled integration from agents, samples, rollups, notes, alerts and conversation lookups', async () => {
     const enablement = new IntegrationEnablement();
+    await enablement.record('claude', true, null);
+    await enablement.record('opencode', true, null);
     const projection = new Projection(120_000, (integrationId) => enablement.acceptsIntegration(integrationId));
     projection.reset(WORK_SESSION.id);
 
@@ -110,8 +112,10 @@ describe('enablement-filtered snapshot reads', () => {
 describe('enablement-filtered metric reads and re-baselining', () => {
   const at = (offsetSeconds: number): string => new Date(Date.now() + offsetSeconds * 1000).toISOString();
 
-  it('filters disabled series and does not turn the disabled interval into a delta on re-enable', () => {
+  it('filters disabled series and does not turn the disabled interval into a delta on re-enable', async () => {
     const enablement = new IntegrationEnablement();
+    await enablement.record('claude', true, null);
+    await enablement.record('opencode', true, null);
     const aggregator = new MetricAggregator(undefined, undefined, (integrationId) => enablement.acceptsIntegration(integrationId));
     const usage = (integrationId: string, agentId: string, total: number, offsetSeconds: number) =>
       normalizedEvent('metric.usage', usagePayload('cumulative', { inputTokens: total }), {
@@ -141,8 +145,9 @@ describe('enablement-filtered metric reads and re-baselining', () => {
 });
 
 describe('enablement-aware usage dedupe', () => {
-  it('forgets watermarks for a disabled integration so the next counter is accepted', () => {
+  it('forgets watermarks for a disabled integration so the next counter is accepted', async () => {
     const enablement = new IntegrationEnablement();
+    await enablement.record('claude', true, null);
     const bus = new EventBus((_id, event) => enablement.acceptsEvent(event), () => undefined);
     const usage = (eventId: string, total: number) => adapterEvent('metric.usage', usagePayload('cumulative', {
       inputTokens: total,
@@ -176,9 +181,11 @@ describe('enablement-filtered realtime hub', () => {
     vi.useRealTimers();
   });
 
-  it('drops queued snapshots, metric batches and alerts for a disabled integration', () => {
+  it('drops queued snapshots, metric batches and alerts for a disabled integration', async () => {
     vi.useFakeTimers();
     const enablement = new IntegrationEnablement();
+    await enablement.record('claude', true, null);
+    await enablement.record('opencode', true, null);
     const integrationOf = new Map([['agent-claude', 'claude-code'], ['agent-open', 'opencode']]);
     const acceptsAgent = (agentId: string): boolean => enablement.acceptsIntegration(integrationOf.get(agentId) ?? agentId);
     const acceptsSample = (sample: MetricSample): boolean => enablement.acceptsIntegration(sample.source.integrationId);

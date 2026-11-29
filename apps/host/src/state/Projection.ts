@@ -247,7 +247,7 @@ export class Projection {
   private readonly tasks = new Map<Id, Task>();
   private readonly worktrees = new Map<Id, Worktree>();
   private readonly projects = new Map<Id, Project>();
-  private readonly alerts = new Map<Id, Alert>();
+  private readonly alerts = new Map<Id, { alert: Alert; integrationId?: Id }>();
   private readonly notes: Note[] = [];
   /** Integration label observed for each projected agent or runtime session id. */
   private readonly agentIntegrations = new Map<Id, Id>();
@@ -332,10 +332,10 @@ export class Projection {
     this.workSessionId = workSessionId;
   }
 
-  applyAlert(alert: Alert): void {
+  applyAlert(alert: Alert, integrationId = this.alerts.get(alert.id)?.integrationId): void {
     if (alert.workSessionId !== this.workSessionId) return;
     this.alerts.delete(alert.id);
-    this.alerts.set(alert.id, alert);
+    this.alerts.set(alert.id, { alert, ...(integrationId === undefined ? {} : { integrationId }) });
     while (this.alerts.size > MAX_ALERTS) {
       const oldest = this.alerts.keys().next().value;
       if (oldest === undefined) break;
@@ -344,10 +344,10 @@ export class Projection {
   }
 
   acknowledgeAlert(alertId: Id): Alert | null {
-    const alert = this.alerts.get(alertId);
-    if (!alert) return null;
-    const next = { ...alert, acknowledged: true };
-    this.alerts.set(alertId, next);
+    const entry = this.alerts.get(alertId);
+    if (!entry) return null;
+    const next = { ...entry.alert, acknowledged: true };
+    this.alerts.set(alertId, { ...entry, alert: next });
     return next;
   }
 
@@ -374,6 +374,13 @@ export class Projection {
   /** True when the agent is unknown or belongs to an enabled integration. */
   acceptsAgent(agentId: Id | undefined): boolean {
     return agentId === undefined || this.isAgentVisible(agentId);
+  }
+
+  acceptsAlert(alert: Alert): boolean {
+    const integrationId = this.alerts.get(alert.id)?.integrationId;
+    return this.acceptsAgent(alert.agentId) &&
+      (integrationId === undefined || this.isIntegrationEnabled(integrationId) ||
+        (alert.ruleId === 'adapter_health' && alert.state === 'resolved'));
   }
 
   /** True when the runtime session is unknown or belongs to an enabled agent. */
@@ -427,7 +434,7 @@ export class Projection {
     const tasks = closing ? [] : [...this.tasks.values()];
     const worktrees = closing ? [] : [...this.worktrees.values()];
     const projects = closing ? [] : [...this.projects.values()];
-    const alerts = closing ? [] : [...this.alerts.values()].filter((alert) => this.acceptsAgent(alert.agentId));
+    const alerts = closing ? [] : [...this.alerts.values()].map(({ alert }) => alert).filter((alert) => this.acceptsAlert(alert));
     return {
       schemaVersion: SCHEMA_VERSION,
       mode: this.mode,
