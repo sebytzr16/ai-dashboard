@@ -28,6 +28,29 @@
 .panel-title { font-size: var(--text-lg); font-weight: var(--weight-semibold); }
 .panel-subtitle { color: var(--text-muted); font-size: var(--text-sm); }
 .panel-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-1); margin-inline-start: auto; flex: 0 1 auto; }
+.panel-collapse {
+  display: inline-grid;
+  place-items: center;
+  min-width: 28px;
+  min-height: 28px;
+  /* Negative block margins keep the 28px hit area from adding height to a title-only header. */
+  margin-block: -4px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  line-height: 0;
+  cursor: pointer;
+}
+.panel-collapse:hover { color: var(--text); }
+.panel-collapse:focus-visible { outline: 2px solid var(--iris); outline-offset: 2px; }
+.panel-collapse svg { display: block; transition: transform 150ms ease; }
+.panel-collapse[aria-expanded="true"] svg { transform: rotate(180deg); }
+.panel-collapse-count { color: var(--text-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  .panel-collapse svg { transition: none; }
+}
 .panel-body { padding: var(--space-3) var(--space-4) var(--space-4); min-width: 0; }
 .panel-footer { padding: 0 var(--space-4) var(--space-4); min-width: 0; }
 .panel.is-empty { align-items: stretch; }

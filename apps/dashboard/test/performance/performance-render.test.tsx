@@ -1,10 +1,17 @@
-import { describe, expect, it, vi } from 'vitest';
+// @vitest-environment jsdom
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { act } from 'react-dom/test-utils';
+import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
 import type {
   AgentInstance, DashboardSnapshot, Measured, MetricRollup, MetricSample, Project,
 } from '@aidash/contracts';
 import { METRIC_NAMES, seriesKey } from '../../src/store/metrics';
 import { Performance } from '../../src/screens/performance';
+
+// uPlot reads matchMedia at import time; jsdom has none.
+vi.hoisted(() => Object.defineProperty(window, 'matchMedia', { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }) }));
 
 /**
  * `Performance` subscribes through `useDashboard`. Zustand answers server renders from
@@ -142,6 +149,11 @@ function storeState(projectId: string | null): Record<string, unknown> {
 }
 
 describe('performance scoping render', () => {
+  beforeAll(() => {
+    // React 18 only enables act() when the test environment opts in.
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  });
+
   it('suppresses the WorkSession cost estimate once the view is project scoped', () => {
     holder.state = storeState(null);
     const unscoped = renderToStaticMarkup(<Performance />);
@@ -197,10 +209,35 @@ describe('performance scoping render', () => {
     expect(html).not.toContain('Per-completion average');
   });
 
-  it('shows the project display name with the raw id only in the chip title', () => {
+  it('shows the project display name with the raw id only in the chip title', async () => {
     holder.state = storeState(null);
-    const html = renderToStaticMarkup(<Performance />);
-    expect(html).toContain('>Alpha<');
-    expect(html).toContain('title="p1"');
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<Performance />);
+      });
+      // The filter card starts collapsed, so the chips exist only after a tap.
+      expect(container.querySelector('[aria-label="Filter by project"]')).toBeNull();
+      const toggle = container.querySelector<HTMLButtonElement>('.perf-summary-toggle');
+      expect(toggle).not.toBeNull();
+      await act(async () => {
+        toggle?.click();
+      });
+
+      const projectGroup = container.querySelector('[aria-label="Filter by project"]');
+      expect(projectGroup).not.toBeNull();
+      const chip = Array.from(projectGroup?.querySelectorAll('.perf-chip') ?? [])
+        .find((button) => button.textContent === PROJECT.name);
+      expect(chip).not.toBeUndefined();
+      expect(chip?.textContent).toBe(PROJECT.name);
+      expect(chip?.getAttribute('title')).toBe(PROJECT.id);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    }
   });
 });
