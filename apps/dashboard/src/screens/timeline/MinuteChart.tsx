@@ -6,6 +6,8 @@ export interface MinuteChartProps {
   label: string;
   height?: number;
   tone?: keyof typeof CHART_COLORS;
+  /** Minutes in the selected range; bars are sized for all of them. */
+  slots?: number;
 }
 
 /**
@@ -13,7 +15,7 @@ export interface MinuteChartProps {
  * Generic histograms bin a value distribution, which would bin minute counts a
  * second time and paint a full-height bar for an all-zero series.
  */
-export function MinuteChart({ values, label, height = 92, tone = 'cyan' }: MinuteChartProps) {
+export function MinuteChart({ values, label, height = 92, tone = 'cyan', slots }: MinuteChartProps) {
   const peak = values.reduce((highest, value) => (
     Number.isFinite(value) ? Math.max(highest, value) : highest
   ), 0);
@@ -24,13 +26,19 @@ export function MinuteChart({ values, label, height = 92, tone = 'cyan' }: Minut
   const width = 240;
   const padding = 2;
   const gap = 2;
-  const barWidth = Math.max(1, (width - padding * 2 - gap * (values.length - 1)) / values.length);
+  // Size bars for the whole range so a short span stays narrow bars at the right
+  // (newest) edge instead of one block stretched across the card.
+  const slotCount = Math.max(values.length, slots ?? 0);
+  const offset = slotCount - values.length;
+  const barWidth = Math.max(1, (width - padding * 2 - gap * (slotCount - 1)) / slotCount);
   const chartHeight = height - padding * 2 - 12;
 
   return (
     <svg
       className="histogram"
       viewBox={`0 0 ${width} ${height}`}
+      preserveAspectRatio="none"
+      style={{ height: `var(--minute-chart-height, ${height}px)` }}
       role="img"
       aria-label={`${label}: peak ${peak} per minute over ${values.length} observed minute${values.length === 1 ? '' : 's'}`}
     >
@@ -39,7 +47,7 @@ export function MinuteChart({ values, label, height = 92, tone = 'cyan' }: Minut
       {values.map((value, index) => {
         const count = Number.isFinite(value) ? value : 0;
         const barHeight = (count / peak) * chartHeight;
-        const x = padding + index * (barWidth + gap);
+        const x = padding + (offset + index) * (barWidth + gap);
         const y = height - padding - barHeight;
         return (
           <rect
@@ -49,7 +57,7 @@ export function MinuteChart({ values, label, height = 92, tone = 'cyan' }: Minut
             y={y}
             width={barWidth}
             height={Math.max(count > 0 ? 2 : 0, barHeight)}
-            rx={2}
+            rx={1}
             fill={CHART_COLORS[tone]}
           >
             <title>{`${count} event${count === 1 ? '' : 's'} in this minute`}</title>

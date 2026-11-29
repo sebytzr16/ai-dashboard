@@ -1,4 +1,5 @@
 import { Bot, Users } from 'lucide-react';
+import { CHART_WINDOW_MS } from '../../store/metrics';
 import { useEffect, useMemo, useState } from 'react';
 import type { AgentGroup, AgentInstance } from '@aidash/contracts';
 import { useDashboard } from '../../store';
@@ -88,14 +89,14 @@ function ActivityChart({ agentId }: { agentId: string }) {
   const nowMs = useNowMs();
 
   const points = useMemo(() => {
-    const cutoff = nowMs - 30 * 60_000;
+    const cutoff = nowMs - CHART_WINDOW_MS;
     return seriesFor(series, agentId, metric).filter((point) => point.t >= cutoff);
   }, [series, agentId, metric, nowMs]);
 
   return (
     <Panel
       title="Activity"
-      subtitle="Last 30 minutes"
+      subtitle="Last minute"
       className="dr-card"
       actions={(
         <>
@@ -115,7 +116,7 @@ function ActivityChart({ agentId }: { agentId: string }) {
     >
       <LineChart
         points={points}
-        label={`${selected?.label ?? 'Activity'} for this agent, last 30 minutes`}
+        label={`${selected?.label ?? 'Activity'} for this agent, last minute`}
         height={180}
         tone={metric === 'contextPercent' ? 'amber' : 'iris'}
         {...(selected ? { unit: selected.unit } : {})}
@@ -123,7 +124,7 @@ function ActivityChart({ agentId }: { agentId: string }) {
       <p className="xs muted">
         {points.length > 0
           ? `${points.length} samples · ${selected?.label ?? 'metric'}`
-          : 'No samples in the last 30 minutes for this metric.'}
+          : 'No samples in the last minute for this metric.'}
       </p>
     </Panel>
   );

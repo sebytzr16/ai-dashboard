@@ -457,6 +457,7 @@ export function Timeline() {
               label={`Events per minute, peak ${histogram.peak}, ${histogramWindow} minute range`}
               height={92}
               tone="cyan"
+              slots={histogramWindow}
             />
             <p className="xs muted">
               Bars cover the observed span only. Minutes with no recorded event inside it are gaps, not

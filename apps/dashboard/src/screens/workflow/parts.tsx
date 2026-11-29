@@ -244,7 +244,6 @@ export function AgentContextSummary({ context }: AgentContextSummaryProps) {
           <span className="metric-label">Context usage</span>
           <MeasuredValue value={null} unavailableReason="Context capacity is not reported for this agent" />
         </div>
-        <span className="xs muted">Not available</span>
       </div>
     );
   }

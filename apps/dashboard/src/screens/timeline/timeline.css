@@ -128,6 +128,8 @@
   .tl-side,
   .tl-detail { overflow-y: auto; overscroll-behavior: contain; }
   .tl-center > .tl-list-panel { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+  .tl-center > .tl-histogram { flex: 0 0 auto; --minute-chart-height: 3.5rem; }
+  .tl-center > .tl-histogram .panel-body > .xs { display: none; }
   .tl-list-panel > .panel-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
   .tl-list-fill { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
   .tl-list-fill > .tl-row-item { flex: 0 0 auto; }
@@ -242,7 +244,7 @@
   align-items: center;
   gap: 3px;
   min-width: 0;
-  max-width: 7rem;
+  max-width: 10.5rem;
   color: var(--text-faint);
   font-size: var(--text-xs);
 }
