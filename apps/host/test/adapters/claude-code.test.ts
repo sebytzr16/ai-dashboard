@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { AdapterEvent } from '@aidash/contracts';
 import { ClaudeCodeAdapter, createClaudeCodeAdapter } from '../../src/adapters/claude-code/index.js';
+import { EventBus } from '../../src/events/EventBus.js';
+import { Projection } from '../../src/state/Projection.js';
 import { cleanupTempDirs, ensureFile, eventsOfType, FIXTURES, jsonLine, makeConnection, makeHome } from './support.js';
 
 afterAll(cleanupTempDirs);
@@ -44,6 +46,160 @@ function assistantLine(id: string, inputTokens: number, outputTokens: number, ti
 }
 
 describe('ClaudeCodeAdapter', () => {
+  it('projects the latest custom title and CLI and desktop plan text with capture on', async () => {
+    const home = await makeHome('claude-tasks');
+    const file = await emptyTranscript(home);
+    const { options } = makeConnection({ startedAt: BOUNDARY, captureContent: true });
+    const adapter = createClaudeCodeAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    const projection = new Projection();
+    projection.reset(options.workSessionId);
+    const bus = new EventBus(() => true, (event) => projection.apply(event));
+    const timestamp = '2026-11-28T09:05:00.000Z';
+    const poll = async (records: unknown[]) => {
+      await appendFile(file, records.map(jsonLine).join(''), 'utf8');
+      const events = await adapter.collect();
+      for (const event of events) expect(bus.enqueue(event)).toBe('queued');
+      bus.flush();
+      expect(JSON.stringify(events)).not.toContain('private transcript text');
+      return events;
+    };
+    const tool = (id: string, name: string, input: unknown) => ({
+      type: 'assistant', sessionId: SESSION_ID, timestamp,
+      message: { id: `msg-${id}`, content: [
+        { type: 'text', text: 'private transcript text' },
+        { type: 'tool_use', id, name, input },
+      ] },
+    });
+    const customTitle = (title: string) => ({ type: 'custom-title', sessionId: SESSION_ID, customTitle: title });
+    const task = () => projection.snapshot(null, []).tasks[0];
+
+    await adapter.connect(options);
+    await poll([
+      { type: 'user', sessionId: SESSION_ID, timestamp, message: { content: 'private transcript text' } },
+      tool('cli', 'TodoWrite', { todos: [
+        { content: 'Inspect fixtures', status: 'completed', activeForm: 'private transcript text' },
+        { content: 'Write regression test', status: 'in_progress' },
+      ] }),
+    ]);
+    expect(task()).toBeUndefined();
+
+    const title = 'Build dashboard features '.repeat(10).trim();
+    const titleEvents = await poll([customTitle('Old title'), customTitle(title), customTitle(title)]);
+    expect(eventsOfType(titleEvents, 'task.assigned')).toHaveLength(1);
+    expect(eventsOfType(titleEvents, 'task.started')).toHaveLength(1);
+    expect(eventsOfType(titleEvents, 'agent.status')).toMatchObject([
+      { sourceTimestamp: timestamp, payload: { statusProvenance: { quality: 'derived' } } },
+      { sourceTimestamp: timestamp, payload: { statusProvenance: { quality: 'derived' } } },
+    ]);
+    expect(task()).toMatchObject({
+      id: `task:${RUNTIME_ID}`, ownerAgentId: RUNTIME_ID, title: title.slice(0, 200).trimEnd(),
+      status: 'active', stage: 'Write regression test',
+      milestones: [{ label: 'Inspect fixtures', completedAt: timestamp }, { label: 'Write regression test' }],
+    });
+    expect(projection.agentList()).toMatchObject([{
+      name: `Claude Code · ${title.slice(0, 59)}…`, taskId: `task:${RUNTIME_ID}`, status: 'active',
+    }]);
+
+    const desktop = 'mcp__ccd_turn__update_plan';
+    const label = '項'.repeat(205);
+    await poll([tool('desktop', desktop, { items: [
+      { content: 'One', status: 'in_progress' }, { content: 'Two', status: 'pending' },
+      { content: 'Three', status: 'pending' }, { content: 'Four', status: 'pending' },
+      { content: label, status: 'pending' },
+    ] })]);
+    const advance = tool('advance', desktop, { advance: true });
+    await poll([advance, advance]);
+    expect(task()).toMatchObject({
+      stage: 'Two',
+      milestones: [{ label: 'One', completedAt: timestamp }, { label: 'Two' }, { label: 'Three' },
+        { label: 'Four' }, { label: label.slice(0, 200) }],
+    });
+
+    await poll([tool('move', desktop, { done: [2, 3], start: 4 })]);
+    expect(task()).toMatchObject({ stage: 'Four' });
+    const done = await poll([tool('done', desktop, { items: [
+      ...Array.from({ length: 5 }, (_, index) => ({
+        content: `${index}${'項'.repeat(199)}`, status: 'completed',
+      })),
+      { content: { invalid: true }, status: 'pending' },
+    ] })]);
+    expect(eventsOfType(done, 'task.completed')).toHaveLength(1);
+    expect(task()).toMatchObject({ status: 'completed' });
+    expect(task()?.stage).toBeUndefined();
+    expect(task()?.milestones?.every((item) => item.completedAt === timestamp)).toBe(true);
+    expect(task()?.milestones).toHaveLength(5);
+    expect(task()?.milestones?.every((item) => item.label.length === 200)).toBe(true);
+    expect(bus.statsSnapshot().truncated).toBe(0);
+
+    const renamed = await poll([customTitle('Follow-up work')]);
+    const newTask = eventsOfType(renamed, 'task.started')[0];
+    expect(eventsOfType(renamed, 'task.assigned')).toHaveLength(1);
+    expect(newTask).toMatchObject({ payload: { title: 'Follow-up work', milestones: [] } });
+    expect(newTask?.taskId).not.toBe(task()?.id);
+    expect(projection.agentList()[0]?.taskId).toBe(newTask?.taskId);
+    expect(projection.snapshot(null, []).tasks.find((item) => item.id === newTask?.taskId))
+      .toMatchObject({ title: 'Follow-up work', status: 'active', milestones: [] });
+    await adapter.disconnect();
+  });
+
+  it('rejects undated titles before an in-boundary observation and after a transcript reseed', async () => {
+    const home = await makeHome('claude-title-boundary');
+    const directory = join(home, '.claude', 'projects', 'project-alpha');
+    await mkdir(directory, { recursive: true });
+    const file = join(directory, 'session.jsonl');
+    const { options } = makeConnection({ startedAt: BOUNDARY, captureContent: true });
+    const adapter = createClaudeCodeAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    const title = (customTitle: string) => jsonLine({ type: 'custom-title', sessionId: SESSION_ID, customTitle });
+    const observation = (id: string, minute: string) => jsonLine(assistantLine(id, 1, 1, `2026-11-28T09:${minute}:00.000Z`));
+    await writeFile(file, title('Before boundary') + observation('live', '01') + title('Current title'), 'utf8');
+    const first = await adapter.collect();
+    expect(eventsOfType(first, 'task.started')).toMatchObject([{ payload: { title: 'Current title' } }]);
+    expect(JSON.stringify(first)).not.toContain('Before boundary');
+    await writeFile(file, title('Replay'), 'utf8');
+    expect(eventsOfType(await adapter.collect(), 'task.updated')).toEqual([]);
+    await appendFile(file, observation('live', '01') + title('Replayed same observation'), 'utf8');
+    expect(eventsOfType(await adapter.collect(), 'task.updated')).toEqual([]);
+    await appendFile(file, observation('next', '02') + title('New title'), 'utf8');
+    expect(eventsOfType(await adapter.collect(), 'task.updated')).toMatchObject([{ payload: { title: 'New title' } }]);
+    await adapter.disconnect();
+  });
+
+  it('reports the task lifecycle without title or plan text with capture off', async () => {
+    const home = await makeHome('claude-private-task');
+    const file = await emptyTranscript(home);
+    const { options } = makeConnection({ startedAt: BOUNDARY, captureContent: false });
+    const adapter = createClaudeCodeAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    const tool = (id: string, name: string, input: unknown) => ({
+      type: 'assistant',
+      sessionId: SESSION_ID,
+      timestamp: '2026-11-28T09:05:00.000Z',
+      message: {
+        id: `msg-${id}`,
+        model: 'claude-sonnet-4',
+        content: [{ type: 'tool_use', id, name, input }],
+      },
+    });
+    await appendFile(file, [
+      tool('cli', 'TodoWrite', { todos: [{ content: 'Private CLI step', status: 'in_progress' }] }),
+      { type: 'custom-title', sessionId: SESSION_ID, customTitle: 'Private task title' },
+      tool('desktop', 'mcp__ccd_turn__update_plan', { items: [{ content: 'Private desktop step', status: 'in_progress' }] }),
+      tool('advance', 'mcp__ccd_turn__update_plan', { advance: true }),
+    ].map(jsonLine).join(''), 'utf8');
+    const events = await adapter.collect();
+    const agents = [...eventsOfType(events, 'agent.started'), ...eventsOfType(events, 'agent.status')];
+    expect(agents.length).toBeGreaterThan(0);
+    expect(agents.map((event) => event.payload.name)).toEqual(agents.map(() => `Claude Code ${SESSION_ID.slice(-12)}`));
+    const taskEvents = events.filter((event) => event.type.startsWith('task.'));
+    expect(taskEvents.map((event) => event.type))
+      .toEqual(['task.assigned', 'task.started', 'task.updated', 'task.completed']);
+    expect(taskEvents.map((event) => event.payload)).toEqual(taskEvents.map(() => ({ title: 'Task', ownerAgentId: RUNTIME_ID })));
+    expect(JSON.stringify(events)).not.toMatch(/Private task title|Private CLI step|Private desktop step/);
+    await adapter.disconnect();
+  });
+
   it('counts streamed duplicate message usage once and maps tools', async () => {
     const home = await makeHome('claude');
     const file = await emptyTranscript(home);

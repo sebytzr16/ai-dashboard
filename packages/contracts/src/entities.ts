@@ -95,6 +95,8 @@ export interface Task {
   assignedAt?: Timestamp;
   startedAt?: Timestamp;
   completedAt?: Timestamp;
+  /** Source timestamp of the terminal event, when available, for rejecting stale transitions. */
+  completedSourceAt?: Timestamp;
   milestones?: readonly { label: string; completedAt?: Timestamp }[];
   reviews?: readonly TaskReview[];
   dependsOnTaskIds?: readonly Id[];

@@ -6,6 +6,7 @@ import { METRIC_NAMES, seriesKey } from '../../store/metrics';
 import { contextFromRollup, findRollup } from '../../store/selectors';
 import type { ContextUsage } from '../../store/selectors';
 import { formatRelativeAge } from '../../components/ui/format';
+import { toolWarningOutcome } from '../../lib/toolOutcome';
 
 const EMPTY_POINTS: readonly MetricPoint[] = [];
 
@@ -205,10 +206,11 @@ export function toolLogRows(
     .sort((left, right) => right.hostSequence - left.hostSequence);
   for (const event of ordered) {
     if (event.type !== 'tool.started' && event.type !== 'tool.completed' && event.type !== 'tool.failed') continue;
-    const level: LogLevel = event.type === 'tool.failed'
+    const outcome = toolWarningOutcome(event);
+    const level: LogLevel = outcome ? 'WARN' : event.type === 'tool.failed'
       ? 'ERROR'
       : event.severity === 'warning' ? 'WARN' : logLevel(event.type);
-    const text = [event.payload.tool, event.payload.summary]
+    const text = [outcome ? `${event.payload.tool} ${outcome}` : event.payload.tool, event.payload.summary]
       .filter((part): part is string => Boolean(part))
       .join(' · ');
     out.push({

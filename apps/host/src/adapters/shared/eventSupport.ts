@@ -57,6 +57,7 @@ export interface EventDetails {
   projectId?: Id | undefined;
   runtimeSessionId?: Id | undefined;
   agentId?: Id | undefined;
+  taskId?: Id | undefined;
   parentAgentId?: Id | undefined;
   severity?: Severity | undefined;
   quality?: Quality | undefined;
@@ -96,6 +97,7 @@ export function makeEvent<K extends EventType>(
   if (details.projectId !== undefined) scope.projectId = details.projectId;
   if (details.runtimeSessionId !== undefined) scope.runtimeSessionId = details.runtimeSessionId;
   if (details.agentId !== undefined) scope.agentId = details.agentId;
+  if (details.taskId !== undefined) scope.taskId = details.taskId;
   if (details.parentAgentId !== undefined) scope.parentAgentId = details.parentAgentId;
   Object.assign(event, scope);
   if (details.correlationId !== undefined) event['correlationId'] = details.correlationId;

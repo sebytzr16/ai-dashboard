@@ -4,6 +4,11 @@
  */
 export const PRIVACY_PLACEHOLDER = 'Hidden';
 
+/** Task titles, stages, and milestone labels can contain user or tool input. */
+export function maskTaskText(text: string, privacyMode: boolean): string {
+  return privacyMode ? PRIVACY_PLACEHOLDER : text;
+}
+
 export function maskAgentName(name: string, index: number, privacyMode: boolean): string {
   if (!privacyMode) return name;
   return `Agent ${index + 1}`;

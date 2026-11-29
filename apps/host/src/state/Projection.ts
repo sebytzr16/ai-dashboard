@@ -641,6 +641,12 @@ export class Projection {
     const payload = event.payload as EventPayloads['task.assigned'];
     const previous = this.tasks.get(id);
     if (!previous && this.tasks.size >= MAX_TASKS) return;
+    if (previous?.completedAt && event.type !== 'task.updated') {
+      const observedOrder = Date.parse(event.observedTimestamp) - Date.parse(previous.completedAt);
+      const sourceOrder = event.sourceTimestamp && previous.completedSourceAt
+        ? Date.parse(event.sourceTimestamp) - Date.parse(previous.completedSourceAt) : undefined;
+      if (observedOrder < 0 || (sourceOrder ?? observedOrder) <= 0) return;
+    }
 
     let status: Task['status'] = previous?.status ?? 'unknown';
     switch (event.type) {
@@ -655,9 +661,13 @@ export class Projection {
 
     const assignedAt = event.type === 'task.assigned' ? event.observedTimestamp : previous?.assignedAt;
     const startedAt = event.type === 'task.started' ? event.observedTimestamp : previous?.startedAt;
-    const completedAt = event.type === 'task.completed' || event.type === 'task.failed'
-      ? event.observedTimestamp : previous?.completedAt;
+    const terminal = event.type === 'task.completed' || event.type === 'task.failed';
+    const completedAt = terminal ? event.observedTimestamp
+      : event.type === 'task.updated' ? previous?.completedAt : undefined;
+    const completedSourceAt = terminal ? event.sourceTimestamp
+      : event.type === 'task.updated' ? previous?.completedSourceAt : undefined;
     const stage = payload.stage ?? previous?.stage;
+    const milestones = payload.milestones ?? previous?.milestones;
     const ownerAgentId = payload.ownerAgentId ?? previous?.ownerAgentId;
     const projectId = event.projectId ?? previous?.projectId;
     const worktreeId = event.worktreeId ?? previous?.worktreeId;
@@ -679,7 +689,8 @@ export class Projection {
       ...(assignedAt ? { assignedAt } : {}),
       ...(startedAt ? { startedAt } : {}),
       ...(completedAt ? { completedAt } : {}),
-      ...(previous?.milestones ? { milestones: previous.milestones } : {}),
+      ...(completedSourceAt ? { completedSourceAt } : {}),
+      ...(milestones ? { milestones } : {}),
       ...(previous?.reviews ? { reviews: previous.reviews } : {}),
       ...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
       ...(waitingForAgentId ? { waitingForAgentId } : {}),

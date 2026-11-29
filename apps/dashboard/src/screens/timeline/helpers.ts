@@ -2,7 +2,8 @@ import { EVENT_FEED_CLASS } from '@aidash/contracts';
 import type { AgentInstance, EventType, NormalizedEvent } from '@aidash/contracts';
 import { formatDuration, formatNumber } from '../../components/ui/format';
 import { formatClock24h } from '../../lib/format';
-import { maskAgentName } from '../../store/privacy';
+import { toolWarningOutcome } from '../../lib/toolOutcome';
+import { maskAgentName, maskTaskText } from '../../store/privacy';
 
 export type EventCategory = 'task' | 'progress' | 'review' | 'code' | 'alert' | 'tool' | 'git' | 'health';
 
@@ -87,6 +88,7 @@ export type DotTone = 'mint' | 'amber' | 'coral' | 'cyan';
 export function eventDotTone(event: NormalizedEvent): DotTone {
   switch (event.type) {
     case 'tool.failed':
+      return toolWarningOutcome(event) ? 'amber' : 'coral';
     case 'task.failed':
     case 'review.rejected':
       return 'coral';
@@ -126,7 +128,7 @@ function measuredCount(files: number | null, insertions: number | null, deletion
 }
 
 /** Metadata-only description shown under the title. Never pulls prompts, responses or tool output. */
-export function eventDetail(event: NormalizedEvent): string | null {
+export function eventDetail(event: NormalizedEvent, privacyMode = false): string | null {
   switch (event.type) {
     case 'agent.started': {
       const parts = [event.payload.role, event.payload.model].filter((part): part is string => Boolean(part));
@@ -141,12 +143,15 @@ export function eventDetail(event: NormalizedEvent): string | null {
     case 'task.assigned':
     case 'task.started':
     case 'task.completed':
-    case 'task.failed':
-      return event.payload.title ?? null;
+    case 'task.failed': {
+      const text = event.payload.title;
+      return text ? maskTaskText(text, privacyMode) : null;
+    }
     case 'task.updated':
-      return event.payload.stage ?? event.payload.title ?? null;
-    case 'task.blocked':
-      return event.payload.reason ?? event.payload.title ?? null;
+    case 'task.blocked': {
+      const text = (event.type === 'task.updated' ? event.payload.stage : event.payload.reason) || event.payload.title;
+      return text ? maskTaskText(text, privacyMode) : null;
+    }
     case 'tool.started':
     case 'tool.completed':
     case 'tool.failed': {
@@ -209,7 +214,10 @@ export function eventTitle(event: NormalizedEvent, agentName: string): string {
     case 'task.failed': return 'Task failed';
     case 'tool.started': return 'Tool started';
     case 'tool.completed': return 'Tool completed';
-    case 'tool.failed': return 'Tool failed';
+    case 'tool.failed': {
+      const outcome = toolWarningOutcome(event);
+      return outcome ? `${event.payload.tool} ${outcome}` : 'Tool failed';
+    }
     case 'git.changed': return 'Git change';
     case 'review.requested': return 'Review requested';
     case 'review.passed': return 'Review passed';
@@ -237,10 +245,10 @@ function measuredLabel(value: number | null, formatter: (input: number) => strin
 }
 
 /** Bounded inline metadata for an expanded row. Contains no prompt, response or tool output. */
-export function eventMeta(event: NormalizedEvent): EventMetaItem[] {
+export function eventMeta(event: NormalizedEvent, privacyMode = false): EventMetaItem[] {
   const items: EventMetaItem[] = [
     { label: 'Event', value: event.type },
-    { label: 'Severity', value: event.severity },
+    { label: 'Severity', value: toolWarningOutcome(event) ? 'warning' : event.severity },
     { label: 'Quality', value: event.quality },
     { label: 'Host sequence', value: String(event.hostSequence) },
   ];
@@ -271,9 +279,9 @@ export function eventMeta(event: NormalizedEvent): EventMetaItem[] {
     case 'task.completed':
     case 'task.failed': {
       const payload = event.payload;
-      if (payload.title) items.push({ label: 'Task', value: payload.title });
-      if (payload.stage) items.push({ label: 'Stage', value: payload.stage });
-      if (payload.reason) items.push({ label: 'Reason', value: payload.reason });
+      if (payload.title) items.push({ label: 'Task', value: maskTaskText(payload.title, privacyMode) });
+      if (payload.stage) items.push({ label: 'Stage', value: maskTaskText(payload.stage, privacyMode) });
+      if (payload.reason) items.push({ label: 'Reason', value: maskTaskText(payload.reason, privacyMode) });
       if (payload.ownerAgentId) items.push({ label: 'Owner', value: payload.ownerAgentId });
       break;
     }

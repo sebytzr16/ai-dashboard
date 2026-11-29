@@ -7,7 +7,7 @@ import { AgentContext } from '../../src/screens/agent/AgentsSidebar';
 import { ChatTab } from '../../src/screens/agent/ChatTab';
 import { GitTab } from '../../src/screens/agent/GitTab';
 import { OverviewTab } from '../../src/screens/agent/OverviewTab';
-import { TaskTab } from '../../src/screens/agent/TaskTab';
+import { CurrentTaskCard, TaskTab } from '../../src/screens/agent/TaskTab';
 import { ToolIntegrationCard, WorktreeCard } from '../../src/screens/agent/cards';
 import {
   INITIAL_CONVERSATION, canCopyEntry, conversationReducer, parseConversationLimit, parseConversationResponse,
@@ -15,6 +15,9 @@ import {
 } from '../../src/screens/agent/conversation';
 import type { ConversationEntry, ConversationView } from '../../src/screens/agent/conversation';
 import { contextPercentSeries, milestoneProgress, parseTab, toolLogRows } from '../../src/screens/agent/helpers';
+import { eventDetail, eventDotTone, eventMeta, eventTitle } from '../../src/screens/timeline/helpers';
+import { eventSummary } from '../../src/screens/overview/helpers';
+import { applyEventsToSnapshot } from '../../src/store/projection';
 import {
   agentPseudonymIndex, buildPseudonymIndex, groupPseudonymIndex, projectPseudonymIndex,
 } from '../../src/lib/pseudonyms';
@@ -149,6 +152,16 @@ describe('Agent drilldown', () => {
 });
 
 describe('agent log rows', () => {
+  it.each(['denied', 'interrupted', 'cancelled'] as const)('shows %s tool calls as warnings', (outcome) => {
+    const event = {
+      eventId: 'warning', hostSequence: 1, agentId: 'a1', type: 'tool.failed',
+      severity: 'critical', payload: { tool: 'Bash', outcome },
+    } as unknown as NormalizedEvent;
+    expect(toolLogRows([event], 'a1', 10)).toMatchObject([{ level: 'WARN', text: `Bash ${outcome}` }]);
+    expect(eventDotTone(event)).toBe('amber');
+    expect(eventTitle(event, 'Agent')).toBe(`Bash ${outcome}`);
+  });
+
   it('renders tool metadata as bounded log lines with failure levels', () => {
     const events = [
       { eventId: 'e1', hostSequence: 1, agentId: 'a1', type: 'tool.started', severity: 'info', payload: { tool: 'Read' } },
@@ -160,6 +173,53 @@ describe('agent log rows', () => {
     expect(rows[0]?.text).toBe('Bash');
     expect(rows).toHaveLength(2);
   });
+});
+
+it('renders the linked task and milestone progress from streamed task events', () => {
+  const base = snapshot({ agents: [{ ...AGENT, taskId: 'old' }], tasks: [] });
+  const scope = {
+    agentId: AGENT.id, taskId: 'live-task', workSessionId: 'ws1',
+    observedTimestamp: '2026-11-28T10:00:00.000Z',
+    source: { integrationId: 'claude-code', connectionId: 'c1' },
+  };
+  const events = [
+    { ...scope, hostSequence: 1, type: 'task.started', payload: {
+      ownerAgentId: AGENT.id, title: 'Live plan', stage: 'Review',
+      milestones: [{ label: 'Old plan' }],
+    } },
+    { ...scope, hostSequence: 2, type: 'task.updated', payload: {
+      title: 'Live plan', stage: 'Review',
+      milestones: [{ label: 'Build', completedAt: scope.observedTimestamp }, { label: 'Review' }],
+    } },
+  ] as unknown as NormalizedEvent[];
+  const updated = applyEventsToSnapshot(base, events);
+  holder.state = { snapshot: updated };
+  const agent = updated.agents[0] ?? AGENT;
+  expect(agent.taskId).toBe('live-task');
+  const html = renderToStaticMarkup(<CurrentTaskCard agent={agent} />);
+  expect(html).toContain('Live plan');
+  expect(html).toContain('active');
+  expect(html).toContain('50%');
+  expect(html).toContain('Review');
+  expect(html).not.toContain('Old plan');
+
+  holder.state = { snapshot: updated, privacyMode: true };
+  const privateHtml = renderToStaticMarkup(<TaskTab agent={agent} />);
+  expect(privateHtml).toContain('50%');
+  expect(privateHtml).not.toMatch(/Live plan|>Review<|>Build</);
+  const taskUpdate = events[1] as NormalizedEvent;
+  expect(eventDetail(taskUpdate, true)).toBe('Hidden');
+  expect(eventMeta(taskUpdate, true)).toContainEqual({ label: 'Task', value: 'Hidden' });
+  expect(eventSummary(taskUpdate, new Map(), true)).toBe('Task updated: Hidden');
+
+  const completedAt = '2026-11-28T10:02:00.000Z';
+  const completed = applyEventsToSnapshot(updated, [
+    { ...scope, hostSequence: 3, type: 'task.completed', observedTimestamp: completedAt,
+      sourceTimestamp: '2026-11-28T10:01:00.000Z', payload: {} },
+    { ...scope, hostSequence: 4, type: 'task.started', observedTimestamp: '2026-11-28T10:03:00.000Z',
+      sourceTimestamp: '2026-11-28T10:00:00.000Z', payload: {} },
+  ] as unknown as NormalizedEvent[]);
+  expect(completed.tasks[0]).toMatchObject({ status: 'completed', completedAt });
 });
 
 const AGENT = {

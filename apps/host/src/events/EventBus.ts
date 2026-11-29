@@ -254,6 +254,17 @@ export class EventBus {
   /** Truncates oversized payloads instead of silently dropping a lifecycle observation. */
   private fit(event: AdapterEvent): AdapterEvent | null {
     if (byteLength(event) <= this.maxEventBytes) return event;
+    // Keep a complete milestone replacement atomic. Check its byte budget separately
+    // from the envelope so ordinary events retain the existing size limit.
+    if ((event.type === 'task.started' || event.type === 'task.updated' || event.type === 'task.completed')
+      && event.payload.milestones !== undefined) {
+      const { milestones, ...payload } = event.payload;
+      const bounded = Array.isArray(milestones) && milestones.length <= 50
+        && milestones.every((item) => typeof item?.label === 'string' && item.label.length <= 200);
+      if (bounded && byteLength(milestones) <= 36 * 1024
+        && byteLength({ ...event, payload }) <= this.maxEventBytes) return event;
+      return null;
+    }
     for (const limit of [512, 128, 32, 8]) {
       const candidate = truncateDeep(event, limit);
       const provenance = {

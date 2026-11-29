@@ -77,6 +77,7 @@ export function applyEventsToSnapshot(
         const model = event.payload.model ?? previous?.model;
         const provider = event.payload.provider ?? previous?.provider;
         const activity = event.payload.activity ?? previous?.activity;
+        const taskId = event.taskId ?? previous?.taskId;
         const next: AgentInstance = {
           id: event.agentId,
           workSessionId: event.workSessionId,
@@ -93,6 +94,7 @@ export function applyEventsToSnapshot(
           ...(model === undefined ? {} : { model }),
           ...(provider === undefined ? {} : { provider }),
           ...(activity === undefined ? {} : { activity }),
+          ...(taskId === undefined ? {} : { taskId }),
         };
         if (index >= 0) list[index] = next;
         else list.push(next);
@@ -109,12 +111,24 @@ export function applyEventsToSnapshot(
         const list = taskList();
         const index = list.findIndex((task) => task.id === event.taskId);
         const previous = index >= 0 ? list[index] : undefined;
+        if (previous?.completedAt && event.type !== 'task.updated') {
+          const observedOrder = Date.parse(event.observedTimestamp) - Date.parse(previous.completedAt);
+          const sourceOrder = event.sourceTimestamp && previous.completedSourceAt
+            ? Date.parse(event.sourceTimestamp) - Date.parse(previous.completedSourceAt) : undefined;
+          if (observedOrder < 0 || (sourceOrder ?? observedOrder) <= 0) break;
+        }
+        const stage = event.payload.stage ?? previous?.stage;
+        const milestones = event.payload.milestones ?? previous?.milestones;
+        const { stage: _stage, completedAt, completedSourceAt, ...retained } = previous ?? ({} as Partial<Task>);
+        const terminal = event.type === 'task.completed' || event.type === 'task.failed';
         const next: Task = {
+          ...retained,
           id: event.taskId,
           workSessionId: event.workSessionId,
           title: event.payload.title ?? previous?.title ?? 'Task',
           status: taskStatus(event.type, previous),
-          ...(event.payload.stage === undefined ? {} : { stage: event.payload.stage }),
+          ...(stage ? { stage } : {}),
+          ...(milestones === undefined ? {} : { milestones }),
           ...(event.payload.ownerAgentId === undefined ? {} : { ownerAgentId: event.payload.ownerAgentId }),
           ...(event.projectId === undefined ? {} : { projectId: event.projectId }),
           ...(event.worktreeId === undefined ? {} : { worktreeId: event.worktreeId }),
@@ -122,12 +136,23 @@ export function applyEventsToSnapshot(
           ...(event.payload.waitingForAgentId === undefined ? {} : { waitingForAgentId: event.payload.waitingForAgentId }),
           ...(event.payload.relationshipProvenance === undefined ? {} : { relationshipProvenance: event.payload.relationshipProvenance }),
           ...(event.type === 'task.blocked' && event.payload.reason !== undefined ? { blockingReason: event.payload.reason } : {}),
-          ...((event.type === 'task.started' || event.type === 'task.assigned') ? { startedAt: event.observedTimestamp } : {}),
-          ...((event.type === 'task.completed' || event.type === 'task.failed') ? { completedAt: event.observedTimestamp } : {}),
+          ...(event.type === 'task.assigned' ? { assignedAt: event.observedTimestamp } : {}),
+          ...(event.type === 'task.started' ? { startedAt: event.observedTimestamp } : {}),
+          ...(terminal
+            ? { completedAt: event.observedTimestamp }
+            : completedAt && event.type === 'task.updated' ? { completedAt } : {}),
+          ...(terminal && event.sourceTimestamp ? { completedSourceAt: event.sourceTimestamp }
+            : completedSourceAt && event.type === 'task.updated' ? { completedSourceAt } : {}),
         };
         if (index >= 0) list[index] = next;
         else list.push(next);
         if (list.length > MAX_TASKS) list.splice(0, list.length - MAX_TASKS);
+        if (event.agentId) {
+          const owners = agentList();
+          const ownerIndex = owners.findIndex((agent) => agent.id === event.agentId);
+          const owner = owners[ownerIndex];
+          if (owner && owner.taskId !== event.taskId) owners[ownerIndex] = { ...owner, taskId: event.taskId };
+        }
         break;
       }
       case 'alert.raised': {

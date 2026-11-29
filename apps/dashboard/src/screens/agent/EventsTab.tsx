@@ -39,7 +39,7 @@ function EventLines({ agentId, events, agents, privacyMode }: {
           privacyMode,
         );
         const category = eventCategory(event.type);
-        const detail = eventDetail(event);
+        const detail = eventDetail(event, privacyMode);
         return (
           <li key={event.eventId} className="dr-event-row">
             <span className="dr-event-time tabular">{formatClock24h(event.sourceTimestamp ?? event.observedTimestamp)}</span>

@@ -2,7 +2,7 @@ import { CheckCircle2, Circle, ListChecks } from 'lucide-react';
 import { useMemo } from 'react';
 import type { AgentInstance, Task } from '@aidash/contracts';
 import { useDashboard } from '../../store';
-import { maskAgentName } from '../../store/privacy';
+import { maskAgentName, maskTaskText } from '../../store/privacy';
 import { agentPseudonymIndex, buildPseudonymIndex } from '../../lib/pseudonyms';
 import { EmptyState, Panel, QualityBadge, Tag } from '../../components/ui';
 import { ageLabel, milestoneProgress } from './helpers';
@@ -52,6 +52,7 @@ function ProgressRing({ percent, label }: { percent: number; label: string }) {
 
 export function CurrentTaskCard({ agent }: { agent: AgentInstance }) {
   const tasks = useDashboard((state) => state.snapshot?.tasks ?? []);
+  const privacyMode = useDashboard((state) => state.privacyMode);
   const task = agentTask(agent, tasks);
 
   if (!task) {
@@ -77,12 +78,12 @@ export function CurrentTaskCard({ agent }: { agent: AgentInstance }) {
     >
       <div className="dr-task">
         <div className="dr-task-main">
-          <p className="dr-task-title">{task.title}</p>
+          <p className="dr-task-title">{maskTaskText(task.title, privacyMode)}</p>
           <div className="row xs muted">
-            {task.stage ? <span>Stage: {task.stage}</span> : null}
+            {task.stage ? <span>Stage: {maskTaskText(task.stage, privacyMode)}</span> : null}
             {task.assignedAt ? <span>Assigned {ageLabel(task.assignedAt)}</span> : null}
             {task.startedAt ? <span>Started {ageLabel(task.startedAt)}</span> : null}
-            {task.blockingReason && task.status === 'blocked' ? <span className="dr-task-blocked">Blocked: {task.blockingReason}</span> : null}
+            {task.blockingReason && task.status === 'blocked' ? <span className="dr-task-blocked">Blocked: {maskTaskText(task.blockingReason, privacyMode)}</span> : null}
           </div>
         </div>
         {progress ? (
@@ -107,7 +108,7 @@ export function CurrentTaskCard({ agent }: { agent: AgentInstance }) {
                 {milestone.completedAt !== undefined
                   ? <CheckCircle2 size={14} aria-hidden="true" />
                   : <Circle size={14} aria-hidden="true" />}
-                <span>{milestone.label}</span>
+                <span>{maskTaskText(milestone.label, privacyMode)}</span>
                 {milestone.completedAt !== undefined
                   ? <span className="xs faint">{ageLabel(milestone.completedAt)}</span>
                   : <span className="xs faint">Pending</span>}
@@ -167,7 +168,7 @@ export function TaskTab({ agent }: { agent: AgentInstance }) {
           </div>
           <div>
             <dt>Stage</dt>
-            <dd>{task.stage ?? '—'}</dd>
+            <dd>{task.stage ? maskTaskText(task.stage, privacyMode) : '—'}</dd>
           </div>
           <div>
             <dt>Owner</dt>
@@ -184,7 +185,7 @@ export function TaskTab({ agent }: { agent: AgentInstance }) {
           {task.blockingReason && task.status === 'blocked' ? (
             <div>
               <dt>Blocking reason</dt>
-              <dd>{task.blockingReason}</dd>
+              <dd>{maskTaskText(task.blockingReason, privacyMode)}</dd>
             </div>
           ) : null}
         </dl>
@@ -214,7 +215,7 @@ export function TaskTab({ agent }: { agent: AgentInstance }) {
             {dependencies.map((dependency) => (
               <li key={dependency.id}>
                 <Tag tone={TASK_TONE[dependency.status]}>{dependency.status}</Tag>
-                <span className="truncate">{dependency.title}</span>
+                <span className="truncate">{maskTaskText(dependency.title, privacyMode)}</span>
               </li>
             ))}
           </ul>

@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CAPABILITY_KEYS, SCHEMA_VERSION } from '@aidash/contracts';
 import type {
-  Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload,
+  Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload, AgentStatus,
   ConnectionOptions, ConversationMessage, ConversationPage, EventPayloads, EventType, Id, Quality,
   RuntimeSession, Severity, UsagePayload,
 } from '@aidash/contracts';
@@ -28,10 +29,16 @@ const DEFAULT_SCAN_LIMIT = 300;
 const MAX_TRACKED_IDS = 20_000;
 const PROJECT_REFRESH_MS = 60_000;
 const MAX_TOOL_NAME = 64;
+const MAX_EMBEDDED_TOOLS = 64;
+const EARLIEST_EPOCH_MS = Date.UTC(2000, 0, 1);
 
 interface ModelIdentity { model?: string; provider?: string }
 
 interface CursorState { v: 1; t: number; id: string }
+type LifecycleFields = Pick<OpenCodeSessionRow, 'timeBusy' | 'timeIdle' | 'timeSuspended' | 'idleOutcome'>;
+type UsageSource = 'unavailable' | 'provisional' | 'messages' | 'session';
+interface SessionUsageState { source: UsageSource; payload: UsagePayload; epoch: number }
+const TOKEN_FIELDS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'] as const;
 
 function iso(ms: number | null): string | undefined {
   if (ms === null || !Number.isFinite(ms) || ms <= 0 || ms > 8.64e15) return undefined;
@@ -102,6 +109,58 @@ function runtimeIdFor(connectionId: string, sessionId: string): string {
   return `${INTEGRATION_ID}:${connectionId}:runtime:${sessionId}`;
 }
 
+function sessionUsage(row: OpenCodeSessionRow, connectionId: string): UsagePayload {
+  return {
+    usageMode: 'cumulative',
+    usageKey: runtimeIdFor(connectionId, row.id),
+    inputTokens: row.inputTokens,
+    outputTokens: row.outputTokens,
+    cacheReadTokens: row.cacheReadTokens,
+    cacheWriteTokens: row.cacheWriteTokens,
+    reasoningTokens: row.reasoningTokens,
+    attribution: 'self',
+    ...parseModel(row.model),
+  };
+}
+
+function sessionStatus(row: LifecycleFields, previous?: LifecycleFields): AgentStatus | undefined {
+  const busy = row.timeBusy ?? 0;
+  const idle = row.timeIdle ?? 0;
+  const suspended = row.timeSuspended ?? 0;
+  // Epoch timestamps locate transitions directly. Durations are comparable only
+  // to the previous observation of the same field.
+  const timestamps = Math.max(busy, idle, suspended) >= EARLIEST_EPOCH_MS;
+  const resumed = busy > 0 && (busy !== previous?.timeBusy
+    || (idle === 0 && (previous?.timeIdle ?? 0) > 0)
+    || (suspended === 0 && (previous?.timeSuspended ?? 0) > 0));
+  const idleAdvanced = idle > (previous?.timeIdle ?? 0) || (idle > 0 && row.idleOutcome !== previous?.idleOutcome);
+  const suspendedAdvanced = suspended > (previous?.timeSuspended ?? 0);
+  if (timestamps ? suspended > Math.max(busy, idle)
+    : suspendedAdvanced && !resumed && !idleAdvanced) return 'blocked';
+  if (timestamps ? idle > busy
+    : idleAdvanced && ((!resumed && !suspendedAdvanced)
+      || (row.idleOutcome !== null && row.idleOutcome !== previous?.idleOutcome))) {
+    switch (row.idleOutcome) {
+      case 'succeeded': return 'completed';
+      case 'failed':
+      case 'error':
+      case 'errored': return 'failed';
+      default: return 'idle';
+    }
+  }
+  return (timestamps ? busy > 0 : resumed) ? 'active' : undefined;
+}
+
+function taskEventFor(status: AgentStatus): 'task.started' | 'task.updated' | 'task.completed' | 'task.blocked' | 'task.failed' {
+  switch (status) {
+    case 'failed': return 'task.failed';
+    case 'completed': return 'task.completed';
+    case 'idle': return 'task.updated';
+    case 'blocked': return 'task.blocked';
+    default: return 'task.started';
+  }
+}
+
 function projectIdFor(connectionId: string, projectId: string): string {
   return `${INTEGRATION_ID}:${connectionId}:project:${projectId}`;
 }
@@ -122,7 +181,9 @@ function toolOutcomeOf(status: 'started' | 'completed' | 'failed', error: unknow
   if (kind === 'permission.rejected') return 'denied';
   if (kind === 'aborted') return 'interrupted';
   const message = stringField(detail, 'message');
-  if (message && /cancel/i.test(message)) return 'cancelled';
+  if (kind === 'cancelled' || kind === 'canceled' || kind === 'cancel' || message === 'Web search cancelled') {
+    return 'cancelled';
+  }
   return 'error';
 }
 
@@ -151,10 +212,16 @@ export class OpenCodeAdapter implements Adapter {
 
   private boundaryMs = 0;
   private watermarkMs = 0;
+  private sessionCursor: CursorState = { v: 1, t: 0, id: '' };
+  private messageCursor: CursorState = { v: 1, t: 0, id: '' };
+  private partCursor: CursorState = { v: 1, t: 0, id: '' };
   private readonly projects = new Map<string, { worktree: string | null }>();
   private projectsLoadedAt = 0;
-  private readonly seenSessions = new Map<string, number>();
-  private readonly startedSessions = new Set<string>();
+  private readonly seenSessions = new Map<string, { at: number; signature: string }>();
+  private readonly sessionLifecycle = new Map<string, { status: AgentStatus; title: string; reported: boolean; taskStarted: boolean }>();
+  private readonly lifecycleFields = new Map<string, LifecycleFields>();
+  private readonly sessionUsages = new Map<string, SessionUsageState>();
+  private readonly messageLifecycle = new Map<string, CursorState>();
   private readonly seenUsage = new Map<string, number>();
   private readonly seenMetadata = new Map<string, number>();
   private readonly seenTools = new Map<string, 'started' | 'completed' | 'failed'>();
@@ -192,6 +259,9 @@ export class OpenCodeAdapter implements Adapter {
     this.connection = options;
     this.boundaryMs = parseTimestamp(options.boundary.startedAt) ?? Date.now();
     this.watermarkMs = this.boundaryMs;
+    this.sessionCursor = { v: 1, t: this.boundaryMs, id: '' };
+    this.messageCursor = this.sessionCursor;
+    this.partCursor = this.sessionCursor;
     this.health = { status: 'connecting', lastEventAt: null };
     this.capabilities = Object.fromEntries(CAPABILITY_KEYS.map((key) => [key, false])) as AdapterCapabilities;
 
@@ -230,7 +300,10 @@ export class OpenCodeAdapter implements Adapter {
     this.reader = null;
     this.listeners.clear();
     this.seenSessions.clear();
-    this.startedSessions.clear();
+    this.sessionLifecycle.clear();
+    this.lifecycleFields.clear();
+    this.sessionUsages.clear();
+    this.messageLifecycle.clear();
     this.seenUsage.clear();
     this.seenMetadata.clear();
     this.seenTools.clear();
@@ -259,14 +332,13 @@ export class OpenCodeAdapter implements Adapter {
     const floor = Math.max(this.boundaryMs, cursor?.t ?? this.boundaryMs);
     this.refreshProjects(reader);
 
-    const messages = reader.listMessages(floor, bounded)
-      .filter((row) => this.isAfterCursor(row, cursor) && row.timeUpdated >= this.boundaryMs);
+    const messages = reader.listMessages(floor, bounded, cursor?.t === floor ? cursor.id : '');
     const parts = reader.listParts(floor, bounded)
       .filter((row) => row.timeUpdated >= this.boundaryMs);
     const events: AdapterEvent[] = [];
     const collect = (event: AdapterEvent): void => { events.push(event); };
 
-    for (const row of messages) this.processMessage(row, connection, collect);
+    for (const row of messages) this.processMessage(row, reader, connection, collect);
     this.processLegacyParts(parts, connection, collect);
 
     const last = messages.at(-1);
@@ -308,17 +380,10 @@ export class OpenCodeAdapter implements Adapter {
     if (!sessionId) return null;
     const row = reader.sessionById(sessionId);
     if (!row) return null;
-    const identity = parseModel(row.model);
-    return {
-      usageMode: 'cumulative',
-      inputTokens: row.inputTokens,
-      outputTokens: row.outputTokens,
-      cacheReadTokens: row.cacheReadTokens,
-      cacheWriteTokens: row.cacheWriteTokens,
-      reasoningTokens: row.reasoningTokens,
-      attribution: 'unknown',
-      ...identity,
-    };
+    const usage = sessionUsage(row, connection.connectionId);
+    const previous = this.sessionUsages.get(sessionId);
+    return previous?.source === 'messages' && TOKEN_FIELDS.every((field) => !usage[field])
+      ? previous.payload : usage;
   }
 
   async getMessageHistory(runtimeSessionId: Id, cursor: string | null, limit: number): Promise<ConversationPage> {
@@ -385,7 +450,7 @@ export class OpenCodeAdapter implements Adapter {
     while (!this.abort.signal.aborted) {
       let produced = 0;
       try {
-        produced = this.scanOnce(reader, connection);
+        produced = await this.scanOnce(reader, connection);
         if (produced > 0) {
           this.health = { status: 'healthy', lastEventAt: this.health.lastEventAt };
           interval = this.activePollMs;
@@ -404,25 +469,50 @@ export class OpenCodeAdapter implements Adapter {
     }
   }
 
-  private scanOnce(reader: OpenCodeReader, connection: ConnectionOptions): number {
+  private async scanOnce(reader: OpenCodeReader, connection: ConnectionOptions): Promise<number> {
     this.refreshProjects(reader);
     const floor = Math.max(this.boundaryMs, this.watermarkMs - this.overlapMs);
-    const sessions = reader.listSessions(floor, this.scanLimit)
-      .filter((row) => row.timeUpdated >= this.boundaryMs);
-    const messages = reader.listMessages(floor, this.scanLimit)
-      .filter((row) => row.timeUpdated >= this.boundaryMs);
-    const parts = reader.listParts(floor, this.scanLimit)
-      .filter((row) => row.timeUpdated >= this.boundaryMs);
+    // Advance session rows independently of messages, even when the overlap is full.
+    const cursor = this.sessionCursor;
+    const sessions = reader.listSessionUpdates(cursor.t, cursor.id, this.scanLimit);
+    const lastSession = sessions.at(-1);
+    const recentSessions = reader.listRecentSessionUpdates(Math.max(this.boundaryMs, cursor.t - this.overlapMs), this.scanLimit);
+    const messageCursor = this.messageCursor;
+    const messages = reader.listMessages(messageCursor.t, this.scanLimit, messageCursor.id);
+    const lastMessage = messages.at(-1);
+    const overlappingMessages = reader.listMessages(floor, this.scanLimit);
+    const partCursor = this.partCursor;
+    const parts = reader.listParts(partCursor.t, this.scanLimit, partCursor.id);
+    const lastPart = parts.at(-1);
+    const overlappingParts = reader.listParts(floor, this.scanLimit);
 
     let produced = 0;
     const emit = (event: AdapterEvent): void => { produced += this.deliver(event); };
-    for (const row of sessions) this.processSession(row, connection, emit);
-    for (const row of messages) this.processMessage(row, connection, emit);
-    this.processLegacyParts(parts, connection, emit);
+    for (const row of [...sessions, ...recentSessions]) {
+      if (this.abort.signal.aborted) return produced;
+      this.processSession(row, reader.schema === 'v2', connection, emit);
+      // Let the host drain its bounded event queue during large scans.
+      await Promise.resolve();
+    }
+    if (lastSession) this.sessionCursor = { v: 1, t: lastSession.timeUpdated, id: lastSession.id };
+    for (const row of [...messages, ...overlappingMessages]) {
+      if (this.abort.signal.aborted) return produced;
+      this.processMessage(row, reader, connection, emit);
+      await Promise.resolve();
+    }
+    if (lastMessage) this.messageCursor = { v: 1, t: lastMessage.timeUpdated, id: lastMessage.id };
+    for (const part of [...parts, ...overlappingParts]) {
+      if (this.abort.signal.aborted) return produced;
+      this.processLegacyParts([part], connection, emit);
+      await Promise.resolve();
+    }
+    if (lastPart) this.partCursor = { v: 1, t: lastPart.timeUpdated, id: lastPart.id };
 
     for (const row of sessions) this.advanceWatermark(row.timeUpdated);
     for (const row of messages) this.advanceWatermark(row.timeUpdated);
+    for (const row of overlappingMessages) this.advanceWatermark(row.timeUpdated);
     for (const row of parts) this.advanceWatermark(row.timeUpdated);
+    for (const row of overlappingParts) this.advanceWatermark(row.timeUpdated);
     return produced;
   }
 
@@ -430,45 +520,129 @@ export class OpenCodeAdapter implements Adapter {
     if (value > this.watermarkMs) this.watermarkMs = value;
   }
 
-  private processSession(row: OpenCodeSessionRow, connection: ConnectionOptions, emit: (event: AdapterEvent) => void): void {
-    const previous = this.seenSessions.get(row.id);
-    if (previous !== undefined && previous >= row.timeUpdated) return;
-    remember(this.seenSessions, row.id, row.timeUpdated);
+  private processSession(row: OpenCodeSessionRow, usesSessionUsage: boolean, connection: ConnectionOptions, emit: (event: AdapterEvent) => void): void {
+    const { timeBusy, timeIdle, timeSuspended, idleOutcome } = row;
+    const fields = { timeBusy, timeIdle, timeSuspended, idleOutcome };
+    const signature = createHash('sha256').update(JSON.stringify(row)).digest('hex');
+    const seen = this.seenSessions.get(row.id);
+    if (seen && (seen.at > row.timeUpdated || seen.signature === signature)) return;
+    remember(this.seenSessions, row.id, { at: row.timeUpdated, signature });
+    const next = sessionStatus(fields, this.lifecycleFields.get(row.id));
+    remember(this.lifecycleFields, row.id, fields);
+    const previous = this.sessionLifecycle.get(row.id);
+    const status = next ?? previous?.status ?? 'active';
+    const reported = next === undefined ? previous?.reported ?? false
+      : Math.max(timeBusy ?? 0, timeIdle ?? 0, timeSuspended ?? 0) >= EARLIEST_EPOCH_MS;
+    this.emitSessionLifecycle(row, status, reported, row.timeUpdated, connection, emit);
 
-    const started = !this.startedSessions.has(row.id);
-    if (started) this.startedSessions.add(row.id);
+    if (usesSessionUsage) this.observeSessionUsage(row, connection, emit);
+  }
+
+  private observeSessionUsage(row: OpenCodeSessionRow, connection: ConnectionOptions, emit: (event: AdapterEvent) => void): void {
+    const usage = sessionUsage(row, connection.connectionId);
+    const previous = this.sessionUsages.get(row.id);
+    const measured = TOKEN_FIELDS.some((field) => usage[field] !== null);
+    const positive = TOKEN_FIELDS.some((field) => (usage[field] ?? 0) > 0);
+    if (previous?.source === 'messages' && !positive) return;
+    const source = !measured ? 'unavailable' : positive || previous?.source === 'session' ? 'session' : 'provisional';
+    this.emitSessionUsage(row.id, usage, source, row.timeUpdated, connection, emit);
+  }
+
+  private emitSessionUsage(
+    sessionId: string, usage: UsagePayload, source: UsageSource, at: number, connection: ConnectionOptions,
+    emit: (event: AdapterEvent) => void,
+  ): void {
+    const previous = this.sessionUsages.get(sessionId);
+    const counters = TOKEN_FIELDS.map((field) => usage[field]);
+    if (previous?.source === source && TOKEN_FIELDS.every((field) => usage[field] === previous.payload[field])) return;
+    const previousTotal = TOKEN_FIELDS.reduce((total, field) => total + (previous?.payload[field] ?? 0), 0);
+    const total = counters.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+    const reset = previous && (previous.source !== source || total <= previousTotal
+      || TOKEN_FIELDS.some((field) => (usage[field] ?? -1) < (previous.payload[field] ?? -1)));
+    const epoch = (previous?.epoch ?? 0) + (reset ? 1 : 0);
+    const payload: UsagePayload = {
+      ...usage, usageMode: 'cumulative', usageKey: runtimeIdFor(connection.connectionId, sessionId), counterEpoch: String(epoch),
+    };
+    remember(this.sessionUsages, sessionId, { payload, source, epoch });
+    emit(this.buildEvent('metric.usage', sessionId, payload, connection, {
+      eventId: `${payload.usageKey}:metric.usage:${epoch}:${counters.join(':')}`,
+      sourceTimestamp: at,
+      quality: source === 'unavailable' ? 'unavailable' : source === 'messages' ? 'derived' : 'exact',
+      severity: 'info',
+    }));
+  }
+
+  private emitSessionLifecycle(
+    row: OpenCodeSessionRow, status: AgentStatus, reported: boolean, at: number, connection: ConnectionOptions,
+    emit: (event: AdapterEvent) => void,
+  ): void {
+    const previous = this.sessionLifecycle.get(row.id);
+    const started = previous === undefined;
     const identity = parseModel(row.model);
     const project = row.projectId ? this.projects.get(row.projectId) : null;
     const directory = row.directory ?? project?.worktree ?? null;
-    const name = boundedText(connection.captureContent ? row.title : null, 120)
-      ?? `OpenCode ${row.id.slice(0, 8)}`;
+    const sessionTitle = boundedText(connection.captureContent ? row.title : null, 200);
+    const displayName = sessionTitle ? `OpenCode · ${sessionTitle}` : `OpenCode ${row.id}`;
+    const name = displayName.length > 60 ? `${displayName.slice(0, 59)}…` : displayName;
+    const title = sessionTitle ?? name;
     const role = boundedText(row.agent, 64);
 
     const payload: EventPayloads['agent.started'] = {
-      status: 'active',
-      statusProvenance: {
-        quality: 'derived',
-        method: 'inferred',
-        note: 'Session row was updated; OpenCode exposes no explicit lifecycle state here',
-      },
+      status,
+      statusProvenance: reported
+        ? { quality: 'exact', method: 'reported' }
+        : { quality: 'derived', method: 'inferred', note: 'OpenCode session activity' },
       name,
       ...(role ? { role } : {}),
       ...identity,
     };
-    emit(this.buildEvent(started ? 'agent.started' : 'agent.status', row.id, payload, connection, {
-      eventId: `${agentIdFor(connection.connectionId, row.id)}:${started ? 'agent.started' : 'agent.status'}:${row.timeUpdated}`,
-      sourceTimestamp: row.timeUpdated,
-      quality: 'derived',
-      severity: 'info',
+    const ownerAgentId = agentIdFor(connection.connectionId, row.id);
+    const taskId = `${INTEGRATION_ID}:${connection.connectionId}:task:${row.id}`;
+    const scope = {
+      sourceTimestamp: at,
+      quality: reported ? 'exact' as const : 'derived' as const,
+      severity: 'info' as const,
       ...(row.parentId ? { parentAgentId: agentIdFor(connection.connectionId, row.parentId) } : {}),
       ...(row.projectId ? { projectId: projectIdFor(connection.connectionId, row.projectId) } : {}),
       ...(directory ? { worktreeId: worktreeIdFor(directory) } : {}),
+    };
+    const agentEvent = started ? 'agent.started' : 'agent.status';
+    const revision = createHash('sha256').update(JSON.stringify([status, title, role, identity])).digest('hex').slice(0, 16);
+    emit(this.buildEvent(agentEvent, row.id, payload, connection, {
+      ...scope, eventId: `${ownerAgentId}:${agentEvent}:${at}:${revision}`,
     }));
+    const taskPayload = { title, ownerAgentId };
+    if (started) {
+      emit(this.buildEvent('task.assigned', row.id, taskPayload, connection, {
+        ...scope, taskId, eventId: `${taskId}:assigned`,
+      }));
+    }
+    const stateChanged = previous?.status !== status;
+    const resumeExisting = previous?.status === 'idle' && previous.taskStarted && status === 'active';
+    const taskEvent = stateChanged && !resumeExisting ? taskEventFor(status) : 'task.updated';
+    if (stateChanged || title !== previous?.title) {
+      emit(this.buildEvent(taskEvent, row.id, taskPayload, connection, {
+        ...scope, taskId, eventId: `${taskId}:${taskEvent}:${at}:${revision}`,
+      }));
+    }
+    const taskStarted = taskEvent === 'task.started' || (taskEvent === 'task.updated' && (previous?.taskStarted ?? false));
+    remember(this.sessionLifecycle, row.id, { status, title, reported, taskStarted });
   }
 
-  private processMessage(row: OpenCodeMessageRow, connection: ConnectionOptions, emit: (event: AdapterEvent) => void): void {
+  private processMessage(row: OpenCodeMessageRow, reader: OpenCodeReader, connection: ConnectionOptions, emit: (event: AdapterEvent) => void): void {
     const kind = this.messageKind(row);
     const data = row.data;
+    const idle = row.type === 'idle' || data?.type === 'idle' || data?.role === 'idle';
+    if ((idle || kind === 'prompt') && this.isAfterCursor(row, this.messageLifecycle.get(row.sessionId) ?? null)) {
+      remember(this.messageLifecycle, row.sessionId, { v: 1, t: row.timeUpdated, id: row.id });
+      const status = !idle ? 'active' : reader.schema === 'legacy' ? 'completed' : 'idle';
+      if (status !== this.sessionLifecycle.get(row.sessionId)?.status) {
+        const session = reader.sessionById(row.sessionId);
+        if (session && !session.timeBusy && !session.timeIdle && !session.timeSuspended) {
+          this.emitSessionLifecycle(session, status, false, row.timeUpdated, connection, emit);
+        }
+      }
+    }
     if (!data) return;
 
     if (kind === 'response') {
@@ -477,7 +651,6 @@ export class OpenCodeAdapter implements Adapter {
       const completedAt = integerField(time, 'completed')
         ?? (typeof data.finish === 'string' ? row.timeUpdated : null);
       if (tokens && completedAt !== null && !this.seenUsage.has(row.id)) {
-        remember(this.seenUsage, row.id, row.timeUpdated);
         const cache = record(tokens.cache);
         const model = stringField(data, 'modelID') ?? stringField(record(data.model), 'id');
         const provider = stringField(data, 'providerID') ?? stringField(record(data.model), 'providerID');
@@ -497,17 +670,39 @@ export class OpenCodeAdapter implements Adapter {
           cacheReadTokens,
           cacheWriteTokens,
           reasoningTokens,
-          usageKey: `${connection.connectionId}:${row.id}`,
           attribution: 'self',
           ...(model ? { model } : {}),
           ...(provider ? { provider } : {}),
         };
-        emit(this.buildEvent('metric.usage', row.sessionId, usage, connection, {
-          eventId: `${agentIdFor(connection.connectionId, row.sessionId)}:metric.usage:${row.id}`,
-          sourceTimestamp: completedAt,
-          quality: counted ? 'exact' : 'unavailable',
-          severity: 'info',
-        }));
+        if (reader.schema === 'v2') {
+          let previous = this.sessionUsages.get(row.sessionId);
+          if (!previous) {
+            const session = reader.sessionById(row.sessionId);
+            if (session) this.observeSessionUsage(session, connection, emit);
+            previous = this.sessionUsages.get(row.sessionId);
+          }
+          if (previous?.source !== 'session' && TOKEN_FIELDS.some((field) => (usage[field] ?? 0) > 0)) {
+            remember(this.seenUsage, row.id, row.timeUpdated);
+            const total = { ...usage };
+            if (previous?.source === 'messages') {
+              for (const field of TOKEN_FIELDS) {
+                const prior = previous.payload[field];
+                const delta = usage[field];
+                total[field] = prior === null && delta === null ? null : (prior ?? 0) + (delta ?? 0);
+              }
+            }
+            this.emitSessionUsage(row.sessionId, total, 'messages', row.timeUpdated, connection, emit);
+          }
+        } else {
+          remember(this.seenUsage, row.id, row.timeUpdated);
+          emit(this.buildEvent('metric.usage', row.sessionId, usage, connection, {
+            eventId: `${agentIdFor(connection.connectionId, row.sessionId)}:metric.usage:${row.id}`,
+            correlationId: row.id,
+            sourceTimestamp: completedAt,
+            quality: counted ? 'exact' : 'unavailable',
+            severity: 'info',
+          }));
+        }
       }
       if (completedAt !== null && !this.seenMetadata.has(row.id)) {
         remember(this.seenMetadata, row.id, row.timeUpdated);
@@ -562,9 +757,9 @@ export class OpenCodeAdapter implements Adapter {
     const content = row.data?.content;
     if (!Array.isArray(content)) return [];
     const parts: ToolPartView[] = [];
-    content.forEach((value, index) => {
+    for (const [index, value] of content.entries()) {
       const part = record(value);
-      if (!part || part.type !== 'tool') return;
+      if (!part || part.type !== 'tool') continue;
       const state = record(part.state);
       const status = toolStatusOf(state?.status);
       parts.push({
@@ -574,7 +769,8 @@ export class OpenCodeAdapter implements Adapter {
         status,
         outcome: toolOutcomeOf(status, state?.error),
       });
-    });
+      if (parts.length >= MAX_EMBEDDED_TOOLS) break;
+    }
     return parts;
   }
 
@@ -617,6 +813,8 @@ export class OpenCodeAdapter implements Adapter {
       parentAgentId?: string;
       projectId?: string;
       worktreeId?: string;
+      taskId?: string;
+      correlationId?: string;
     },
   ): AdapterEvent {
     const timestamp = details.sourceTimestamp === undefined ? undefined : iso(details.sourceTimestamp);
@@ -636,6 +834,8 @@ export class OpenCodeAdapter implements Adapter {
       ...(details.parentAgentId ? { parentAgentId: details.parentAgentId } : {}),
       ...(details.projectId ? { projectId: details.projectId } : {}),
       ...(details.worktreeId ? { worktreeId: details.worktreeId } : {}),
+      ...(details.taskId ? { taskId: details.taskId } : {}),
+      ...(details.correlationId ? { correlationId: details.correlationId } : {}),
       type,
       payload,
       ...(timestamp ? { sourceTimestamp: timestamp } : {}),

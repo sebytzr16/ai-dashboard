@@ -32,7 +32,7 @@ export function EventRow({ row, selected, privacyMode, onSelect }: EventRowProps
     ? maskAgentName(row.agentName ?? 'Agent', row.agentIndex ?? 0, privacyMode)
     : 'System';
   const title = eventTitle(event, agentName);
-  const detail = eventDetail(event);
+  const detail = eventDetail(event, privacyMode);
   const dot = eventDotTone(event);
   const alert = isAlertRow(event);
   const statusLabel = STATUS_LABEL[dot];
@@ -75,7 +75,7 @@ export function EventRow({ row, selected, privacyMode, onSelect }: EventRowProps
       {selected ? (
         <div className="tl-inline-meta">
           <dl className="tl-meta-grid">
-            {eventMeta(event).map((item) => (
+            {eventMeta(event, privacyMode).map((item) => (
               <div key={item.label} className="tl-meta-item">
                 <dt>{item.label}</dt>
                 <dd>{item.value}</dd>

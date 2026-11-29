@@ -36,6 +36,8 @@ export interface AgentPayload {
 export interface TaskPayload {
   title?: string;
   stage?: string;
+  /** Full replacement list. Labels are content-bearing tool input and must be masked in privacy mode. */
+  milestones?: readonly { label: string; completedAt?: Timestamp }[];
   ownerAgentId?: Id;
   dependsOnTaskIds?: readonly Id[];
   waitingForAgentId?: Id;

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import { homedir } from 'node:os';
@@ -16,7 +17,8 @@ import { PathDeniedError, PathGuard } from '../shared/pathGuard.js';
 import { createRootGuard, type PassiveAdapterOptions } from '../shared/passiveOptions.js';
 import { PollScheduler } from '../shared/pollScheduler.js';
 import {
-  SUPPORTED_CLAUDE_VERSIONS, parseClaudeLine, sessionIdFromPath, textFromBlocks, type ClaudeLine,
+  SUPPORTED_CLAUDE_VERSIONS, parseClaudeLine, sessionIdFromPath, textFromBlocks, type ClaudeLine, type ClaudePlanItem,
+  type ClaudePlanUpdate,
 } from './parse.js';
 
 const MAX_PROJECT_DIRS = 200;
@@ -40,6 +42,13 @@ interface SessionState {
   startedAt: Timestamp | null;
   lastObservedAt: Timestamp | null;
   inferred: boolean;
+  taskTitle: string | null;
+  taskSuffix: string;
+  taskStatus: 'active' | 'completed' | null;
+  plan: Array<ClaudePlanItem & { completedAt?: Timestamp }>;
+  planTruncated: boolean;
+  transcript: { generation: number; timestamp: Timestamp };
+  titleCursor?: { generation: number; lineNumber: number; timestamp: Timestamp };
 }
 
 interface ToolState {
@@ -49,6 +58,15 @@ interface ToolState {
 
 function isMissingFile(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT';
+}
+
+function nameForTitle(title: string): string {
+  return `Claude Code · ${title.length > 60 ? `${title.slice(0, 59)}…` : title}`;
+}
+
+function agentKeyFor(sessionId: string, path: ReturnType<typeof sessionIdFromPath>, line: ClaudeLine): string {
+  if (path.subagent) return `${sessionId}:sub:${path.agentKey}`;
+  return line.isSidechain ? `${sessionId}:side:${line.agentId ?? 'sidechain'}` : sessionId;
 }
 
 /**
@@ -78,7 +96,8 @@ export class ClaudeCodeAdapter implements Adapter {
   private readonly chunkBytes: number;
   private readonly maxTailers: number;
   private readonly guard: PathGuard;
-  private readonly tailers = new Map<string, IncrementalJsonlTailer>();
+  private readonly tailers = new Map<string, { tailer: IncrementalJsonlTailer; generation: number }>();
+  private transcriptGeneration = 0;
   private readonly sessions = new Map<Id, SessionState>();
   private readonly toolState = new Map<string, ToolState>();
   private readonly usageTotals = new Map<Id, UsageTotals>();
@@ -86,6 +105,7 @@ export class ClaudeCodeAdapter implements Adapter {
   private readonly seenEvents = new BoundedIdSet(20_000);
   private readonly seenUsage = new BoundedIdSet(20_000);
   private readonly seenContent = new BoundedIdSet(5000);
+  private readonly seenPlans = new BoundedIdSet(20_000);
   private connection: ConnectionOptions | null = null;
   private health: AdapterHealthPayload = { status: 'disconnected', lastEventAt: null };
   private sourceVersion: string | null = null;
@@ -140,6 +160,7 @@ export class ClaudeCodeAdapter implements Adapter {
     this.seenEvents.clear();
     this.seenUsage.clear();
     this.seenContent.clear();
+    this.seenPlans.clear();
     this.sourceVersion = null;
     this.boundaryMs = Number.NaN;
     this.health = { status: 'disconnected', lastEventAt: null };
@@ -177,11 +198,13 @@ export class ClaudeCodeAdapter implements Adapter {
     return scheduler.start(async () => {
       const events = await this.collect();
       for (const event of events) {
+        if (connection.signal.aborted) break;
         try {
           onEvent(event);
         } catch {
           // A consumer failure must never break tailing or the coding tool.
         }
+        await Promise.resolve();
       }
       return events.length > 0 ? 'changed' : 'unchanged';
     }, connection.signal);
@@ -236,11 +259,11 @@ export class ClaudeCodeAdapter implements Adapter {
         this.lastDiscoveryAt = now;
         await this.discover(false, events);
       }
-      for (const [filePath, tailer] of [...this.tailers]) {
+      for (const [filePath, transcript] of [...this.tailers]) {
         if (connection.signal.aborted) break;
         let result: JsonlPollResult;
         try {
-          result = await tailer.poll();
+          result = await transcript.tailer.poll();
         } catch (error) {
           if (isMissingFile(error)) {
             this.tailers.delete(filePath);
@@ -249,6 +272,7 @@ export class ClaudeCodeAdapter implements Adapter {
           this.noteReadFailure(error, events);
           continue;
         }
+        if (result.rotated || result.truncated) transcript.generation = ++this.transcriptGeneration;
         for (const record of result.records) {
           if (connection.signal.aborted) break;
           const line = parseClaudeLine(record.value);
@@ -256,7 +280,7 @@ export class ClaudeCodeAdapter implements Adapter {
             this.invalidLines++;
             continue;
           }
-          this.handleLine(filePath, line, events);
+          this.handleLine(filePath, transcript.generation, record.lineNumber, line, events);
         }
       }
     } catch (error) {
@@ -277,7 +301,7 @@ export class ClaudeCodeAdapter implements Adapter {
       const tailer = new IncrementalJsonlTailer(filePath, this.guard, this.chunkBytes);
       try {
         await tailer.seed(seedAtEnd);
-        this.tailers.set(filePath, tailer);
+        this.tailers.set(filePath, { tailer, generation: ++this.transcriptGeneration });
       } catch (error) {
         this.noteReadFailure(error, events);
       }
@@ -337,21 +361,66 @@ export class ClaudeCodeAdapter implements Adapter {
     }
   }
 
-  private handleLine(filePath: string, line: ClaudeLine, events: AdapterEvent[]): void {
+  private handleLine(filePath: string, generation: number, lineNumber: number, line: ClaudeLine, events: AdapterEvent[]): void {
     const connection = this.connection;
     if (!connection) return;
     if (line.version) this.sourceVersion = line.version;
+    const pathInfo = sessionIdFromPath(filePath);
+    const sessionId = pathInfo.parentSessionId ?? line.sessionId ?? pathInfo.sessionId;
+    if (line.customTitle) {
+      const runtimeId = `${this.id}:${connection.connectionId}:${agentKeyFor(sessionId, pathInfo, line)}`;
+      const state = this.sessions.get(runtimeId);
+      const timestamp = line.timestamp ?? state?.transcript.timestamp;
+      if (!state || state.transcript.generation !== generation || !timestamp
+        || !this.withinBoundary(timestamp) || (state.lastObservedAt && timestamp < state.lastObservedAt)) {
+        this.outOfBoundaryLines++;
+        return;
+      }
+      const cursor = state.titleCursor;
+      if (cursor && (cursor.generation === generation
+        ? lineNumber <= cursor.lineNumber || timestamp < cursor.timestamp
+        : timestamp <= cursor.timestamp)) return;
+      state.titleCursor = { generation, lineNumber, timestamp };
+      if (state.taskTitle === line.customTitle) return;
+      const key = `title:${generation}:${lineNumber}`;
+      if (state.taskStatus === 'completed') {
+        state.plan = [];
+        state.planTruncated = false;
+        state.taskStatus = null;
+        state.taskSuffix = `:${createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
+      }
+      state.taskTitle = line.customTitle;
+      if (connection.captureContent) {
+        const name = nameForTitle(line.customTitle);
+        if (name !== state.name) {
+          state.name = name;
+          this.push(events, 'agent.status', {
+            status: 'active', statusProvenance: DERIVED_PROVENANCE, name,
+          }, {
+            ...this.taskEventScope(state, timestamp),
+            eventId: `agent:${state.agentId}:${key}`,
+          }, this.eventContext(sessionId));
+        }
+      }
+      this.reportTask(state, timestamp, key, events);
+      return;
+    }
     const timestamp = line.timestamp;
     if (!timestamp || !this.withinBoundary(timestamp)) {
       this.outOfBoundaryLines++;
       return;
     }
 
-    const pathInfo = sessionIdFromPath(filePath);
-    const sessionId = line.sessionId ?? pathInfo.sessionId;
-    const state = this.ensureSession(sessionId, pathInfo, line, timestamp, events);
-
+    const state = this.ensureSession(sessionId, pathInfo, line, timestamp, generation, events);
     if (line.type === 'assistant' || line.role === 'assistant') {
+      for (const [index, block] of line.blocks.entries()) {
+        const update = block.plan;
+        if (!update) continue;
+        const key = this.taskRecordKey(`plan:${block.id ?? line.uuid ?? line.messageId ?? lineNumber}:${index}`, update);
+        if (this.seenPlans.add(`${state.agentId}:${key}`) && this.applyPlan(state, update, timestamp)) {
+          this.reportTask(state, timestamp, `plan:${generation}:${lineNumber}:${index}`, events);
+        }
+      }
       this.handleAssistant(state, sessionId, line, timestamp, events);
     } else if (line.type === 'user' || line.role === 'user') {
       this.handleUser(state, sessionId, line, timestamp, events);
@@ -363,17 +432,14 @@ export class ClaudeCodeAdapter implements Adapter {
     pathInfo: ReturnType<typeof sessionIdFromPath>,
     line: ClaudeLine,
     timestamp: Timestamp,
+    generation: number,
     events: AdapterEvent[],
   ): SessionState {
     const connection = this.connection;
     if (!connection) throw new Error('not connected');
     const context = this.eventContext(sessionId);
 
-    const agentKey = pathInfo.subagent
-      ? `${sessionId}:sub:${pathInfo.agentKey}`
-      : line.isSidechain
-        ? `${sessionId}:side:${line.agentId ?? 'sidechain'}`
-        : sessionId;
+    const agentKey = agentKeyFor(sessionId, pathInfo, line);
     const runtimeSessionId = `${this.id}:${connection.connectionId}:${agentKey}`;
     const parentAgentId = pathInfo.subagent || line.isSidechain
       ? `${this.id}:${connection.connectionId}:${sessionId}`
@@ -387,18 +453,25 @@ export class ClaudeCodeAdapter implements Adapter {
         if (oldest !== undefined) this.sessions.delete(oldest);
       }
       const projectId = projectIdFor(this.id, line.cwd);
+      const baseName = pathInfo.subagent ? 'Claude Code subagent' : inferred ? 'Claude Code sidechain' : 'Claude Code';
       state = {
         runtimeSessionId,
         sourceSessionId: sessionId,
         agentId: runtimeSessionId,
         parentAgentId,
         ...(projectId ? { projectId } : {}),
-        name: pathInfo.subagent ? 'Claude Code subagent' : inferred ? 'Claude Code sidechain' : 'Claude Code',
+        name: connection.captureContent ? baseName : `${baseName} ${agentKey.slice(-12)}`,
         model: line.model,
         announcedModel: null,
         startedAt: timestamp,
         lastObservedAt: timestamp,
         inferred,
+        taskTitle: null,
+        taskSuffix: '',
+        taskStatus: null,
+        plan: [],
+        planTruncated: false,
+        transcript: { generation, timestamp },
       };
       this.sessions.set(runtimeSessionId, state);
       this.push(events, 'agent.started', {
@@ -416,7 +489,10 @@ export class ClaudeCodeAdapter implements Adapter {
       }, context);
     }
 
-    state.lastObservedAt = timestamp;
+    if (!state.lastObservedAt || timestamp > state.lastObservedAt) state.lastObservedAt = timestamp;
+    if (state.transcript.generation !== generation || timestamp > state.transcript.timestamp) {
+      state.transcript = { generation, timestamp };
+    }
     if (state.startedAt === null || Date.parse(timestamp) < Date.parse(state.startedAt)) state.startedAt = timestamp;
     if (line.model && line.model !== state.model) state.model = line.model;
     if (line.cwd && !state.projectId) {
@@ -440,6 +516,79 @@ export class ClaudeCodeAdapter implements Adapter {
       }, context);
     }
     return state;
+  }
+
+  private taskRecordKey(recordId: string, metadata: unknown): string {
+    const digest = createHash('sha256').update(JSON.stringify(metadata)).digest('hex').slice(0, 16);
+    return `${recordId}:${digest}`;
+  }
+
+  private applyPlan(state: SessionState, update: ClaudePlanUpdate, timestamp: Timestamp): boolean {
+    const items = (update.items ?? state.plan).map(({ label, status }) => ({ label, status }));
+    if (update.items === null) {
+      if (update.advance) {
+        const current = items.findIndex((item) => item.status === 'in_progress');
+        const active = items[current];
+        if (active) active.status = 'completed';
+        const next = items.find((item, index) => index > current && item.label && item.status === 'pending');
+        if (next) next.status = 'in_progress';
+      }
+      for (const index of update.done) {
+        const item = items[index - 1];
+        if (item) item.status = 'completed';
+      }
+      const start = update.start === null ? undefined : items[update.start - 1];
+      if (start) {
+        for (const item of items) if (item.status === 'in_progress') item.status = 'pending';
+        start.status = 'in_progress';
+      }
+    }
+
+    const truncated = update.items === null ? state.planTruncated : update.truncated;
+    const changed = truncated !== state.planTruncated || items.length !== state.plan.length || items.some((item, index) =>
+      item.label !== state.plan[index]?.label || item.status !== state.plan[index]?.status,
+    );
+    if (!changed) return false;
+    state.planTruncated = truncated;
+    state.plan = items.map((item, index) => {
+      if (item.status !== 'completed') return item;
+      const previous = state.plan[index];
+      const completedAt = (previous?.label === item.label ? previous.completedAt : undefined) ?? timestamp;
+      return { ...item, completedAt };
+    });
+    return true;
+  }
+
+  private taskEventScope(state: SessionState, timestamp: Timestamp) {
+    return {
+      sourceTimestamp: timestamp,
+      projectId: state.projectId,
+      runtimeSessionId: state.runtimeSessionId,
+      agentId: state.agentId,
+      parentAgentId: state.parentAgentId ?? undefined,
+    };
+  }
+
+  private reportTask(state: SessionState, timestamp: Timestamp, key: string, events: AdapterEvent[]): void {
+    if (!state.taskTitle) return;
+    const captureContent = this.connection?.captureContent === true;
+    const taskId = `task:${state.runtimeSessionId}${state.taskSuffix}`;
+    const context = this.eventContext(state.sourceSessionId);
+    const scope = { ...this.taskEventScope(state, timestamp), taskId };
+    const title = { title: captureContent ? state.taskTitle : 'Task', ownerAgentId: state.agentId };
+    const visible = state.plan.filter((item) => item.label);
+    const completed = !state.planTruncated && visible.length > 0 && visible.every((item) => item.status === 'completed');
+    const status = completed ? 'completed' : 'active';
+    if (!state.taskStatus) {
+      this.push(events, 'task.assigned', title, { ...scope, eventId: `${taskId}:assigned` }, context);
+    }
+    const type = status === state.taskStatus ? 'task.updated' : completed ? 'task.completed' : 'task.started';
+    state.taskStatus = status;
+    const details = captureContent ? {
+      stage: visible.find((item) => item.status === 'in_progress')?.label ?? '',
+      milestones: visible.map(({ label, completedAt }) => completedAt ? { label, completedAt } : { label }),
+    } : {};
+    this.push(events, type, { ...title, ...details }, { ...scope, eventId: `${taskId}:${key}` }, context);
   }
 
   private handleAssistant(state: SessionState, sessionId: string, line: ClaudeLine, timestamp: Timestamp, events: AdapterEvent[]): void {

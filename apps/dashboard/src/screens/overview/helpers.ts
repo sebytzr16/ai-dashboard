@@ -1,6 +1,6 @@
 import { EVENT_FEED_CLASS } from '@aidash/contracts';
 import type { AgentInstance, EventType, NormalizedEvent } from '@aidash/contracts';
-import { maskAgentName } from '../../store/privacy';
+import { maskAgentName, maskTaskText } from '../../store/privacy';
 
 export type TimelineCategory =
   | 'agent' | 'task' | 'tool' | 'git' | 'review' | 'alert' | 'message' | 'failed' | 'health';
@@ -145,6 +145,10 @@ export function timelineRows(
 }
 
 /** Metadata-only summaries; prompts, responses and tool output never enter this list. */
+function taskSummary(action: string, text: string | undefined, privacyMode: boolean): string {
+  return text ? `${action}: ${maskTaskText(text, privacyMode)}` : action;
+}
+
 export function eventSummary(
   event: NormalizedEvent,
   agents: ReadonlyMap<string, { agent: AgentInstance; index: number }>,
@@ -157,12 +161,12 @@ export function eventSummary(
     case 'agent.status': return `${agentName} is ${event.payload.status.replace(/_/g, ' ')}${event.payload.activity ? `: ${event.payload.activity}` : ''}`;
     case 'agent.idle': return `${agentName} is idle`;
     case 'agent.stopped': return `${agentName} stopped`;
-    case 'task.assigned': return `Task assigned${event.payload.title ? `: ${event.payload.title}` : ''}`;
-    case 'task.started': return `Task started${event.payload.title ? `: ${event.payload.title}` : ''}`;
-    case 'task.updated': return `Task updated${event.payload.stage ? `: ${event.payload.stage}` : ''}`;
-    case 'task.blocked': return `Task blocked${event.payload.reason ? `: ${event.payload.reason}` : ''}`;
-    case 'task.completed': return `Task completed${event.payload.title ? `: ${event.payload.title}` : ''}`;
-    case 'task.failed': return `Task failed${event.payload.title ? `: ${event.payload.title}` : ''}`;
+    case 'task.assigned': return taskSummary('Task assigned', event.payload.title, privacyMode);
+    case 'task.started': return taskSummary('Task started', event.payload.title, privacyMode);
+    case 'task.updated': return taskSummary('Task updated', event.payload.stage, privacyMode);
+    case 'task.blocked': return taskSummary('Task blocked', event.payload.reason, privacyMode);
+    case 'task.completed': return taskSummary('Task completed', event.payload.title, privacyMode);
+    case 'task.failed': return taskSummary('Task failed', event.payload.title, privacyMode);
     case 'tool.started': return `${agentName} started ${event.payload.tool}`;
     case 'tool.completed': return `${agentName} finished ${event.payload.tool}`;
     case 'tool.failed': return `${agentName}: ${event.payload.tool} failed`;

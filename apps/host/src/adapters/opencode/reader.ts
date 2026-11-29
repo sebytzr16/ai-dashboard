@@ -14,6 +14,10 @@ export interface OpenCodeSessionRow {
   model: string | null;
   timeCreated: number;
   timeUpdated: number;
+  timeBusy: number | null;
+  timeIdle: number | null;
+  timeSuspended: number | null;
+  idleOutcome: string | null;
   inputTokens: number | null;
   outputTokens: number | null;
   reasoningTokens: number | null;
@@ -87,6 +91,10 @@ function toSessionRow(row: Record<string, unknown>): OpenCodeSessionRow {
     model: text(row.model),
     timeCreated: integer(row.timeCreated) ?? 0,
     timeUpdated: integer(row.timeUpdated) ?? 0,
+    timeBusy: integer(row.timeBusy),
+    timeIdle: integer(row.timeIdle),
+    timeSuspended: integer(row.timeSuspended),
+    idleOutcome: text(row.idleOutcome),
     inputTokens: integer(row.inputTokens),
     outputTokens: integer(row.outputTokens),
     reasoningTokens: integer(row.reasoningTokens),
@@ -127,6 +135,10 @@ const SESSION_COLUMNS: Readonly<Record<string, string>> = {
   cacheReadTokens: 'tokens_cache_read',
   cacheWriteTokens: 'tokens_cache_write',
   cost: 'cost',
+  timeBusy: 'time_busy',
+  timeIdle: 'time_idle',
+  timeSuspended: 'time_suspended',
+  idleOutcome: 'idle_outcome',
 };
 
 function tableColumns(db: DatabaseSync, table: 'session_v2' | 'session'): Set<string> {
@@ -216,25 +228,41 @@ export class OpenCodeReader {
     return row ? toSessionRow(row) : null;
   }
 
-  listMessages(updatedSinceMs: number, limit: number): OpenCodeMessageRow[] {
+  listSessionUpdates(since: number, afterId: string, limit: number): OpenCodeSessionRow[] {
+    this.assertOpen();
+    const table = this.schema === 'v2' ? 'session_v2' : 'session';
+    const sql = `SELECT ${this.sessionColumns} FROM ${table}
+      WHERE (time_updated, id) > (?, ?) ORDER BY time_updated ASC, id ASC LIMIT ?`;
+    return (this.db.prepare(sql).all(since, afterId, boundLimit(limit)) as Record<string, unknown>[]).map(toSessionRow);
+  }
+
+  listRecentSessionUpdates(since: number, limit: number): OpenCodeSessionRow[] {
+    this.assertOpen();
+    const table = this.schema === 'v2' ? 'session_v2' : 'session';
+    const sql = `SELECT ${this.sessionColumns} FROM ${table}
+      WHERE time_updated >= ? ORDER BY time_updated DESC, id DESC LIMIT ?`;
+    return (this.db.prepare(sql).all(since, boundLimit(limit)) as Record<string, unknown>[]).map(toSessionRow);
+  }
+
+  listMessages(updatedSinceMs: number, limit: number, afterId = ''): OpenCodeMessageRow[] {
     this.assertOpen();
     const bounded = boundLimit(limit);
     const sql = this.schema === 'v2'
       ? `SELECT id, session_id AS sessionId, type, time_created AS timeCreated, time_updated AS timeUpdated, data
-         FROM session_message WHERE time_updated >= ? ORDER BY time_updated ASC, id ASC LIMIT ?`
+         FROM session_message WHERE (time_updated, id) > (?, ?) ORDER BY time_updated ASC, id ASC LIMIT ?`
       : `SELECT id, session_id AS sessionId, time_created AS timeCreated, time_updated AS timeUpdated, data
-         FROM message WHERE time_updated >= ? ORDER BY time_updated ASC, id ASC LIMIT ?`;
-    return (this.db.prepare(sql).all(updatedSinceMs, bounded) as Record<string, unknown>[]).map(toMessageRow);
+         FROM message WHERE (time_updated, id) > (?, ?) ORDER BY time_updated ASC, id ASC LIMIT ?`;
+    return (this.db.prepare(sql).all(updatedSinceMs, afterId, bounded) as Record<string, unknown>[]).map(toMessageRow);
   }
 
   /** Legacy schemas keep tool/text parts in a separate table. */
-  listParts(updatedSinceMs: number, limit: number): OpenCodePartRow[] {
+  listParts(updatedSinceMs: number, limit: number, afterId = ''): OpenCodePartRow[] {
     this.assertOpen();
     if (this.schema !== 'legacy') return [];
     const sql = `SELECT id, message_id AS messageId, session_id AS sessionId,
       time_created AS timeCreated, time_updated AS timeUpdated, data
-      FROM part WHERE time_updated >= ? ORDER BY time_updated ASC, id ASC LIMIT ?`;
-    return (this.db.prepare(sql).all(updatedSinceMs, boundLimit(limit)) as Record<string, unknown>[]).map(toPartRow);
+      FROM part WHERE (time_updated, id) > (?, ?) ORDER BY time_updated ASC, id ASC LIMIT ?`;
+    return (this.db.prepare(sql).all(updatedSinceMs, afterId, boundLimit(limit)) as Record<string, unknown>[]).map(toPartRow);
   }
 
   /** Bounded conversation read for one session; the caller enforces capture consent. */

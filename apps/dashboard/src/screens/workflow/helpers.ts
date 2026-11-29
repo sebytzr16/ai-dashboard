@@ -4,7 +4,7 @@ import type {
 import { CHART_WINDOW_MS } from '../../store/metrics';
 import type { MetricPoint } from '../../store/metrics';
 import { isBusyStatus } from '../../store/selectors';
-import { PRIVACY_PLACEHOLDER, maskAgentName, maskPath, maskWorktreeLabel } from '../../store/privacy';
+import { PRIVACY_PLACEHOLDER, maskAgentName, maskPath, maskTaskText, maskWorktreeLabel } from '../../store/privacy';
 import { formatDuration } from '../../components/ui/format';
 import type { TimelineCategory } from '../overview/helpers';
 import { eventCategory, eventSummary, eventTime, isFeedEvent } from '../overview/helpers';
@@ -230,7 +230,7 @@ export function inProjectScope(projectId: string | undefined, globalProjectId: s
 
 /** Privacy mode hides free-text task titles at render time only. */
 export function maskTaskTitle(title: string, privacyMode: boolean): string {
-  return privacyMode ? PRIVACY_PLACEHOLDER : title;
+  return maskTaskText(title, privacyMode);
 }
 
 function sumMeasured(
@@ -549,7 +549,7 @@ export function eventDetail(
     case 'task.completed':
     case 'task.failed': {
       const parts: string[] = [];
-      if (event.payload.stage) parts.push(`Stage: ${event.payload.stage}`);
+      if (event.payload.stage) parts.push(`Stage: ${maskTaskText(event.payload.stage, privacyMode)}`);
       if (!privacyMode && event.payload.reason) parts.push(event.payload.reason);
       return parts.length ? parts.join(' · ') : null;
     }

@@ -7,6 +7,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { AdapterEvent, ConnectionOptions } from '@aidash/contracts';
 import { createOpenCodeAdapter } from '../../src/adapters/opencode/index.js';
 import type { OpenCodeAdapterOptions } from '../../src/adapters/opencode/index.js';
+import { AlertEngine } from '../../src/alerts/AlertEngine.js';
+import { EventBus } from '../../src/events/EventBus.js';
+import { defaultSettings } from '../../src/settings/schema.js';
+import { Projection } from '../../src/state/Projection.js';
+import { normalizedEvent } from '../core/helpers.js';
 
 const adapters: Array<ReturnType<typeof createOpenCodeAdapter>> = [];
 const writers: DatabaseSync[] = [];
@@ -37,7 +42,11 @@ function createV2Database(directory: string): { db: DatabaseSync; path: string }
       tokens_reasoning INTEGER,
       tokens_cache_read INTEGER,
       tokens_cache_write INTEGER,
-      cost REAL
+      cost REAL,
+      time_busy INTEGER,
+      time_idle INTEGER,
+      time_suspended INTEGER,
+      idle_outcome TEXT
     );
     CREATE TABLE session_message (
       id TEXT PRIMARY KEY,
@@ -146,15 +155,16 @@ describe('OpenCode readonly adapter', () => {
       ],
     });
 
-    await waitFor(() => events.filter((event) => event.type === 'metric.usage').length === 1);
+    await waitFor(() => events.some((event) => event.type === 'response.completed'));
     await delay(180);
 
     const usage = events.filter((event) => event.type === 'metric.usage');
-    expect(usage).toHaveLength(1);
+    expect(usage).toHaveLength(2);
     expect(usage[0]?.payload).toMatchObject({
-      usageMode: 'delta', inputTokens: 120, outputTokens: 45, cacheReadTokens: 30,
-      cacheWriteTokens: 11, reasoningTokens: 7, model: 'deepseek-v4.1-flash', provider: 'opencode-go',
+      usageMode: 'cumulative', inputTokens: 0, outputTokens: 0, cacheReadTokens: 0,
+      cacheWriteTokens: 0, reasoningTokens: 0, model: 'deepseek-v4.1-flash', provider: 'opencode-go',
     });
+    expect(usage[1]?.payload).toMatchObject({ inputTokens: 120 });
     expect(events.filter((event) => event.type === 'tool.completed')).toHaveLength(1);
     expect(events.filter((event) => event.type === 'response.completed')).toHaveLength(1);
     expect(events.every((event) => event.containsSensitiveContent === false)).toBe(true);
@@ -164,7 +174,7 @@ describe('OpenCode readonly adapter', () => {
     const getUsage = adapter.getUsage;
     if (!getUsage) throw new Error('adapter must expose getUsage');
     const usageResult = await getUsage.call(adapter, usageEvent.runtimeSessionId ?? '');
-    expect(usageResult).toMatchObject({ usageMode: 'cumulative', inputTokens: 0 });
+    expect(usageResult).toMatchObject({ usageMode: 'cumulative', inputTokens: 120 });
     controller.abort();
   });
 
@@ -183,7 +193,8 @@ describe('OpenCode readonly adapter', () => {
         { type: 'tool', id: 'part-denied', name: 'bash', state: { status: 'error', error: { type: 'permission.rejected', message: 'denied by user' } } },
         { type: 'tool', id: 'part-aborted', name: 'bash', state: { status: 'error', error: { type: 'aborted', message: 'Tool execution interrupted: cancel requested' } } },
         { type: 'tool', id: 'part-cancelled', name: 'web_search', state: { status: 'error', error: { type: 'unknown', message: 'Web search cancelled' } } },
-        { type: 'tool', id: 'part-failed', name: 'read', state: { status: 'failed', error: { type: 'tool.execution', message: 'boom' } } },
+        { type: 'tool', id: 'part-structured', name: 'web_search', state: { status: 'failed', error: { type: 'cancelled' } } },
+        { type: 'tool', id: 'part-failed', name: 'read', state: { status: 'failed', error: { type: 'tool.execution', message: 'context canceled' } } },
         { type: 'tool', id: 'part-done', name: 'read', state: { status: 'completed' } },
       ],
     });
@@ -204,9 +215,10 @@ describe('OpenCode readonly adapter', () => {
     expect(outcomeOf('part-denied')).toBe('denied');
     expect(outcomeOf('part-aborted')).toBe('interrupted');
     expect(outcomeOf('part-cancelled')).toBe('cancelled');
+    expect(outcomeOf('part-structured')).toBe('cancelled');
     expect(outcomeOf('part-failed')).toBe('error');
     expect(page.events.filter((event) => event.type === 'tool.completed')).toHaveLength(1);
-    expect(page.events.filter((event) => event.type === 'tool.failed')).toHaveLength(5);
+    expect(page.events.filter((event) => event.type === 'tool.failed')).toHaveLength(6);
 
     const serialized = JSON.stringify(failed.map((event) => event.payload));
     expect(serialized).not.toContain('Web search cancelled');
@@ -216,20 +228,26 @@ describe('OpenCode readonly adapter', () => {
     controller.abort();
   });
 
-  it('does not claim exact usage when a response row reports no token counters', async () => {
+  it('reads legacy deltas and ends the task on a legacy idle message', async () => {
     const directory = fixtureDirectory();
     const { db, path } = createV2Database(directory);
-    db.prepare('INSERT INTO project (id, worktree, name) VALUES (?, ?, ?)').run('p1', directory, 'project');
+    db.exec(`
+      ALTER TABLE session_v2 RENAME TO session;
+      ALTER TABLE session_message RENAME TO message;
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
+        time_created INTEGER, time_updated INTEGER, data TEXT);
+    `);
     const now = Date.now();
-    insertSession(db, { id: 'sess-parent', time: now });
-    insertAssistantMessage(db, {
-      id: 'msg-empty', sessionId: 'sess-parent', time: now - 1_000, tokens: {},
-    });
+    db.prepare(`INSERT INTO session (id, project_id, directory, title, version, time_created, time_updated)
+      VALUES ('sess-parent', 'p1', 'project', 'Legacy session', '1.0.0', ?, ?)`).run(now, now);
+    const insert = db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)');
+    insert.run('msg-empty', 'sess-parent', 'ignored', now, now,
+      JSON.stringify({ role: 'assistant', time: { completed: now }, tokens: {} }));
 
     const controller = new AbortController();
-    const adapter = createOpenCodeAdapter(options(path));
+    const adapter = createOpenCodeAdapter(options(path, { scanLimit: 4 }));
     adapters.push(adapter);
-    await adapter.connect(connection(controller.signal, now - 3_600_000));
+    await adapter.connect(connection(controller.signal, now - 3_600_000, true));
     const events: AdapterEvent[] = [];
     await adapter.subscribe((event) => events.push(event));
 
@@ -239,45 +257,237 @@ describe('OpenCode readonly adapter', () => {
     expect(usage?.payload).toMatchObject({
       inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
     });
+    insert.run('msg-idle', 'sess-parent', 'ignored', now + 1, now + 1, JSON.stringify({ type: 'idle' }));
+    await waitFor(() => events.some((event) => event.type === 'task.completed'));
+    expect(events.find((event) => event.type === 'agent.status')?.payload).toMatchObject({
+      status: 'completed', statusProvenance: { quality: 'derived', method: 'inferred' },
+    });
+    expect(events.find((event) => event.type === 'task.completed')).toMatchObject({
+      taskId: 'opencode:conn1:task:sess-parent', payload: { title: 'Legacy session' },
+    });
+    const insertPart = db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)');
+    for (let index = 0; index < 18; index++) {
+      insertPart.run(`part-${index}`, 'msg-empty', 'sess-parent', now, now + 2,
+        JSON.stringify({ type: 'tool', tool: 'bash', state: { status: 'completed' } }));
+    }
+    await waitFor(() => events.filter((event) => event.type === 'tool.completed').length === 18);
     controller.abort();
   });
 
-  it('maps parent and child sessions and hides titles unless capture is enabled', async () => {
+  it('maps parent and child sessions and uses bounded metadata titles or ID suffixes', async () => {
     const directory = fixtureDirectory();
     const { db, path } = createV2Database(directory);
     db.prepare('INSERT INTO project (id, worktree, name) VALUES (?, ?, ?)').run('p1', directory, 'project');
     const now = Date.now();
     insertSession(db, { id: 'sess-orchestrator', time: now - 10_000, title: 'Orchestrator title' });
-    insertSession(db, { id: 'sess-child', parentId: 'sess-orchestrator', time: now, title: 'Secret child title' });
+    insertSession(db, { id: 'sess-child', parentId: 'sess-orchestrator', time: now, title: '  ' + 'A'.repeat(70) });
+    insertSession(db, { id: 'ses_shared-prefix-abc987654321', time: now, title: ' ' });
 
     const controller = new AbortController();
     const adapter = createOpenCodeAdapter(options(path));
     adapters.push(adapter);
     const events: AdapterEvent[] = [];
-    await adapter.connect(connection(controller.signal, now - 3_600_000));
+    await adapter.connect(connection(controller.signal, now - 3_600_000, true));
     await adapter.subscribe((event) => events.push(event));
 
-    await waitFor(() => events.filter((event) => event.type === 'agent.started').length === 2);
+    await waitFor(() => events.filter((event) => event.type === 'agent.started').length === 3);
     const child = events.find((event) => event.agentId?.endsWith('sess-child'));
     expect(child).toMatchObject({
       type: 'agent.started',
       parentAgentId: 'opencode:conn1:agent:sess-orchestrator',
       quality: 'derived',
     });
-    expect(child?.payload).toMatchObject({ status: 'active' });
-    expect((child?.payload as { name?: string }).name).not.toContain('Secret child title');
-
-    const captureController = new AbortController();
-    const captureAdapter = createOpenCodeAdapter(options(path, { activePollMs: 100, maxPollMs: 100 }));
-    adapters.push(captureAdapter);
-    const captured: AdapterEvent[] = [];
-    await captureAdapter.connect(connection(captureController.signal, now - 3_600_000, true));
-    await captureAdapter.subscribe((event) => captured.push(event));
-    await waitFor(() => captured.some((event) => event.agentId?.endsWith('sess-child')));
-    const capturedChild = captured.find((event) => event.agentId?.endsWith('sess-child'));
-    expect((capturedChild?.payload as { name?: string }).name).toBe('Secret child title');
+    expect(child?.payload).toMatchObject({ status: 'active', name: `OpenCode · ${'A'.repeat(48)}…` });
+    expect(events.find((event) => event.agentId?.endsWith('abc987654321'))?.payload)
+      .toMatchObject({ name: 'OpenCode ses_shared-prefix-abc987654321' });
     controller.abort();
-    captureController.abort();
+  });
+
+  it('projects exact streaming session totals and completes the task without a stall alert', async () => {
+    const { db, path } = createV2Database(fixtureDirectory());
+    const now = Date.now();
+    insertSession(db, { id: 'streaming-session', time: now, title: 'Ship the feature' });
+    db.prepare('UPDATE session_v2 SET time_busy = ?').run(now);
+    for (let index = 0; index < 89; index++) {
+      insertAssistantMessage(db, {
+        id: `msg-${index}`, sessionId: 'streaming-session', time: now,
+        tokens: { input: 1, output: 0 },
+      });
+    }
+    const controller = new AbortController();
+    const adapter = createOpenCodeAdapter(options(path, { scanLimit: 20 }));
+    adapters.push(adapter);
+    const events: AdapterEvent[] = [];
+    const projection = new Projection();
+    projection.reset('ws1');
+    const alerts = new AlertEngine();
+    const settings = defaultSettings();
+    const bus = new EventBus(() => true, (event) => {
+      projection.apply(event);
+      alerts.evaluate(event, settings);
+    });
+    const enqueueResults: string[] = [];
+    await adapter.connect(connection(controller.signal, now - 60_000, true));
+    await adapter.subscribe((event) => {
+      events.push(event);
+      enqueueResults.push(bus.enqueue(event));
+    });
+    await waitFor(() => events.some((event) => event.type === 'task.started'));
+
+    const updateMessage = db.prepare(`UPDATE session_message SET data = ?, time_updated = ? WHERE id = ?`);
+    const updateTotals = db.prepare(`UPDATE session_v2 SET time_updated = ?, tokens_input = ?, tokens_output = ?,
+      tokens_reasoning = ?, tokens_cache_read = ?, tokens_cache_write = ?`);
+    for (const count of [30, 60, 89]) {
+      const timestamp = now + count;
+      const tokens = { input: 120, output: 45, reasoning: 7, cache: { read: 30, write: 11 } };
+      const start = count === 89 ? 60 : count - 30;
+      for (let index = start; index < count; index++) {
+        updateMessage.run(JSON.stringify({ tokens, time: { completed: timestamp } }), timestamp, `msg-${index}`);
+      }
+      updateTotals.run(timestamp, count * 120, count * 45, count * 7, count * 30, count * 11);
+      await waitFor(() => events.some((event) => event.type === 'metric.usage' && event.payload.inputTokens === count * 120));
+    }
+    db.prepare('UPDATE session_v2 SET time_suspended = ?, time_updated = ?').run(now + 100, now + 100);
+    await waitFor(() => events.some((event) => event.type === 'task.blocked'));
+    db.prepare('UPDATE session_v2 SET time_busy = ?, time_updated = ?').run(now + 101, now + 101);
+    await waitFor(() => events.filter((event) => event.type === 'task.started').length === 2);
+    db.prepare("UPDATE session_v2 SET time_idle = ?, idle_outcome = 'succeeded', time_updated = ?").run(now + 102, now + 102);
+    db.prepare("INSERT INTO session_message VALUES ('msg-idle', 'streaming-session', 'idle', ?, ?, '{}')").run(now + 102, now + 102);
+    await waitFor(() => events.some((event) => event.type === 'task.completed'));
+    bus.flush();
+
+    const snapshot = projection.snapshot(null, []);
+    expect(enqueueResults).not.toContain('overloaded');
+    expect(snapshot.agents).toMatchObject([{
+      status: 'completed', name: 'OpenCode · Ship the feature', taskId: 'opencode:conn1:task:streaming-session',
+    }]);
+    expect(snapshot.tasks).toMatchObject([{
+      title: 'Ship the feature', status: 'completed', ownerAgentId: snapshot.agents[0]?.id,
+    }]);
+    const usage = snapshot.rollups.find((rollup) => rollup.scope.kind === 'agent');
+    expect(usage).toMatchObject({
+      inputTokens: { value: 10680, quality: 'exact' }, outputTokens: { value: 4005 },
+      reasoningTokens: { value: 623 }, cacheReadTokens: { value: 2670 }, cacheWriteTokens: { value: 979 },
+    });
+    expect(events.filter((event) => event.type === 'task.assigned')).toHaveLength(1);
+    expect(events.filter((event) => event.type === 'metric.usage').every((event) => event.payload.usageMode === 'cumulative')).toBe(true);
+    expect(alerts.sweep(projection.agentList(), settings, Date.now() + 3_600_000)).toEqual([]);
+    controller.abort();
+  });
+
+  it('keeps session text out of every event with capture off', async () => {
+    const { db, path } = createV2Database(fixtureDirectory());
+    const now = Date.now();
+    for (const id of ['ses_first-111111111111', 'ses_other-111111111111']) {
+      insertSession(db, { id, time: now, title: 'Private prompt-derived title' });
+    }
+    db.prepare("UPDATE session_v2 SET time_idle = ?, idle_outcome = 'succeeded'").run(now);
+    const controller = new AbortController();
+    const adapter = createOpenCodeAdapter(options(path));
+    adapters.push(adapter);
+    const events: AdapterEvent[] = [];
+    await adapter.connect(connection(controller.signal, now - 60_000));
+    await adapter.subscribe((event) => events.push(event));
+    await waitFor(() => events.filter((event) => event.type === 'task.completed').length === 2);
+    expect(events.filter((event) => event.type === 'agent.started').map((event) => event.payload.name))
+      .toEqual(['OpenCode ses_first-111111111111', 'OpenCode ses_other-111111111111']);
+    expect(JSON.stringify(events)).not.toContain('Private prompt-derived title');
+  });
+
+  it('uses changes in lifecycle durations to detect resume and keeps an idle pause open', async () => {
+    const { db, path } = createV2Database(fixtureDirectory());
+    const now = Date.now();
+    insertSession(db, { id: 'duration-session', time: now });
+    db.prepare('UPDATE session_v2 SET time_busy = ?').run(10_000);
+    const controller = new AbortController();
+    const adapter = createOpenCodeAdapter(options(path));
+    adapters.push(adapter);
+    const events: AdapterEvent[] = [];
+    const projection = new Projection();
+    projection.reset('ws1');
+    const bus = new EventBus(() => true, (event) => projection.apply(event));
+    await adapter.connect(connection(controller.signal, now - 60_000));
+    await adapter.subscribe((event) => { events.push(event); bus.enqueue(event); });
+    await waitFor(() => events.some((event) => event.type === 'task.started'));
+    const transition = async (busy: number, suspended: number, idle: number, outcome: string | null, status: string) => {
+      const prior = events.length;
+      db.prepare('UPDATE session_v2 SET time_busy = ?, time_suspended = ?, time_idle = ?, idle_outcome = ?, time_updated = ?')
+        .run(busy, suspended, idle, outcome, now + prior);
+      await waitFor(() => events.slice(prior).some((event) => event.type === 'agent.status' && event.payload.status === status));
+      bus.flush();
+    };
+    await transition(10_000, 300_000, 0, null, 'blocked');
+    await transition(30_000, 300_000, 0, null, 'active');
+    await transition(30_000, 300_000, 600_000, null, 'idle');
+    expect(projection.snapshot(null, []).tasks[0]).toMatchObject({ status: 'active' });
+    expect(events.filter((event) => event.type === 'task.completed')).toHaveLength(0);
+    await transition(40_000, 300_000, 600_000, null, 'active');
+    expect(events.filter((event) => event.type === 'task.started')).toHaveLength(2);
+    await transition(40_000, 300_000, 610_000, 'succeeded', 'completed');
+    const task = projection.snapshot(null, []).tasks[0];
+    projection.apply(normalizedEvent('task.started', {}, {
+      workSessionId: 'ws1', taskId: task?.id ?? '', observedTimestamp: new Date(Date.now() + 1).toISOString(),
+      sourceTimestamp: new Date(now).toISOString(),
+    }));
+    expect(projection.snapshot(null, []).tasks[0]).toMatchObject({
+      status: 'completed', completedAt: task?.completedAt,
+    });
+    await transition(50_000, 300_000, 610_000, 'succeeded', 'active');
+    expect(projection.snapshot(null, []).tasks[0]?.completedAt).toBeUndefined();
+  });
+
+  it('caps tools in one message before the host queue can overflow', async () => {
+    const { db, path } = createV2Database(fixtureDirectory());
+    const now = Date.now();
+    insertSession(db, { id: 'tool-session', time: now, tokens: 10 });
+    insertAssistantMessage(db, {
+      id: 'msg-tools', sessionId: 'tool-session', time: now,
+      content: Array.from({ length: 140 }, (_, index) => ({
+        type: 'tool', id: `tool-${index}`, name: 'bash', state: { status: 'completed' },
+      })),
+    });
+    const adapter = createOpenCodeAdapter(options(path));
+    adapters.push(adapter);
+    const controller = new AbortController();
+    const bus = new EventBus(() => true, () => undefined);
+    const events: AdapterEvent[] = [];
+    await adapter.connect(connection(controller.signal, now - 60_000));
+    await adapter.subscribe((event) => { events.push(event); bus.enqueue(event); });
+    await waitFor(() => events.some((event) => event.type === 'tool.completed'));
+    expect(events.filter((event) => event.type === 'tool.completed')).toHaveLength(64);
+    expect(bus.statsSnapshot().overloaded).toBe(0);
+  });
+
+  it('replaces message fallback with exact totals and follows a counter reset down to zero', async () => {
+    const { db, path } = createV2Database(fixtureDirectory());
+    const now = Date.now();
+    insertSession(db, { id: 'usage-session', time: now });
+    db.prepare(`UPDATE session_v2 SET tokens_input = NULL, tokens_output = NULL, tokens_reasoning = NULL,
+      tokens_cache_read = NULL, tokens_cache_write = NULL`).run();
+    const controller = new AbortController();
+    const adapter = createOpenCodeAdapter(options(path));
+    adapters.push(adapter);
+    const projection = new Projection();
+    projection.reset('ws1');
+    const bus = new EventBus(() => true, (event) => projection.apply(event));
+    const events: AdapterEvent[] = [];
+    await adapter.connect(connection(controller.signal, now - 60_000));
+    await adapter.subscribe((event) => { events.push(event); bus.enqueue(event); });
+    await waitFor(() => events.some((event) => event.type === 'metric.usage' && event.quality === 'unavailable'));
+    insertAssistantMessage(db, { id: 'msg-usage', sessionId: 'usage-session', time: now + 1 });
+    const rollup = () => projection.snapshot(null, []).rollups.find((row) => row.scope.kind === 'agent');
+    await waitFor(() => rollup()?.inputTokens.value === 120);
+    const totals = db.prepare('UPDATE session_v2 SET tokens_input = ?, tokens_output = ?, time_updated = ?');
+    totals.run(200, 30, now + 2);
+    await waitFor(() => rollup()?.inputTokens.value === 200);
+    expect(rollup()?.inputTokens.quality).toBe('exact');
+    totals.run(0, 0, now + 3);
+    await waitFor(() => rollup()?.inputTokens.value === 0);
+    totals.run(9, 2, now + 4);
+    await waitFor(() => rollup()?.inputTokens.value === 9);
+    const usage = events.filter((event) => event.type === 'metric.usage');
+    expect(new Set(usage.map((event) => event.payload.usageKey)).size).toBe(1);
+    expect(new Set(usage.map((event) => event.payload.counterEpoch)).size).toBe(4);
   });
 
   it('reports absent and corrupt databases as degraded without throwing', async () => {

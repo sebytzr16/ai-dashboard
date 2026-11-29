@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import type { AgentInstance, NormalizedEvent, Task } from '@aidash/contracts';
 import { EmptyState, Panel, QualityBadge, Tag, formatCompact, formatRelativeAge } from '../../components/ui';
 import { formatClock24h } from '../../lib/format';
-import { maskAgentName } from '../../store/privacy';
+import { maskAgentName, maskTaskText } from '../../store/privacy';
 import {
   CATEGORY_LABEL, CATEGORY_TONE, agentLookup, eventCategory, eventDetail, eventDotTone, eventMeta,
   eventTime, eventTitle,
@@ -68,7 +68,7 @@ export function EventDetails({ event, agents, tasks, events, privacyMode }: Even
   });
   const task = event.taskId ? tasks.find((candidate) => candidate.id === event.taskId) : undefined;
   const age = formatRelativeAge(event.observedTimestamp);
-  const detail = eventDetail(event);
+  const detail = eventDetail(event, privacyMode);
 
   return (
     <Panel title="Event Details" className="tl-details">
@@ -131,7 +131,7 @@ export function EventDetails({ event, agents, tasks, events, privacyMode }: Even
           <div className="tl-details-block">
             <span className="tl-details-label">Related task</span>
             <div className="row">
-              <Tag tone="cyan">{task.title}</Tag>
+              <Tag tone="cyan">{maskTaskText(task.title, privacyMode)}</Tag>
               <span className="xs muted">Status: {task.status}</span>
             </div>
           </div>
@@ -140,7 +140,7 @@ export function EventDetails({ event, agents, tasks, events, privacyMode }: Even
         <div className="tl-details-block">
           <span className="tl-details-label">Metadata</span>
           <dl className="tl-meta-grid">
-            {eventMeta(event).map((item) => (
+            {eventMeta(event, privacyMode).map((item) => (
               <div key={item.label} className="tl-meta-item">
                 <dt>{item.label}</dt>
                 <dd>{item.value}</dd>
