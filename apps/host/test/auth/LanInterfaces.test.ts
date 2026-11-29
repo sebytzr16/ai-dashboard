@@ -83,11 +83,19 @@ describe('private LAN addresses', () => {
   it.each([
     ['win32', 'Wi-Fi'], ['win32', 'Ethernet 2'], ['darwin', 'en0'],
     ['linux', 'wlan0'], ['linux', 'eth0'], ['win32', 'Ethernet'],
-  ] as const)('keeps %s adapter %s eligible for Automatic without a default route', async (os, name) => {
+  ] as const)('keeps %s adapter %s eligible for Automatic and selects its default route', async (os, name) => {
     vi.mocked(platform).mockReturnValue(os);
-    vi.mocked(networkInterfaces).mockReturnValue({ [name]: [ipv4('192.168.1.10')] });
+    const decoy = name === 'Wi-Fi' ? 'WLAN' : 'Wi-Fi';
+    vi.mocked(networkInterfaces).mockReturnValue({
+      [decoy]: [ipv4('10.0.0.10')],
+      [name]: [ipv4('192.168.1.10')],
+    });
+    routeCommand.mockResolvedValue(os === 'win32'
+      ? '0.0.0.0 0.0.0.0 192.168.1.1 192.168.1.10 20'
+      : `   interface: ${name}\n`);
+    vi.mocked(readFile).mockResolvedValue(`${name} 00000000 0101A8C0 0003 0 0 20 00000000 0 0 0`);
 
-    expect(listLanInterfaces()).toMatchObject([{ name, virtual: false }]);
+    expect(listLanInterfaces()).toContainEqual(expect.objectContaining({ name, virtual: false }));
     expect(await primaryLanAddress()).toBe('192.168.1.10');
     expect(os === 'linux' ? readFile : routeCommand).toHaveBeenCalledTimes(1);
   });
@@ -174,14 +182,40 @@ describe('private LAN addresses', () => {
       expect.objectContaining({ timeout: 750 }));
   });
 
-  it('avoids ambiguous fallback if lookup succeeds but retains fallback on a lookup error', async () => {
-    vi.mocked(networkInterfaces).mockReturnValue({ docker0: [ipv4('172.17.0.1')], ...networkInterfaces() });
+  it.each(['On-link', '0.0.0.0', '10.8.0.1'])('prefers Wi-Fi if the only Windows default uses gateway %s on a VPN', async (gateway) => {
+    vi.mocked(platform).mockReturnValue('win32');
+    vi.mocked(networkInterfaces).mockReturnValue({
+      WireGuard: [ipv4('10.8.0.2')],
+      Ethernet: [ipv4('10.0.0.10')],
+      'Wi-Fi': [ipv4('192.168.1.42')],
+    });
+    routeCommand.mockResolvedValue(`0.0.0.0 0.0.0.0 ${gateway} 10.8.0.2 5`);
+
+    expect(await primaryLanAddress()).toBe('192.168.1.42');
+  });
+
+  it.each(['Ethernet 2', 'eth0', 'enp3s0'])('prefers %s over an unrecognized name when no route matches', async (name) => {
+    vi.mocked(platform).mockReturnValue('win32');
+    vi.mocked(networkInterfaces).mockReturnValue({
+      Office: [ipv4('10.0.0.10')],
+      [name]: [ipv4('192.168.1.42')],
+    });
+
+    expect(await primaryLanAddress()).toBe('192.168.1.42');
+  });
+
+  it('uses the same preferred fallback when the default is virtual or lookup fails', async () => {
+    vi.mocked(networkInterfaces).mockReturnValue({
+      docker0: [ipv4('172.17.0.1')],
+      en1: [ipv4('10.0.0.10')],
+      en0: [ipv4('192.168.1.10')],
+    });
     vi.mocked(platform).mockReturnValue('darwin');
     routeCommand
       .mockResolvedValueOnce('    interface: docker0\n')
       .mockRejectedValueOnce(new Error('route command timed out'));
 
-    expect(await primaryLanAddress()).toBeNull();
+    expect(await primaryLanAddress()).toBe('192.168.1.10');
     expect(await primaryLanAddress()).toBe('192.168.1.10');
   });
 });

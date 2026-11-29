@@ -126,6 +126,9 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
   const deviceCount = devices === null ? null : devices.length;
   const saving = savingKey !== null;
   const selectedInterface = settings.lanInterface;
+  const automaticInterface = settings.automaticLanAddress === null
+    ? 'unavailable'
+    : settings.automaticLanAddress ?? 'primary interface';
   const interfaceAvailable = settings.lanInterfaces.some(({ address }) => address === selectedInterface);
   const lanResolvable = settings.lanResolvable ?? (selectedInterface === null
     ? settings.lanInterfaces.some(({ family, virtual }) => !virtual && family === 'IPv4')
@@ -170,7 +173,7 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
             disabled={!host || saving}
             onChange={(event) => { void save('lanInterface', { lanInterface: event.target.value || null }); }}
           >
-            <option value="">Automatic ({settings.automaticLanAddress ?? 'primary interface'})</option>
+            <option value="">Automatic ({automaticInterface})</option>
             {selectedInterface && !interfaceAvailable
               ? <option value={selectedInterface}>{selectedInterface} (unavailable)</option>
               : null}

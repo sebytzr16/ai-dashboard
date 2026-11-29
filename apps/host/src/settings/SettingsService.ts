@@ -64,6 +64,10 @@ export class SettingsService {
 
   discoverLan(): Promise<LanDiscovery> {
     if (this.lanDiscovery && Date.now() < this.lanDiscovery.expiresAt) return this.lanDiscovery.value;
+    return this.refreshLanDiscovery();
+  }
+
+  private refreshLanDiscovery(): Promise<LanDiscovery> {
     const interfaces = listLanInterfaces();
     const value = primaryLanAddress(interfaces).then((automaticLanAddress) => ({ interfaces, automaticLanAddress }));
     // Share the in-flight lookup. The TTL starts when discovery finishes.
@@ -97,20 +101,21 @@ export class SettingsService {
   private async apply(patch: Partial<HostSettings>): Promise<HostSettings> {
     const previous = this.current;
     const next = Object.assign(structuredClone(previous), patch);
-    if (next.lanEnabled && (patch.lanEnabled !== undefined || patch.lanInterface !== undefined)) {
-      const { interfaces, automaticLanAddress } = await this.discoverLan();
-      const available = next.lanInterface === null
-        ? automaticLanAddress !== null
-        : interfaces.some(({ address }) => address === next.lanInterface);
-      if (!available) throw new LanUnavailableError();
+    const changesLanChoice = patch.lanEnabled !== undefined || patch.lanInterface !== undefined;
+    if (changesLanChoice || patch.port !== undefined) {
+      const { interfaces, automaticLanAddress } = await this.refreshLanDiscovery();
+      if (next.lanEnabled && changesLanChoice) {
+        const available = next.lanInterface === null
+          ? automaticLanAddress !== null
+          : interfaces.some(({ address }) => address === next.lanInterface);
+        if (!available) throw new LanUnavailableError();
+      }
     }
     // The legacy contract fields mirror the canonical values.
     if (patch.notifications !== undefined && patch.alertSound === undefined) next.alertSound = next.notifications.sound;
     if (patch.alertSound !== undefined) next.notifications = { ...next.notifications, sound: patch.alertSound };
     await writeJsonAtomic(this.filePath, next);
     this.current = next;
-    if (next.lanEnabled !== previous.lanEnabled || next.lanInterface !== previous.lanInterface ||
-        next.port !== previous.port) this.lanDiscovery = undefined;
     const changedKeys = Object.keys(patch);
     const change: SettingsChange = { previous: structuredClone(previous), current: structuredClone(next), changedKeys };
     for (const listener of this.listeners) {

@@ -103,7 +103,7 @@ export type SettingsResponse = DashboardSettings & {
   lanInterfaces: readonly { name: string; address: string; family: 'IPv4' | 'IPv6'; virtual?: boolean }[];
   /** Whether the saved interface choice currently resolves to an address, even with LAN disabled. */
   lanResolvable?: boolean;
-  /** Address resolved when Automatic is selected and available. */
+  /** Address Automatic would choose, even when a manual interface is saved. */
   automaticLanAddress?: string | null;
   /** Saved listener settings differ from the settings loaded at host startup. */
   restartRequired?: boolean;

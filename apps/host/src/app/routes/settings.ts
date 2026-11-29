@@ -30,7 +30,7 @@ export function registerSettingsRoutes(
     return {
       ...current,
       lanInterfaces: interfaces.map(({ name, address, family, virtual }) => ({ name, address, family, virtual })),
-      automaticLanAddress: current.lanInterface === null ? automaticLanAddress : null,
+      automaticLanAddress,
       lanResolvable: current.lanInterface === null
         ? automaticLanAddress !== null
         : interfaces.some(({ address }) => address === current.lanInterface),

@@ -149,13 +149,14 @@ describe('pairing is host-only', () => {
         settings={{
           ...settingsFixture,
           lanInterface: '192.168.1.25',
+          automaticLanAddress: '192.168.1.42',
           lanInterfaces: [{ name: 'Wi-Fi', address: '192.168.1.42', family: 'IPv4' }],
         }}
         hostname="127.0.0.1"
         onSaved={noop}
       />,
     );
-    expect(html).toContain('Automatic (primary interface)');
+    expect(html).toContain('Automatic (192.168.1.42)');
     expect(html).toContain('<option value="192.168.1.42">Wi-Fi (192.168.1.42)</option>');
     expect(html).toContain('192.168.1.25 (unavailable)');
     expect(html).not.toMatch(/<select[^>]*disabled/);
@@ -178,7 +179,7 @@ describe('pairing is host-only', () => {
     expect(available).toContain('Automatic (192.168.1.42)');
     expect(available).toContain('WireGuard (10.0.0.2) — virtual — manual only');
     const unavailable = render(false, null);
-    expect(unavailable).toContain('Automatic (primary interface)');
+    expect(unavailable).toContain('Automatic (unavailable)');
     expect(unavailable).toContain('LAN interface unavailable');
   });
 

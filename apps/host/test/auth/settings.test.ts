@@ -10,8 +10,13 @@ import { SettingsService } from '../../src/settings/SettingsService.js';
 import { registerSettingsRoutes } from '../../src/app/routes/settings.js';
 import { resolveLanAddress } from '../../src/app/config.js';
 import { listLanInterfaces, primaryLanAddress } from '../../src/settings/LanInterfaces.js';
+import type { LanInterface } from '../../src/settings/LanInterfaces.js';
 
 const FAKE_LAN = '192.168.1.10';
+const WIFI: LanInterface = {
+  name: 'Wi-Fi', address: FAKE_LAN, family: 'IPv4', netmask: '255.255.255.0', cidr: null,
+  mac: '02:01:02:03:04:05', virtual: false,
+};
 const LOOPBACK_HOST = '127.0.0.1:4317';
 const LAN_HOST = `${FAKE_LAN}:4317`;
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -49,9 +54,7 @@ async function makeApp(): Promise<{
     rmSync(settings.filePath, { force: true });
     rmdirSync(dataDir);
   });
-  vi.mocked(listLanInterfaces).mockReturnValue([
-    { name: 'Wi-Fi', address: FAKE_LAN, family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '00:00:00:00:00:00', virtual: false },
-  ]);
+  vi.mocked(listLanInterfaces).mockReturnValue([WIFI]);
   vi.mocked(primaryLanAddress).mockResolvedValue(FAKE_LAN);
   return { app, settings, auth, settingsFile: join(dataDir, 'settings.json') };
 }
@@ -162,8 +165,8 @@ describe('settings routes', () => {
     expect(await resolveLanAddress(settings.read())).toBe(FAKE_LAN);
   });
 
-  it('shares LAN discovery across concurrent reads and validation, then refreshes on a LAN change or expiry', async () => {
-    const { app, settings } = await makeApp();
+  it('shares reads, refreshes once for a LAN PATCH, and caches its result for 30 seconds', async () => {
+    const { app } = await makeApp();
     const lookup = vi.mocked(primaryLanAddress).mockClear();
     const list = vi.mocked(listLanInterfaces).mockClear();
     let now = Date.now();
@@ -174,8 +177,12 @@ describe('settings routes', () => {
       expect(lookup).toHaveBeenCalledTimes(1);
       expect(list).toHaveBeenCalledTimes(1);
 
-      await settings.update({ lanEnabled: true });
-      expect(lookup).toHaveBeenCalledTimes(1);
+      now += 10_000;
+      const patch = await app.inject({ method: 'PATCH', url: '/api/v1/settings', payload: { lanEnabled: true } });
+      expect(patch.statusCode).toBe(200);
+      expect(patch.json()).toMatchObject({ lanResolvable: true, automaticLanAddress: FAKE_LAN });
+      expect(lookup).toHaveBeenCalledTimes(2);
+      expect(list).toHaveBeenCalledTimes(2);
       expect((await app.inject('/api/v1/settings')).json()).toMatchObject({ lanResolvable: true });
       expect(lookup).toHaveBeenCalledTimes(2);
 
@@ -190,6 +197,33 @@ describe('settings routes', () => {
     } finally {
       clock.mockRestore();
     }
+  });
+
+  it.each([null, FAKE_LAN])('validates LAN selection %s against newly disconnected and connected adapters', async (lanInterface) => {
+    const { app, settings, settingsFile } = await makeApp();
+    const manualAddress = '192.168.1.20';
+    const manual = { ...WIFI, name: 'Ethernet', address: manualAddress };
+    const list = vi.mocked(listLanInterfaces);
+    const lookup = vi.mocked(primaryLanAddress);
+    expect((await app.inject('/api/v1/settings')).json()).toMatchObject({ automaticLanAddress: FAKE_LAN });
+
+    list.mockReturnValue([]);
+    lookup.mockResolvedValue(null);
+    const patch = (choice: string | null) => app.inject({
+      method: 'PATCH', url: '/api/v1/settings', payload: { lanEnabled: true, lanInterface: choice },
+    });
+    expect((await patch(lanInterface)).statusCode).toBe(409);
+    expect(settings.read().lanEnabled).toBe(false);
+    expect(existsSync(settingsFile)).toBe(false);
+    expect((await app.inject('/api/v1/settings')).json()).toMatchObject({ lanResolvable: false, automaticLanAddress: null });
+
+    list.mockReturnValue([WIFI, manual]);
+    lookup.mockResolvedValue(FAKE_LAN);
+    const saved = await patch(manualAddress);
+    expect(saved.statusCode).toBe(200);
+    const expected = { lanInterface: manualAddress, lanResolvable: true, automaticLanAddress: FAKE_LAN };
+    expect(saved.json()).toMatchObject(expected);
+    expect((await app.inject('/api/v1/settings')).json()).toMatchObject(expected);
   });
 
   it('rejects enabling LAN without an available interface', async () => {

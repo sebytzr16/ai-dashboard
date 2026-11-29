@@ -7,6 +7,8 @@ import { join } from 'node:path';
 
 const VIRTUAL_INTERFACE_PREFIX = /^(?:br-|virbr|zt|wg|tun|tap|ppp|vboxnet|vmnet|lxdbr|cni|feth|utun|local area connection\s*\*)/i;
 const VIRTUAL_INTERFACE_DESCRIPTION = /\b(?:vethernet|wsl|hyper-v|docker|tailscale|zerotier|virtualbox|vmware|loopback|tap[- ]windows|wireguard|wintun|openvpn|wi-fi direct|nordlynx|netextender|globalprotect)/i;
+const WI_FI_INTERFACE_NAME = /^(?:wi[- ]?fi\b|wlan|en0$)/i;
+const ETHERNET_INTERFACE_NAME = /^(?:ethernet\b|eth|en)/i;
 const TAILSCALE_ULA_PREFIX = /^fd7a:115c:a1e0:/i;
 const ZERO_MAC = /^00(?::00){5}$/;
 const ROUTE_COMMAND_OPTIONS = { encoding: 'utf8', timeout: 750, windowsHide: true } as const;
@@ -51,14 +53,13 @@ export function listLanInterfaces(): LanInterface[] {
 /** Prefer a non-virtual private IPv4 address on the default route. */
 export async function primaryLanAddress(interfaces: readonly LanInterface[] = listLanInterfaces()): Promise<string | null> {
   const candidates = interfaces.filter(({ family, virtual }) => family === 'IPv4' && !virtual);
-  const [fallback] = candidates;
-  if (!fallback) return null;
+  const [first] = candidates;
+  if (!first) return null;
   const os = platform();
   const routes = await defaultIpv4Routes(os);
   const physical = os === 'linux'
     ? candidates.filter(({ name }) => existsSync(join('/sys/class/net', name, 'device')))
     : [];
-  if (routes === null) return physical[0]?.address ?? fallback.address;
 
   const byRoute = (eligible: readonly LanInterface[]) => {
     for (const route of routes) {
@@ -68,8 +69,13 @@ export async function primaryLanAddress(interfaces: readonly LanInterface[] = li
     }
     return null;
   };
-  // A single Wi-Fi interface can serve peers on its subnet without a default route.
-  return byRoute(physical) ?? byRoute(candidates) ?? (candidates.length === 1 ? fallback.address : null);
+  // Local peers can still connect when a VPN has replaced the physical default routes.
+  const fallbackCandidates = physical.length > 0 ? physical : candidates;
+  const [fallback = first] = fallbackCandidates;
+  return byRoute(physical) ?? byRoute(candidates) ??
+    fallbackCandidates.find(({ name }) => WI_FI_INTERFACE_NAME.test(name))?.address ??
+    fallbackCandidates.find(({ name }) => ETHERNET_INTERFACE_NAME.test(name))?.address ??
+    fallback.address;
 }
 
 interface Ipv4Route {
@@ -93,7 +99,7 @@ function sameIpv4Subnet(address: string, gateway: string, netmask: string): bool
   return (asNumber(address) & asNumber(netmask)) === (asNumber(gateway) & asNumber(netmask));
 }
 
-async function defaultIpv4Routes(os: ReturnType<typeof platform>): Promise<Ipv4Route[] | null> {
+async function defaultIpv4Routes(os: ReturnType<typeof platform>): Promise<Ipv4Route[]> {
   const routes: Ipv4Route[] = [];
   try {
     switch (os) {
@@ -102,7 +108,7 @@ async function defaultIpv4Routes(os: ReturnType<typeof platform>): Promise<Ipv4R
         const output = await runRouteCommand(executable, ['print', '-4']);
         for (const line of output.split(/\r?\n/)) {
           const [, gateway, address, metricText] = line.match(/^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\S+)\s+(\S+)\s+(\d+)\s*$/) ?? [];
-          if (!gateway || !address || !metricText || !isIPv4(gateway) || !isIPv4(address)) continue;
+          if (!gateway || gateway === '0.0.0.0' || !address || !metricText || !isIPv4(gateway) || !isIPv4(address)) continue;
           routes.push({ address, gateway, metric: Number(metricText) });
         }
         break;
@@ -124,11 +130,9 @@ async function defaultIpv4Routes(os: ReturnType<typeof platform>): Promise<Ipv4R
         if (name) routes.push({ name, metric: 0 });
         break;
       }
-      default:
-        return null;
     }
   } catch {
-    return null;
+    return [];
   }
   return routes.sort((left, right) => left.metric - right.metric);
 }
