@@ -166,6 +166,7 @@ export function WorkflowTaskList({
               : null;
             const age = formatRelativeAge(task.startedAt ?? task.assignedAt ?? null);
             const selectable = Boolean(task.ownerAgentId);
+            const taskTitle = maskTaskTitle(task.title, privacyMode);
             return (
               <button
                 key={task.id}
@@ -178,10 +179,10 @@ export function WorkflowTaskList({
                 disabled={!selectable}
                 title={selectable ? `Select ${name}` : 'No owner agent reported'}
               >
-                <span className="wf-task-title truncate">{maskTaskTitle(task.title, privacyMode)}</span>
-                <span className="wf-task-agent truncate">{name}</span>
+                <span className="wf-task-title truncate" title={taskTitle}>{taskTitle}</span>
+                <span className="wf-task-agent truncate" title={name}>{name}</span>
                 <span className="wf-task-worktree">
-                  {worktreeLabel ? <Tag>{worktreeLabel}</Tag> : <span className="faint">—</span>}
+                  {worktreeLabel ? <Tag title={worktreeLabel}>{worktreeLabel}</Tag> : <span className="faint">—</span>}
                 </span>
                 <span className="wf-task-status"><Tag tone={TASK_STATUS_TONE[task.status]}>{TASK_STATUS_LABEL[task.status]}</Tag></span>
                 <span className="wf-task-age tabular">{age ?? '—'}</span>
@@ -329,7 +330,7 @@ function RelationshipNodeRow({
         onClick={() => onSelectAgent(node.agent.id)}
       >
         <Bot size={14} aria-hidden="true" />
-        <span className="truncate">{name}</span>
+        <span className="truncate" title={name}>{name}</span>
         {node.children.length > 0 ? <Tag tone="iris">{node.children.length} report{node.children.length === 1 ? '' : 's'}</Tag> : null}
         {isReviewer ? <Tag tone="amber">reviewer</Tag> : null}
         <StatusChip status={node.agent.status} compact />

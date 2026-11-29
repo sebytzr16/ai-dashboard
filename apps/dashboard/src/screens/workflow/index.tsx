@@ -171,16 +171,19 @@ export function Workflow() {
   }
 
   return (
-    <div className="page workflow-page">
-      <header className="page-header">
-        <div className="grow">
-          <h1 className="page-title">Workflow</h1>
-          <p className="page-subtitle">Task pipeline, agent relationships and worktree changes for the current WorkSession.</p>
-        </div>
+    <div className="page workflow-page wf-fill">
+      <header className="page-header wf-header">
+        <h1 className="page-title">Workflow</h1>
         <Tag tone={pill.status === 'demo' ? 'iris' : pill.status === 'connected' ? 'mint' : 'amber'}>
           <Radio size={12} aria-hidden="true" />
           {pill.label}
         </Tag>
+        <p
+          className="page-subtitle wf-header-subtitle truncate"
+          title="Task pipeline, agent relationships and worktree changes for the current WorkSession."
+        >
+          Task pipeline, agent relationships and worktree changes for the current WorkSession.
+        </p>
       </header>
 
       {agentsAll.length === 0 ? (
@@ -228,7 +231,7 @@ export function Workflow() {
               title={(
                 <span className="wf-agent-title">
                   <span className="wf-avatar" aria-hidden="true"><Bot size={18} /></span>
-                  <span className="truncate">{selectedName ?? 'No agent selected'}</span>
+                  <span className="truncate" title={selectedName ?? 'No agent selected'}>{selectedName ?? 'No agent selected'}</span>
                 </span>
               )}
               subtitle={selectedAgent
@@ -258,7 +261,7 @@ export function Workflow() {
                     <div className="wf-agent-meta-item">
                       <span className="metric-label">Worktree</span>
                       <span className="truncate">
-                        {git?.branch ? <Tag tone="iris">{git.branch}</Tag> : <span className="faint">—</span>}
+                        {git?.branch ? <Tag tone="iris" title={git.branch}>{git.branch}</Tag> : <span className="faint">—</span>}
                       </span>
                     </div>
                     <div className="wf-agent-meta-item">

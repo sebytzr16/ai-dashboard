@@ -1,7 +1,80 @@
 /* Workflow screen — layout only; colours come from styles/tokens.css. */
 
+/*
+ * TIGHT-WORKFLOW: the wall tablet (Galaxy Tab S5e, 1280x800 CSS landscape) needs a
+ * single-row header, tighter card spacing and a progress panel that absorbs the
+ * height left between the shell top bar, the bottom nav and the page header.
+ * --wf-fill-height is the fallback estimate (100dvh minus top bar, nav, main
+ * padding and header); the page still scrolls for the cards below, so nothing is
+ * hidden when the task list or the event feed is long.
+ */
+
 .workflow-page {
+  --wf-fill-height: calc(100dvh - 12rem);
   min-width: 0;
+  max-width: 100%;
+}
+
+/* The shell hides the bottom nav and shows the tab strip from 1200px up. */
+@media (min-width: 1200px) {
+  .workflow-page {
+    --wf-fill-height: calc(100dvh - 8rem);
+  }
+}
+
+.workflow-page.wf-fill {
+  gap: var(--space-2);
+  min-height: var(--wf-fill-height);
+}
+
+/* Title, connection pill and subtitle share one row while the width allows it. */
+.wf-header {
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  min-width: 0;
+}
+
+.wf-header .page-title {
+  font-size: var(--text-lg);
+}
+
+.wf-header-subtitle {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+/* Tighter card spacing on the tablet (shared spacing tokens, smaller steps). */
+.workflow-page .panel-head {
+  padding: var(--space-3) var(--space-3) 0;
+}
+
+.workflow-page .panel-body {
+  padding: var(--space-2) var(--space-3) var(--space-3);
+}
+
+.workflow-page .stat-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: var(--space-2);
+}
+
+/* The pipeline is the main area: it grows into the space the shell leaves free. */
+.workflow-page.wf-fill > .wf-progress {
+  flex: 1 1 auto;
+  min-height: 12rem;
+}
+
+.workflow-page.wf-fill > .wf-progress > .panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.workflow-page.wf-fill > .wf-progress .wf-stages {
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: stretch;
 }
 
 /* ---------- pipeline ---------- */
@@ -20,8 +93,8 @@
   align-items: flex-start;
   justify-content: center;
   gap: 2px;
-  min-height: 68px;
-  padding: var(--space-2) var(--space-5) var(--space-2) var(--space-5);
+  min-height: 56px;
+  padding: var(--space-1) var(--space-5);
   border: 0;
   border-radius: 2px;
   background: var(--panel-muted);
@@ -191,7 +264,7 @@
 .wf-primary {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-4);
+  gap: var(--space-2);
   min-width: 0;
 }
 
@@ -224,7 +297,7 @@
 .wf-agent-body {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-2);
   min-width: 0;
 }
 
