@@ -63,10 +63,38 @@ export function eventCategory(type: EventType): TimelineCategory {
   return CATEGORY_BY_TYPE[type];
 }
 
-/** Group panel sizing: one visible subagent row per 70 px of panel height. */
+/** Fallback subagent row pitch, used only until a rendered row has been measured. */
 export const GROUP_ROW_PITCH = 70;
 /** Before the first measurement the panel keeps the historical glance size. */
 export const GROUP_FALLBACK_ROWS = 4;
+/** Height reserved for the "+N more" line (text plus the table gap above it). */
+export const GROUP_MORE_LINE_HEIGHT = 24;
+
+/**
+ * Visible subagent rows for the space the table actually has: the panel measures its
+ * own height and subtracts the header and the rendered footer before calling this.
+ * `rowPitch` is measured from a real row (height + gap); the old 70 px constant made
+ * the table show three rows even when the cell had room for all eight.
+ */
+export function groupRowsForTable(
+  tableHeight: number | null | undefined,
+  memberCount: number,
+  rowPitch: number = GROUP_ROW_PITCH,
+): number {
+  if (memberCount <= 0) return 0;
+  if (tableHeight === null || tableHeight === undefined
+    || !Number.isFinite(tableHeight) || tableHeight <= 0) {
+    return Math.min(memberCount, GROUP_FALLBACK_ROWS);
+  }
+  const pitch = Number.isFinite(rowPitch) && rowPitch > 0 ? rowPitch : GROUP_ROW_PITCH;
+  const fitting = Math.floor(tableHeight / pitch);
+  if (fitting >= memberCount) return memberCount;
+  // Some members stay behind "+N more"; that line also needs room in the table.
+  return Math.max(
+    1,
+    Math.min(memberCount, Math.floor(Math.max(0, tableHeight - GROUP_MORE_LINE_HEIGHT) / pitch)),
+  );
+}
 
 /**
  * Visible subagent rows for a panel of `availableHeight` px, capped by the member

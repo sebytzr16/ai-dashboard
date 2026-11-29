@@ -172,6 +172,27 @@ describe('fullscreen toggle', () => {
     expect(container.querySelector('button')).toBeNull();
   });
 
+  it('is hidden when Chrome reports display-mode fullscreen without an element fullscreen', async () => {
+    installFullscreen(true);
+    installMatchMedia((query) => query === '(display-mode: fullscreen)');
+    await render(<FullscreenButton />);
+    expect(container.querySelector('button')).toBeNull();
+  });
+
+  it('keeps the Exit button while an element is fullscreen even though display-mode reports fullscreen', async () => {
+    const fs = installFullscreen(true);
+    // Chrome reports display-mode fullscreen only while the element is fullscreen.
+    installMatchMedia((query) => query === '(display-mode: fullscreen)' && fs.element !== null);
+    fs.element = document.documentElement;
+    await render(<FullscreenButton />);
+
+    const exit = buttonByLabel('Exit full screen');
+    expect(exit).not.toBeNull();
+    await click(exit as HTMLElement);
+    expect(fs.exits).toBe(1);
+    expect(buttonByLabel('Enter full screen')).not.toBeNull();
+  });
+
   it('re-enters from the stored preference on the first pointerdown only', async () => {
     const fs = installFullscreen(true);
     installMatchMedia();

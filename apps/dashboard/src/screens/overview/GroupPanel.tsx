@@ -9,7 +9,7 @@ import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatusChip, Tag, formatCompact,
 } from '../../components/ui';
 import { Sparkline, lastValue } from '../../components/charts';
-import { groupVisibleRows } from './helpers';
+import { GROUP_ROW_PITCH, groupRowsForTable, groupVisibleRows } from './helpers';
 
 interface GroupRowProps {
   agentId: string;
@@ -63,35 +63,76 @@ export interface GroupPanelProps {
   height?: number;
 }
 
+interface GroupTableFit {
+  /** Free height of the table after the panel header and the rendered footer. */
+  tableHeight: number;
+  /** Measured row height plus the table gap. */
+  rowPitch: number;
+}
+
 export const GroupPanel = memo(function GroupPanel({ groupId, availableHeight, height }: GroupPanelProps) {
   const group = useDashboard((state) => selectGroup(state, groupId));
   const snapshot = useDashboard((state) => state.snapshot);
   const series = useDashboard((state) => state.series);
   const bodyRef = useRef<HTMLDivElement>(null);
-  const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
+  const tableRef = useRef<HTMLDivElement>(null);
+  const summaryRef = useRef<HTMLDivElement>(null);
+  const [tableFit, setTableFit] = useState<GroupTableFit | null>(null);
 
   useEffect(() => {
-    const element = bodyRef.current;
-    const panel = element?.closest<HTMLElement>('.panel');
-    if (!panel) return;
-    const apply = (height: number): void => {
-      if (!Number.isFinite(height) || height <= 0) return;
-      const next = Math.round(height);
-      setMeasuredHeight((previous) => (previous === next ? previous : next));
+    const body = bodyRef.current;
+    const panel = body?.closest<HTMLElement>('.panel');
+    if (!body || !panel) return;
+
+    const measure = (): void => {
+      const table = tableRef.current;
+      if (!table) return;
+      const bodyRect = body.getBoundingClientRect();
+      if (bodyRect.height <= 0) return;
+
+      const bodyStyles = window.getComputedStyle(body);
+      const bodyGap = Number.parseFloat(bodyStyles.rowGap || bodyStyles.gap) || 0;
+      const tableRect = table.getBoundingClientRect();
+      const summaryRect = summaryRef.current?.getBoundingClientRect() ?? null;
+      // Landscape cells place the summary beside the table; portrait stacks it below.
+      const summaryBelow = Boolean(
+        summaryRect && summaryRect.height > 0 && summaryRect.top >= tableRect.bottom - 1,
+      );
+      const footerHeight = summaryBelow && summaryRect
+        ? summaryRect.height + bodyGap
+        : 0;
+
+      const headHeight = table.querySelector<HTMLElement>('.group-table-head')
+        ?.getBoundingClientRect().height ?? 0;
+      const tableStyles = window.getComputedStyle(table);
+      const rowGap = Number.parseFloat(tableStyles.rowGap || tableStyles.gap) || 0;
+      const rowHeight = table.querySelector<HTMLElement>('.group-row')
+        ?.getBoundingClientRect().height ?? 0;
+      const rowPitch = rowHeight > 0 ? rowHeight + rowGap : GROUP_ROW_PITCH;
+
+      const next: GroupTableFit = {
+        tableHeight: Math.round(Math.max(0, bodyRect.height - footerHeight - headHeight - rowGap)),
+        rowPitch: Math.round(rowPitch * 10) / 10,
+      };
+      setTableFit((previous) => (
+        previous && previous.tableHeight === next.tableHeight && previous.rowPitch === next.rowPitch
+          ? previous
+          : next
+      ));
     };
-    const measureFallback = (): void => {
-      apply(panel.clientHeight || panel.getBoundingClientRect().height);
+
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    observer?.observe(panel);
+    window.addEventListener('resize', measure);
+    document.addEventListener('fullscreenchange', measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+      document.removeEventListener('fullscreenchange', measure);
     };
-    measureFallback();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver((entries) => {
-      const height = entries[0]?.contentRect.height ?? 0;
-      if (height > 0) apply(height);
-      else measureFallback();
-    });
-    observer.observe(panel);
-    return () => observer.disconnect();
-  }, []);
+    // Re-attach when the group body first mounts (the unavailable state has no body).
+  }, [group?.id]);
 
   // Streamed events replace the snapshot wrapper but leave rollups/groups/agents
   // untouched, so memoize on those identities instead of the wrapper.
@@ -115,7 +156,11 @@ export const GroupPanel = memo(function GroupPanel({ groupId, availableHeight, h
   }
 
   const members = group.agentIds;
-  const visibleCount = groupVisibleRows(availableHeight ?? height ?? measuredHeight, members.length);
+  const visibleCount = availableHeight !== undefined || height !== undefined
+    ? groupVisibleRows(availableHeight ?? height, members.length)
+    : tableFit
+      ? groupRowsForTable(tableFit.tableHeight, members.length, tableFit.rowPitch)
+      : groupVisibleRows(null, members.length);
   const visible = members.slice(0, visibleCount);
   const hiddenCount = members.length - visibleCount;
 
@@ -132,7 +177,7 @@ export const GroupPanel = memo(function GroupPanel({ groupId, availableHeight, h
       )}
     >
       <div className="group-body" ref={bodyRef}>
-        <div className="group-table" role="table" aria-label={`${group.name} subagents`}>
+        <div className="group-table" role="table" aria-label={`${group.name} subagents`} ref={tableRef}>
           <div className="group-table-head" role="row">
             <span role="columnheader">Subagent</span>
             <span role="columnheader" className="group-col-worktree">Worktree</span>
@@ -154,7 +199,7 @@ export const GroupPanel = memo(function GroupPanel({ groupId, availableHeight, h
           ) : null}
         </div>
 
-        <div className="group-summary">
+        <div className="group-summary" ref={summaryRef}>
           <div className="group-summary-metric">
             <span className="group-summary-label">Group tokens</span>
             <div className="group-summary-value">

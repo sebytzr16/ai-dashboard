@@ -48,12 +48,17 @@ export function canEnterFullscreen(): boolean {
   return typeof document !== 'undefined' && document.fullscreenEnabled === true;
 }
 
-/** True when the page already runs as an installed PWA, where a fullscreen button is noise. */
+/**
+ * True when the page already runs as an installed PWA, where a fullscreen button is noise.
+ * Chrome also reports `(display-mode: fullscreen)` while an element is fullscreen through the
+ * Fullscreen API; that state still needs the top-bar Exit button, so it only counts as an
+ * installed display while no element is fullscreen.
+ */
 export function isInstalledDisplay(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
   try {
-    return window.matchMedia('(display-mode: fullscreen)').matches
-      || window.matchMedia('(display-mode: standalone)').matches;
+    if (window.matchMedia('(display-mode: standalone)').matches) return true;
+    return window.matchMedia('(display-mode: fullscreen)').matches && !isFullscreenActive();
   } catch {
     return false;
   }

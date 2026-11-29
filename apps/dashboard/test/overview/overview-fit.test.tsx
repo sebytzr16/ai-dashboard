@@ -5,7 +5,9 @@ import type { AgentGroup, AgentInstance, DashboardSnapshot, Measured, MetricRoll
 import { GroupPanel } from '../../src/screens/overview/GroupPanel';
 import { StatRow } from '../../src/screens/overview/StatRow';
 import { Overview } from '../../src/screens/overview';
-import { GROUP_FALLBACK_ROWS, groupVisibleRows } from '../../src/screens/overview/helpers';
+import {
+  GROUP_FALLBACK_ROWS, groupRowsForTable, groupVisibleRows,
+} from '../../src/screens/overview/helpers';
 
 /**
  * Same fixed-store approach as overview-render.test.tsx: server rendering cannot
@@ -127,6 +129,14 @@ describe('fit-to-viewport root', () => {
     expect(overviewCss).toMatch(/\.page\.overview-fit \.agent-panel,\s*\.page\.overview-fit \.group-panel \{[\s\S]*?container-type: size/);
   });
 
+  it('grows the panel body and the agent chart into the cell so there is no dead space', () => {
+    // Without a growing body the chart stopped at its 60 px minimum and left the
+    // bottom of tall single-agent cells empty.
+    expect(overviewCss).toMatch(/\.page\.overview-fit \.panel-body \{[^}]*flex: 1 1 auto/);
+    expect(overviewCss).toMatch(/\.page\.overview-fit \.agent-panel \.agent-chart \{[^}]*flex: 1 1 60px/);
+    expect(overviewCss).toMatch(/\.page\.overview-fit \.agent-panel \.agent-chart \{[^}]*min-height: 60px/);
+  });
+
   it('spans filled panels when fewer than four are configured', () => {
     expect(overviewCss).toMatch(/\.page\.overview-fit > \.overview-panels\[data-filled="1"\] > \.panel/);
     expect(overviewCss).toMatch(/\.page\.overview-fit > \.overview-panels\[data-filled="2"\] > \.add-panel/);
@@ -165,6 +175,19 @@ describe('group panel row adaptation', () => {
     expect(groupVisibleRows(null, 10)).toBe(GROUP_FALLBACK_ROWS);
     expect(groupVisibleRows(0, 10)).toBe(GROUP_FALLBACK_ROWS);
     expect(groupVisibleRows(220, 0)).toBe(0);
+  });
+
+  it('fills the measured table area using the real row pitch', () => {
+    // The old 70 px-per-row heuristic showed 3 rows for 250 px even though eight
+    // ~30 px rows fit; the measured table area must show all members.
+    expect(groupRowsForTable(250, 8, 30)).toBe(8);
+    expect(groupRowsForTable(368, 8, 26)).toBe(8);
+    // Hidden members still leave room for the "+N more" line.
+    expect(groupRowsForTable(120, 8, 30)).toBe(3);
+    expect(groupRowsForTable(120, 2, 30)).toBe(2);
+    expect(groupRowsForTable(null, 8)).toBe(GROUP_FALLBACK_ROWS);
+    expect(groupRowsForTable(0, 8)).toBe(GROUP_FALLBACK_ROWS);
+    expect(groupRowsForTable(250, 0, 30)).toBe(0);
   });
 
   it('shows three rows and the remaining ones behind +N more at 220 px', () => {

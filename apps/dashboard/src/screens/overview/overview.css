@@ -199,7 +199,11 @@
   gap: var(--space-1) var(--space-2);
 }
 
+/* The panel is a flex column: the body has to grow into the cell, otherwise a
+   single-agent panel leaves the bottom of the cell empty and the chart cannot
+   fill the remaining height. */
 .page.overview-fit .panel-body {
+  flex: 1 1 auto;
   padding: 6px 12px 10px;
   min-height: 0;
   overflow: hidden;
@@ -247,6 +251,15 @@
 
 .page.overview-fit .agent-panel .metric-block {
   min-height: 0;
+}
+
+/* Narrow portrait cells stack the metrics: the throughput block (and its chart)
+   takes the leftover height, the tokens/context block keeps its content size. */
+@container panel (max-width: 460px) {
+  .page.overview-fit .agent-panel .agent-metrics {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
 }
 
 .page.overview-fit .agent-panel .metric-block:first-child {
