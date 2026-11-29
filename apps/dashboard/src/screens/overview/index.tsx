@@ -1,4 +1,4 @@
-import { Plus, Sparkles } from 'lucide-react';
+import { Sparkles } from 'lucide-react';
 import { useMemo } from 'react';
 import type { RefCallback } from 'react';
 import { useDashboard } from '../../store';
@@ -13,22 +13,8 @@ import { GroupPanel } from './GroupPanel';
 import { StatRow } from './StatRow';
 import { TimelineStrip } from './TimelineStrip';
 import { useOverviewFit } from './useOverviewFit';
+import { AddPanelTile } from './PanelPin';
 import './overview.css';
-
-function AddPanelTile() {
-  return (
-    <button
-      type="button"
-      className="add-panel"
-      onClick={() => navigate('/settings')}
-      aria-label="Panel slot — panels fill automatically from active agents and groups"
-    >
-      <span className="add-panel-icon" aria-hidden="true"><Plus size={18} /></span>
-      <span className="bold">Panel slot</span>
-      <span className="xs">Panels fill automatically from active agents and groups.</span>
-    </button>
-  );
-}
 
 function OverviewSkeleton({ rootRef }: { rootRef: RefCallback<HTMLDivElement> }) {
   return (
@@ -70,6 +56,10 @@ export function Overview() {
     (panel) => panel.target?.kind === 'agent' || panel.target?.kind === 'group',
   );
 
+  const freeSlot = panels.find(
+    (panel) => panel.target?.kind !== 'agent' && panel.target?.kind !== 'group',
+  )?.slot ?? null;
+
   if (!snapshot) {
     if (connection === 'disconnected' || connection === 'reconnecting') {
       return (
@@ -106,15 +96,16 @@ export function Overview() {
       <StatRow compact />
       <div className="overview-panels" aria-label="Monitoring panels" data-filled={filledPanels.length}>
         {filledPanels.map((panel) => {
+          const placement = { slot: panel.slot, pinned: panel.pinned };
           if (panel.target?.kind === 'agent') {
-            return <AgentPanel key={panel.panelId} agentId={panel.target.id} />;
+            return <AgentPanel key={`slot-${panel.slot}`} agentId={panel.target.id} placement={placement} />;
           }
           if (panel.target?.kind === 'group') {
-            return <GroupPanel key={panel.panelId} groupId={panel.target.id} />;
+            return <GroupPanel key={`slot-${panel.slot}`} groupId={panel.target.id} placement={placement} />;
           }
-          return <AddPanelTile key={panel.panelId} />;
+          return null;
         })}
-        {filledPanels.length < panels.length ? <AddPanelTile key="add-panel" /> : null}
+        {freeSlot ? <AddPanelTile key="add-panel" slot={freeSlot} /> : null}
       </div>
       <TimelineStrip maxRows={landscape ? 6 : 4} />
     </div>

@@ -9,6 +9,7 @@ import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatusChip, Tag, formatCompact,
 } from '../../components/ui';
 import { Sparkline, lastValue } from '../../components/charts';
+import { PanelPinMenu, type PanelPlacement } from './PanelPin';
 import { GROUP_ROW_PITCH, groupRowsForTable } from './helpers';
 
 interface GroupRowProps {
@@ -57,6 +58,7 @@ const GroupRow = memo(function GroupRow({ agentId, index }: GroupRowProps) {
 
 export interface GroupPanelProps {
   groupId: string;
+  placement?: PanelPlacement;
 }
 
 interface GroupTableFit {
@@ -79,7 +81,7 @@ function contentHeight(element: HTMLElement): number {
   return span > 0 ? span : element.getBoundingClientRect().height;
 }
 
-export const GroupPanel = memo(function GroupPanel({ groupId }: GroupPanelProps) {
+export const GroupPanel = memo(function GroupPanel({ groupId, placement }: GroupPanelProps) {
   const group = useDashboard((state) => selectGroup(state, groupId));
   const snapshot = useDashboard((state) => state.snapshot);
   const series = useDashboard((state) => state.series);
@@ -182,6 +184,7 @@ export const GroupPanel = memo(function GroupPanel({ groupId }: GroupPanelProps)
           {`${activeCount} active subagent${activeCount === 1 ? '' : 's'}`}
         </Tag>
       )}
+      actions={placement ? <PanelPinMenu {...placement} target={{ kind: 'group', id: groupId }} name={group.name} /> : undefined}
     >
       <div className="group-body" ref={bodyRef}>
         <div className="group-table" role="table" aria-label={`${group.name} subagents`} ref={tableRef}>

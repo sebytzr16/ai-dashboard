@@ -82,6 +82,8 @@ export interface ResolvedPanel {
   slot: 1 | 2 | 3 | 4;
   panelId: Id;
   target: PanelTarget | null;
+  /** True when the target comes from a saved pin rather than auto-assignment. */
+  pinned: boolean;
 }
 
 export interface ContextUsage {
@@ -464,43 +466,26 @@ function targetKey(target: PanelTarget): string {
 }
 
 /**
- * Panel targets in slot order. Configured targets win when their entity is still in
- * the snapshot; only the slots whose target was invalidated by a WorkSession switch
- * are auto-filled, so persisted choices in other slots are preserved. With nothing
- * valid configured, the dashboard auto-assigns teams (a parent with at least two
- * worker children) from the largest down, then the busiest agents that no chosen
- * group already shows.
+ * Panel targets in slot order. A configured target whose agent/group is still in
+ * the snapshot is pinned to its slot. Every other slot auto-fills: teams (a parent
+ * with at least two worker children) from the largest down, then the busiest agents,
+ * skipping anything a pinned or earlier panel already shows.
  */
 export function resolvePanels(
   snapshot: DashboardSnapshot | null,
   configured: readonly DashboardPanel[] | null,
 ): ResolvedPanel[] {
   const source = configured ?? snapshot?.panels ?? [];
-  const invalidSlots = new Set<number>();
-  const panels: readonly DashboardPanel[] = snapshot
-    ? source.map((panel) => {
-        if (panel.target && !targetInSnapshot(snapshot, panel.target)) {
-          invalidSlots.add(panel.slot);
-          return { ...panel, target: null };
-        }
-        return panel;
-      })
-    : source;
-  const hasConfiguredTarget = panels.some((panel) => panel.target !== null);
-  if (!hasConfiguredTarget) {
-    const targets = autoTargets(snapshot);
-    return PANEL_SLOTS.map((slot, index) => ({
-      slot,
-      panelId: `auto-${slot}`,
-      target: targets[index] ?? null,
-    }));
+  const pinned = new Map<number, DashboardPanel & { target: PanelTarget }>();
+  for (const panel of source) {
+    const target = panel.target;
+    if (!target || pinned.has(panel.slot)) continue;
+    if (snapshot && !targetInSnapshot(snapshot, target)) continue;
+    pinned.set(panel.slot, { ...panel, target });
   }
-  // Auto-assign only the invalidated slots, skipping targets already kept elsewhere.
   const used = new Set<string>();
   const usedAgents = new Set<Id>();
-  for (const panel of panels) {
-    const target = panel.target;
-    if (!target) continue;
+  for (const { target } of pinned.values()) {
     used.add(targetKey(target));
     if (target.kind === 'agent') usedAgents.add(target.id);
     if (target.kind === 'group') {
@@ -509,26 +494,42 @@ export function resolvePanels(
     }
   }
   const knownGroups = snapshot?.groups ?? [];
-  const available = invalidSlots.size > 0 && snapshot
-    ? autoTargets(snapshot).filter((target) => {
-        if (used.has(targetKey(target))) return false;
-        if (target.kind === 'agent') return !usedAgents.has(target.id);
-        const group = knownGroups.find((candidate) => candidate.id === target.id);
-        return !group || !group.agentIds.some((id) => usedAgents.has(id));
-      })
-    : [];
+  const available = autoTargets(snapshot).filter((target) => {
+    if (used.has(targetKey(target))) return false;
+    if (target.kind === 'agent') return !usedAgents.has(target.id);
+    const group = knownGroups.find((candidate) => candidate.id === target.id);
+    return !group || !group.agentIds.some((id) => usedAgents.has(id));
+  });
   let cursor = 0;
   return PANEL_SLOTS.map((slot) => {
-    const panel = panels.find((candidate) => candidate.slot === slot);
-    if (!panel?.target && invalidSlots.has(slot)) {
-      return { slot, panelId: `auto-${slot}`, target: available[cursor++] ?? null };
-    }
-    return {
-      slot,
-      panelId: panel?.id ?? `empty-${slot}`,
-      target: panel?.target ?? null,
-    };
+    const panel = pinned.get(slot);
+    if (panel) return { slot, panelId: panel.id, target: panel.target, pinned: true };
+    return { slot, panelId: `auto-${slot}`, target: available[cursor++] ?? null, pinned: false };
   });
+}
+
+/**
+ * The configured panel list after pinning `target` into `slot` (or unpinning the
+ * slot when `target` is null). The same target is unpinned from any other slot,
+ * so each entity shows once; ids stay unique and at most four panels remain.
+ */
+export function pinPanelTarget(
+  current: readonly DashboardPanel[] | null,
+  slot: 1 | 2 | 3 | 4,
+  target: PanelTarget | null,
+): DashboardPanel[] {
+  const key = target ? targetKey(target) : null;
+  const kept = (current ?? []).filter((panel) =>
+    panel.target !== null &&
+    panel.slot !== slot &&
+    targetKey(panel.target) !== key);
+  if (target) {
+    const ids = new Set(kept.map((panel) => panel.id));
+    let id = `pin-${slot}`;
+    for (let n = 2; ids.has(id); n += 1) id = `pin-${slot}-${n}`;
+    kept.push({ id, slot, target });
+  }
+  return kept.sort((a, b) => a.slot - b.slot).slice(0, PANEL_SLOTS.length);
 }
 
 export function selectPanels(state: DashboardStore): ResolvedPanel[] {

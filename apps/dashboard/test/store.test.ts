@@ -6,7 +6,7 @@ import { useDashboard } from '../src/store';
 import { maskAgentName, maskPath, maskProjectName, maskWorktreeLabel, PRIVACY_PLACEHOLDER } from '../src/store/privacy';
 import { pointsFromSamples, appendPoints, CHART_WINDOW_MS } from '../src/store/metrics';
 import {
-  connectionPill, resolvePanels, selectGroupAggregate, selectWorkSessionCost, selectWorkSessionCostSample,
+  connectionPill, pinPanelTarget, resolvePanels, selectGroupAggregate, selectWorkSessionCost, selectWorkSessionCostSample,
 } from '../src/store/selectors';
 
 const WORK_SESSION = {
@@ -349,8 +349,10 @@ describe('panel resolution', () => {
     const panels = resolvePanels(snapshot, [
       { id: 'panel:2', slot: 2, target: { kind: 'agent', id: 'a2' } },
     ]);
-    expect(panels[1]?.target).toEqual({ kind: 'agent', id: 'a2' });
-    expect(panels[0]?.target).toBeNull();
+    expect(panels[1]).toEqual({ slot: 2, panelId: 'panel:2', target: { kind: 'agent', id: 'a2' }, pinned: true });
+    // Unpinned slots still auto-fill around the pin, without repeating it.
+    expect(panels[0]).toEqual({ slot: 1, panelId: 'auto-1', target: { kind: 'agent', id: 'a1' }, pinned: false });
+    expect(panels[2]?.target).toBeNull();
   });
 
   it('auto-fills only the slots whose configured target was invalidated', () => {
@@ -360,12 +362,52 @@ describe('panel resolution', () => {
       { id: 'panel:2', slot: 2, target: { kind: 'agent', id: 'gone' } },
       { id: 'panel:3', slot: 3, target: null },
     ]);
-    expect(panels[0]).toEqual({ slot: 1, panelId: 'panel:1', target: { kind: 'agent', id: 'live' } });
+    expect(panels[0]).toEqual({ slot: 1, panelId: 'panel:1', target: { kind: 'agent', id: 'live' }, pinned: true });
     // The stale slot is filled with an agent the kept slot does not already show.
-    expect(panels[1]).toEqual({ slot: 2, panelId: 'auto-2', target: { kind: 'agent', id: 'other' } });
-    // A configured-but-empty slot was not invalidated, so it is left alone.
+    expect(panels[1]).toEqual({ slot: 2, panelId: 'auto-2', target: { kind: 'agent', id: 'other' }, pinned: false });
+    // Nothing is left to show in the remaining slots.
     expect(panels[2]?.target).toBeNull();
     expect(panels[3]?.target).toBeNull();
+  });
+});
+
+describe('panel pinning', () => {
+  const a = { kind: 'agent', id: 'a' } as const;
+  const b = { kind: 'agent', id: 'b' } as const;
+
+  it('pins a target into a slot and keeps other pins', () => {
+    const next = pinPanelTarget([{ id: 'pin-1', slot: 1, target: a }], 3, b);
+    expect(next).toEqual([
+      { id: 'pin-1', slot: 1, target: a },
+      { id: 'pin-3', slot: 3, target: b },
+    ]);
+  });
+
+  it('moves a target that is already pinned elsewhere', () => {
+    const next = pinPanelTarget([{ id: 'pin-1', slot: 1, target: a }], 2, a);
+    expect(next).toEqual([{ id: 'pin-2', slot: 2, target: a }]);
+  });
+
+  it('replaces the pin in the same slot and unpins with null', () => {
+    const current = [{ id: 'pin-1', slot: 1 as const, target: a }];
+    expect(pinPanelTarget(current, 1, b)).toEqual([{ id: 'pin-1', slot: 1, target: b }]);
+    expect(pinPanelTarget(current, 1, null)).toEqual([]);
+  });
+
+  it('keeps ids unique and drops empty entries', () => {
+    const next = pinPanelTarget([
+      { id: 'pin-2', slot: 1, target: a },
+      { id: 'blank', slot: 4, target: null },
+    ], 2, b);
+    expect(next.map((panel) => panel.id)).toEqual(['pin-2', 'pin-2-2']);
+  });
+
+  it('resolves a pin to its slot and auto-fills the rest', () => {
+    const snapshot = makeSnapshot({ agents: [agent('a', 'active'), agent('b', 'idle')] });
+    const panels = resolvePanels(snapshot, pinPanelTarget(null, 2, a));
+    expect(panels.map((panel) => [panel.target?.id ?? null, panel.pinned])).toEqual([
+      ['b', false], ['a', true], [null, false], [null, false],
+    ]);
   });
 });
 

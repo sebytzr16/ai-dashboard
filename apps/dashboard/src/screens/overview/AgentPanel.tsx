@@ -12,6 +12,7 @@ import {
 } from '../../components/ui';
 import { LineChart, lastValue } from '../../components/charts';
 import { navigate } from '../../app/router';
+import { PanelPinMenu, type PanelPlacement } from './PanelPin';
 
 const STATUS_LABEL: Readonly<Record<string, string>> = {
   connecting: 'connecting',
@@ -26,7 +27,7 @@ const STATUS_LABEL: Readonly<Record<string, string>> = {
   unknown: 'unknown',
 };
 
-export const AgentPanel = memo(function AgentPanel({ agentId }: { agentId: string }) {
+export const AgentPanel = memo(function AgentPanel({ agentId, placement }: { agentId: string; placement?: PanelPlacement }) {
   const agent = useDashboard((state) => selectAgent(state, agentId));
   const agentIndex = useDashboard((state) => (state.snapshot?.agents ?? []).findIndex((candidate) => candidate.id === agentId));
   const rollup = useDashboard((state) => findRollup(state.snapshot, 'agent', agentId));
@@ -77,6 +78,7 @@ export const AgentPanel = memo(function AgentPanel({ agentId }: { agentId: strin
           <span className="agent-role truncate">{role}</span>
         </div>
         <StatusChip status={agent.status} />
+        {placement ? <PanelPinMenu {...placement} target={{ kind: 'agent', id: agentId }} name={name} /> : null}
         <IconButton
           label={`Open ${name} details`}
           size="sm"

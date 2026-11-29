@@ -164,8 +164,8 @@ describe('fit-to-viewport root', () => {
   });
 
   it('does not count panel kinds the screen cannot render as filled', () => {
-    // A configured project/connection/runtimeSession target falls through to
-    // AddPanelTile, so it must leave the grid collapsed into one placeholder.
+    // A configured project/connection/runtimeSession target is not rendered, so it
+    // must not claim a filled cell; the agent auto-fills a free slot beside it.
     holder.state = storeState({
       snapshot: snapshot({ agents: [agent('a1', 'active')] }),
       configuredPanels: [
@@ -176,7 +176,7 @@ describe('fit-to-viewport root', () => {
       ],
     });
     const html = renderToStaticMarkup(<Overview />);
-    expect(html).toContain('class="overview-panels" aria-label="Monitoring panels" data-filled="0"');
+    expect(html).toContain('class="overview-panels" aria-label="Monitoring panels" data-filled="1"');
     expect((html.match(/class="add-panel"/g) ?? [])).toHaveLength(1);
   });
 });

@@ -149,6 +149,27 @@
   text-decoration: none;
 }
 .add-panel:hover { border-color: var(--outline-strong); background: rgba(26, 37, 56, .45); color: var(--text); }
+.add-panel { position: relative; }
+.add-panel:focus-within { border-color: var(--iris); color: var(--text); }
+/* Pin controls: a native select laid invisibly over its trigger keeps the
+   platform picker (touch friendly on the tablet) with our own visuals. */
+.panel-picker { position: relative; overflow: hidden; }
+.panel-picker:focus-within { outline: 2px solid var(--iris); outline-offset: 1px; }
+.panel-picker-select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  font-size: 1rem;
+}
+.panel-picker { color: var(--text-muted); }
+/* Group header stays one line: the title truncates before the badge or pin wrap. */
+.group-panel > .panel-head { flex-wrap: nowrap; }
+.group-panel > .panel-head > .panel-heading { flex-basis: 0; }
+.group-panel > .panel-head > .panel-actions { flex-wrap: nowrap; flex-shrink: 0; }
+.panel-picker[data-pinned="true"] { color: var(--iris); background: var(--iris-soft); }
 .add-panel-icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: var(--iris-soft); color: var(--iris); }
 
 /* ---------- unified timeline strip ---------- */
