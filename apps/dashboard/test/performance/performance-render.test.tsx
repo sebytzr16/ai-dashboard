@@ -1,0 +1,158 @@
+import { describe, expect, it, vi } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type {
+  AgentInstance, DashboardSnapshot, Measured, MetricRollup, MetricSample, Project,
+} from '@aidash/contracts';
+import { METRIC_NAMES } from '../../src/store/metrics';
+import { Performance } from '../../src/screens/performance';
+
+/**
+ * `Performance` subscribes through `useDashboard`. Zustand answers server renders from
+ * `getInitialState()`, so a store seeded with `applySnapshot` only ever reaches the
+ * loading skeleton; this suite swaps the hook for the fixed store state the fixture
+ * describes and still exercises the real selectors and panels.
+ */
+const holder = vi.hoisted(() => ({ state: {} as Record<string, unknown> }));
+
+vi.mock('../../src/store', () => ({
+  useDashboard: (selector: (state: unknown) => unknown) => selector(holder.state),
+}));
+
+const WORK_SESSION = {
+  id: 'ws1',
+  startedAt: '2026-11-28T09:00:00.000Z',
+  status: 'active' as const,
+  captureContent: false,
+  retainAnonymousAggregates: false,
+};
+
+const PROJECT: Project = { id: 'p1', name: 'Alpha', provenance: { quality: 'exact', method: 'reported' } };
+
+function makeSnapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnapshot {
+  return {
+    schemaVersion: 1,
+    mode: 'demo',
+    asOf: '2026-11-28T10:00:00.000Z',
+    throughHostSequence: 10,
+    workSession: WORK_SESSION,
+    integrations: [],
+    connections: [],
+    projects: [],
+    runtimeSessions: [],
+    agents: [],
+    groups: [],
+    panels: [],
+    tasks: [],
+    worktrees: [],
+    alerts: [],
+    notes: [],
+    rollups: [],
+    samples: [],
+    recentEvents: [],
+    ...overrides,
+  };
+}
+
+function agent(id: string, overrides: Partial<AgentInstance> = {}): AgentInstance {
+  return {
+    id,
+    workSessionId: 'ws1',
+    connectionId: 'connection:1',
+    name: `Agent ${id}`,
+    runtimeSessionIds: [],
+    parentAgentId: null,
+    status: 'active',
+    statusProvenance: { quality: 'exact', method: 'reported' },
+    lastObservedAt: '2026-11-28T09:59:00.000Z',
+    ...overrides,
+  };
+}
+
+function measured(value: number | null): Measured<number> {
+  return { value, quality: value === null ? 'unavailable' : 'exact' };
+}
+
+function rollup(scopeId: string, overrides: Partial<MetricRollup> = {}): MetricRollup {
+  return {
+    scope: { kind: 'agent', id: scopeId },
+    inputTokens: measured(null),
+    outputTokens: measured(null),
+    totalTokens: measured(null),
+    cacheReadTokens: measured(null),
+    cacheWriteTokens: measured(null),
+    reasoningTokens: measured(null),
+    tokensPerSecond: measured(null),
+    firstTokenLatencyMs: measured(null),
+    responseDurationMs: measured(null),
+    contextUsedTokens: measured(null),
+    contextMaxTokens: measured(null),
+    quotaUsedPercent: measured(null),
+    cost: { value: null, quality: 'unavailable' },
+    requests: measured(null),
+    errors: measured(null),
+    retries: measured(null),
+    activeAgents: measured(null),
+    ...overrides,
+  };
+}
+
+function projectRollup(overrides: Partial<MetricRollup> = {}): MetricRollup {
+  return { ...rollup('p1', overrides), scope: { kind: 'project', id: 'p1' } };
+}
+
+function costSample(amount: number): MetricSample {
+  return {
+    workSessionId: 'ws1',
+    metric: METRIC_NAMES.cost,
+    scope: { kind: 'workSession', id: 'ws1' },
+    source: {
+      integrationId: 'integration:1',
+      sourceVersion: null,
+      connectionId: 'connection:1',
+      sourceSessionId: null,
+      method: 'synthetic',
+    },
+    measurement: { value: amount, quality: 'estimated' },
+    unit: 'currency',
+    currency: 'USD',
+    periodStart: '2026-11-28T10:00:00.000Z',
+    periodEnd: '2026-11-28T10:00:00.000Z',
+    mode: 'cumulative',
+  };
+}
+
+/** Store state the screen actually reads: snapshot, samples, series and the scope. */
+function storeState(projectId: string | null): Record<string, unknown> {
+  return {
+    snapshot: makeSnapshot({
+      agents: [agent('a1', { projectId: 'p1' })],
+      projects: [PROJECT],
+      rollups: [
+        rollup('a1', { totalTokens: measured(1000) }),
+        projectRollup({ totalTokens: measured(1000) }),
+      ],
+    }),
+    samples: [costSample(1.5)],
+    series: {},
+    events: [],
+    projectId,
+    privacyMode: false,
+    connection: 'connected',
+  };
+}
+
+describe('performance scoping render', () => {
+  it('suppresses the WorkSession cost estimate once the view is project scoped', () => {
+    holder.state = storeState(null);
+    const unscoped = renderToStaticMarkup(<Performance />);
+    expect(unscoped).not.toContain('Loading performance');
+    expect(unscoped).toContain('Token usage, throughput and context for the current WorkSession.');
+    expect(unscoped).toContain('$1.50');
+
+    holder.state = storeState('p1');
+    const scoped = renderToStaticMarkup(<Performance />);
+    expect(scoped).not.toContain('Loading performance');
+    expect(scoped).toContain('Token usage, throughput and context for the current WorkSession.');
+    expect(scoped).not.toContain('$1.50');
+  });
+});
