@@ -18,7 +18,7 @@ describe('DiscoveryService', () => {
     writeFileSync(join(home, 'unrelated.txt'), 'must not be probed');
 
     const probed: string[] = [];
-    const service = new DiscoveryService({ home, appData: null }, (path) => {
+    const service = new DiscoveryService({ home, appData: null, env: {} }, (path) => {
       probed.push(path);
       const known = new Set([
         join(home, '.claude', 'projects'),
@@ -54,7 +54,7 @@ describe('DiscoveryService', () => {
   it('reports not found without throwing when nothing is installed', async () => {
     const home = fixtureHome();
     const probed: string[] = [];
-    const service = new DiscoveryService({ home, appData: null }, (path) => {
+    const service = new DiscoveryService({ home, appData: null, env: {} }, (path) => {
       probed.push(path);
       return { exists: false, lastModifiedAt: null };
     });
@@ -66,5 +66,18 @@ describe('DiscoveryService', () => {
       dsh: { detected: false },
     });
     expect(probed.every((path) => path.startsWith(`${home}${sep}`))).toBe(true);
+  });
+
+  it('probes OPENCODE_DB instead of the default database when the host overrides the path', async () => {
+    const home = fixtureHome();
+    const database = join(home, 'custom.db');
+    const probed: string[] = [];
+    const service = new DiscoveryService({ home, appData: null, env: { OPENCODE_DB: database } }, (path) => {
+      probed.push(path);
+      return { exists: path === database, lastModifiedAt: null };
+    });
+    expect(await service.detect(new AbortController().signal)).toMatchObject({ opencode: { detected: true } });
+    expect(probed).toContain(database);
+    expect(probed).not.toContain(join(home, '.local', 'share', 'opencode', 'opencode.db'));
   });
 });

@@ -119,7 +119,7 @@ export interface IntegrationRow {
   reason: string | null;
 }
 
-/** Merges the snapshot tool list with host detection, connection health and enablement. */
+/** Combines the host catalog with discovery and effective connection state. */
 export function buildIntegrationRows(
   data: IntegrationsResponse | null,
   fallback: readonly ToolIntegration[],
@@ -161,7 +161,7 @@ export function buildIntegrationRows(
       lastSeen: detection?.lastSeen ?? health?.lastEventAt ?? null,
       capabilities: tool.capabilities,
       enabled,
-      canToggle: enabled || state === 'detected' || state === 'degraded' || state === 'connected' || state === 'connecting',
+      canToggle: enabled || detection?.found === true,
       state,
       label: chip.label,
       reason,

@@ -1,11 +1,17 @@
-import type { Connection, Id } from '@aidash/contracts';
+import type { AdapterEvent, Connection, Id } from '@aidash/contracts';
 
 export interface IntegrationEnablementState {
   enabled: boolean;
   connection: Connection | null;
 }
 
-export type IntegrationEnablementListener = (integrationId: Id, enabled: boolean) => void;
+export type IntegrationEnablementListener = (integrationId: Id, enabled: boolean, wasDisabled: boolean) => void;
+
+export const DEMO_INTEGRATIONS: ReadonlyMap<Id, Id> = new Map([
+  ['demo-claude-code', 'claude'],
+  ['demo-codex', 'codex'],
+  ['demo-opencode', 'opencode'],
+]);
 
 /**
  * Whether a registered adapter serves an integration label. Discovery reports the
@@ -46,12 +52,17 @@ export class IntegrationEnablement {
     return false;
   }
 
+  acceptsEvent(event: AdapterEvent): boolean {
+    const sourceId = event.source.integrationId;
+    return !this.isDisabledForAdapter(DEMO_INTEGRATIONS.get(sourceId) ?? sourceId);
+  }
+
   /** Records a state change and notifies listeners only when enablement actually flips. */
   record(integrationId: Id, enabled: boolean, connection: Connection | null): void {
     const previous = this.states.get(integrationId);
     this.states.set(integrationId, { enabled, connection });
     if (previous?.enabled === enabled) return;
-    for (const listener of [...this.listeners]) listener(integrationId, enabled);
+    for (const listener of [...this.listeners]) listener(integrationId, enabled, previous?.enabled === false);
   }
 
   onChange(listener: IntegrationEnablementListener): () => void {

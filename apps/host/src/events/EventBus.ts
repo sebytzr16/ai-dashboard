@@ -71,7 +71,7 @@ export class EventBus {
   };
 
   constructor(
-    private readonly acceptSession: (id: string) => boolean,
+    private readonly acceptEvent: (workSessionId: string, event: AdapterEvent) => boolean,
     private readonly deliver: (event: NormalizedEvent) => void,
     private readonly maxPending = 128,
     private readonly maxSeen = 2048,
@@ -82,7 +82,7 @@ export class EventBus {
   /** Accepts trusted, normalized adapter output. Adapter boundaries must validate raw input. */
   enqueue(event: AdapterEvent): EnqueueResult {
     if (!this.validate(event)) return this.reject('invalid');
-    if (!this.acceptSession(event.workSessionId)) return this.reject('inactive');
+    if (!this.acceptEvent(event.workSessionId, event)) return this.reject('inactive');
     if (event.containsSensitiveContent) return this.reject('sensitive');
     if (this.seen.has(event.eventId)) return this.reject('duplicate');
     if (this.isSemanticDuplicate(event)) return this.reject('semantic_duplicate');
@@ -110,8 +110,8 @@ export class EventBus {
     this.queue = [];
     this.scheduled = false;
     for (const event of pending) {
-      // Re-check at delivery: a session may have transitioned to closing while queued.
-      if (!this.acceptSession(event.workSessionId)) {
+      // Session or integration enablement may have changed while queued.
+      if (!this.acceptEvent(event.workSessionId, event)) {
         this.stats.lateDiscarded++;
         continue;
       }
@@ -122,6 +122,12 @@ export class EventBus {
       });
       this.stats.delivered++;
     }
+  }
+
+  discardPending(keep: (event: AdapterEvent) => boolean): void {
+    const previousSize = this.queue.length;
+    this.queue = this.queue.filter(keep);
+    this.stats.lateDiscarded += previousSize - this.queue.length;
   }
 
   /** Called after closing blocks ingestion and before a new session can start. */

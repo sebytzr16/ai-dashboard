@@ -1,32 +1,47 @@
 import { KeyRound, Link2, ShieldCheck, Tablet } from 'lucide-react';
-import { useLayoutEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { EmptyState, Panel, Skeleton } from '../../components/ui';
+import { ApiRequestError } from '../../net/api';
 import {
-  PAIR_RESTART_MESSAGE, isPairingRestartError, submitPairing, takePairingSecret, validatePairingForm,
+  PAIR_FRESH_QR_MESSAGE, PAIR_RESTART_MESSAGE, isInvitationRejection, isPairingRestartError,
+  submitPairing, validatePairingForm, watchPairingLinks,
 } from './logic';
 import './pair.css';
 
 type Phase = 'loading' | 'missing' | 'form' | 'paired' | 'restart';
+const COOLDOWN_MS = 60_000;
 
 interface PairFormProps {
-  /** Fragment secret captured on mount; never rendered or put back into the URL. */
+  /** Fragment secret kept in memory for the current invitation. */
   secret: string;
+  signal?: AbortSignal;
   onPaired: () => void;
   /** Called when the invitation is spent or the token cannot be stored, so retry is pointless. */
   onRestartRequired?: (message: string) => void;
 }
 
 /** Presentational pairing form; exported so tests can render it without browser effects. */
-export function PairForm({ secret, onPaired, onRestartRequired }: PairFormProps) {
+export function PairForm({ secret, signal, onPaired, onRestartRequired }: PairFormProps) {
   const [deviceName, setDeviceName] = useState('Tablet');
   const [confirmationCode, setConfirmationCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [invitationRejections, setInvitationRejections] = useState(0);
+  const [coolingDown, setCoolingDown] = useState(false);
+
+  useEffect(() => {
+    if (!coolingDown) return;
+    const timeout = window.setTimeout(() => {
+      setCoolingDown(false);
+      setError(null);
+    }, COOLDOWN_MS);
+    return () => window.clearTimeout(timeout);
+  }, [coolingDown]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (busy) return;
+    if (busy || coolingDown || signal?.aborted) return;
     const invalid = validatePairingForm({ deviceName, confirmationCode });
     if (invalid) {
       setError(invalid);
@@ -35,16 +50,19 @@ export function PairForm({ secret, onPaired, onRestartRequired }: PairFormProps)
     setBusy(true);
     setError(null);
     try {
-      await submitPairing({ secret, confirmationCode, deviceName });
-      onPaired();
+      await submitPairing({ secret, confirmationCode, deviceName }, invitationRejections, signal);
+      if (!signal?.aborted) onPaired();
     } catch (submissionError) {
+      if (signal?.aborted) return;
       if (isPairingRestartError(submissionError) && onRestartRequired) {
         onRestartRequired(submissionError.message);
         return;
       }
+      if (isInvitationRejection(submissionError)) setInvitationRejections((count) => count + 1);
+      if (submissionError instanceof ApiRequestError && submissionError.status === 429) setCoolingDown(true);
       setError(submissionError instanceof Error ? submissionError.message : 'Pairing failed; try again');
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   }
 
@@ -84,9 +102,10 @@ export function PairForm({ secret, onPaired, onRestartRequired }: PairFormProps)
         </div>
 
         {error ? <p className="pair-error" role="alert">{error}</p> : null}
+        {invitationRejections > 0 ? <p className="pair-hint">{PAIR_FRESH_QR_MESSAGE}</p> : null}
 
         <div className="pair-actions">
-          <button className="btn btn-primary" type="submit" disabled={busy}>
+          <button className="btn btn-primary" type="submit" disabled={busy || coolingDown}>
             <Link2 size={16} aria-hidden="true" />
             {busy ? 'Pairing…' : 'Pair'}
           </button>
@@ -98,25 +117,30 @@ export function PairForm({ secret, onPaired, onRestartRequired }: PairFormProps)
 
 export function Pair() {
   const [phase, setPhase] = useState<Phase>('loading');
-  const [secret, setSecret] = useState<string | null>(null);
+  const [invitation, setInvitation] = useState<{ secret: string; version: number; signal: AbortSignal } | null>(null);
+  const currentRequest = useRef<AbortController | null>(null);
+  const invitationVersion = useRef(0);
   const [restartMessage, setRestartMessage] = useState<string>(PAIR_RESTART_MESSAGE);
 
   useLayoutEffect(() => {
-    // Strip the fragment secret from the address bar before the first paint. The
-    // functional updates keep StrictMode's double effect from losing the value.
-    const found = takePairingSecret(window.location.hash, window.history, '/pair');
-    setSecret((current) => current ?? found);
-    setPhase((current) => (current === 'loading' ? (found ? 'form' : 'missing') : current));
+    const stop = watchPairingLinks(window, (secret) => {
+      currentRequest.current?.abort();
+      const controller = new AbortController();
+      currentRequest.current = controller;
+      setInvitation({ secret, version: ++invitationVersion.current, signal: controller.signal });
+      setPhase('form');
+    });
+    setPhase((current) => (current === 'loading' ? 'missing' : current));
+    return stop;
   }, []);
 
   function handlePaired(): void {
-    setSecret(null);
+    setInvitation(null);
     setPhase('paired');
   }
 
   function handleRestartRequired(message: string): void {
-    // Drop the spent secret and stop retrying: the invitation is gone.
-    setSecret(null);
+    setInvitation(null);
     setRestartMessage(message);
     setPhase('restart');
   }
@@ -138,15 +162,21 @@ export function Pair() {
           />
         ) : null}
 
-        {phase === 'form' && secret ? (
-          <PairForm secret={secret} onPaired={handlePaired} onRestartRequired={handleRestartRequired} />
+        {phase === 'form' && invitation ? (
+          <PairForm
+            key={invitation.version}
+            secret={invitation.secret}
+            signal={invitation.signal}
+            onPaired={handlePaired}
+            onRestartRequired={handleRestartRequired}
+          />
         ) : null}
 
         {phase === 'restart' ? (
           <EmptyState
             icon={<KeyRound size={24} aria-hidden="true" />}
             title={restartMessage}
-            description="Scan a fresh QR code in Settings on the host PC to start pairing again."
+            description={PAIR_FRESH_QR_MESSAGE}
           />
         ) : null}
 

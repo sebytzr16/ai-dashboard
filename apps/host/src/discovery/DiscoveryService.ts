@@ -3,11 +3,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AdapterDetection, Id, Timestamp } from '@aidash/contracts';
 import { openCodeDatabaseCandidates } from '../adapters/opencode/paths.js';
+import type { OpenCodePathOptions } from '../adapters/opencode/paths.js';
 
-export interface DiscoveryPathOptions {
-  home?: string;
-  appData?: string | null;
-}
+export type DiscoveryPathOptions = Pick<OpenCodePathOptions, 'home' | 'appData' | 'env'>;
 
 export interface DiscoveryProbeResult {
   exists: boolean;
@@ -15,7 +13,7 @@ export interface DiscoveryProbeResult {
 }
 
 /** Injected filesystem seam: the service must never touch a path outside its known list. */
-export type DiscoveryProbe = (path: string) => DiscoveryProbeResult;
+export type DiscoveryProbe = (path: string, kind: DiscoveryEntry['kind']) => DiscoveryProbeResult;
 
 export interface DiscoveryEntry {
   integrationId: Id;
@@ -38,10 +36,11 @@ interface KnownLocation {
   kind: 'directory' | 'database';
 }
 
-function defaultProbe(path: string): DiscoveryProbeResult {
+function defaultProbe(path: string, kind: DiscoveryEntry['kind']): DiscoveryProbeResult {
   try {
     const stats = statSync(path);
-    return { exists: true, lastModifiedAt: new Date(stats.mtimeMs).toISOString() };
+    const exists = kind === 'database' ? stats.isFile() : stats.isDirectory();
+    return { exists, lastModifiedAt: exists ? new Date(stats.mtimeMs).toISOString() : null };
   } catch {
     return { exists: false, lastModifiedAt: null };
   }
@@ -51,11 +50,13 @@ function defaultProbe(path: string): DiscoveryProbeResult {
 export class DiscoveryService {
   private readonly home: string;
   private readonly appData: string | null;
+  private readonly env: NodeJS.ProcessEnv;
   private readonly probe: DiscoveryProbe;
 
   constructor(options: DiscoveryPathOptions = {}, probe: DiscoveryProbe = defaultProbe) {
     this.home = options.home ?? homedir();
     this.appData = options.appData === undefined ? process.env.APPDATA ?? null : options.appData;
+    this.env = options.env ?? process.env;
     this.probe = probe;
   }
 
@@ -81,7 +82,7 @@ export class DiscoveryService {
       if (signal.aborted) break;
       const existing = entries.get(location.integrationId);
       if (existing?.found) continue;
-      const probed = this.probe(location.path);
+      const probed = this.probe(location.path, location.kind);
       if (!probed.exists) {
         if (!existing) {
           entries.set(location.integrationId, {
@@ -110,7 +111,7 @@ export class DiscoveryService {
       { integrationId: 'codex', path: join(this.home, '.codex', 'sessions'), kind: 'directory' },
       { integrationId: 'dsh', path: join(this.home, '.dsh', 'sessions'), kind: 'directory' },
     ];
-    for (const candidate of openCodeDatabaseCandidates({ home: this.home, appData: this.appData, env: {} })) {
+    for (const candidate of openCodeDatabaseCandidates({ home: this.home, appData: this.appData, env: this.env })) {
       locations.push({ integrationId: 'opencode', path: candidate, kind: 'database' });
     }
     return locations;

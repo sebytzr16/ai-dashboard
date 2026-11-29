@@ -1,4 +1,4 @@
-import type { AdapterEvent } from '@aidash/contracts';
+import type { Adapter, AdapterEvent } from '@aidash/contracts';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { IntegrationEnablement } from './IntegrationEnablement.js';
 
@@ -11,6 +11,7 @@ export interface SupervisedSession {
 interface RunningSupervision {
   controller: AbortController;
   detach: () => void;
+  adapter: Adapter | null;
 }
 
 const INITIAL_RESTART_DELAY_MS = 1_000;
@@ -42,7 +43,7 @@ export class IntegrationSupervisor {
   }
 
   /** Starts supervision for one adapter unless it is already running or disabled. */
-  start(adapterId: string): void {
+  start(adapterId: string, startedAt?: string): void {
     const session = this.session;
     const sessionSignal = this.sessionSignal;
     if (!session || !sessionSignal || sessionSignal.aborted) return;
@@ -52,24 +53,25 @@ export class IntegrationSupervisor {
     const controller = new AbortController();
     const abort = (): void => controller.abort();
     sessionSignal.addEventListener('abort', abort, { once: true });
-    this.running.set(adapterId, {
+    const supervision: RunningSupervision = {
       controller,
       detach: () => sessionSignal.removeEventListener('abort', abort),
-    });
+      adapter: null,
+    };
+    this.running.set(adapterId, supervision);
 
     void this.registry.supervise(adapterId, async (adapter) => {
       if (controller.signal.aborted) throw new Error('Adapter supervision was stopped');
       await adapter.connect({
         connectionId: `adapter:${adapterId}`,
         workSessionId: session.id,
-        boundary: { startedAt: session.startedAt, sourceCursor: null },
+        boundary: { startedAt: startedAt ?? session.startedAt, sourceCursor: null },
         captureContent: session.captureContent,
         signal: controller.signal,
       });
       const unsubscribe = await adapter.subscribe((event) => {
-        // Late events from a stopped or locally disabled adapter never reach the host.
+        // A stopped instance may still emit after a replacement has started.
         if (controller.signal.aborted) return;
-        if (this.enablement.isDisabledForAdapter(adapterId)) return;
         this.onEvent(event);
       });
       return () => unsubscribe();
@@ -77,7 +79,12 @@ export class IntegrationSupervisor {
       signal: controller.signal,
       initialDelayMs: INITIAL_RESTART_DELAY_MS,
       restartMaxDelayMs: RESTART_MAX_DELAY_MS,
+      onReady: (adapter) => { supervision.adapter = adapter; },
     }).catch(() => undefined).finally(() => this.finish(adapterId, controller));
+  }
+
+  currentAdapter(adapterId: string): Adapter | null {
+    return this.running.get(adapterId)?.adapter ?? null;
   }
 
   /** Stops one adapter: unsubscribes, disconnects and drops any late events. */

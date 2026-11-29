@@ -1,16 +1,26 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, expect, it, vi } from 'vitest';
+import type { ServerMessage } from '@aidash/contracts';
 import type { WebSocket } from 'ws';
 import { EventStore } from '../../src/events/EventStore.js';
+import { IntegrationEnablement } from '../../src/observers/IntegrationEnablement.js';
 import { RealtimeHub } from '../../src/realtime/RealtimeHub.js';
+import { Projection } from '../../src/state/Projection.js';
+import { normalizedEvent, statusProvenance } from './helpers.js';
 
 class TestSocket extends EventEmitter {
+  readyState = 1;
+  bufferedAmount = 0;
   readonly close = vi.fn();
   readonly terminate = vi.fn();
+  readonly send = vi.fn<(data: string) => void>();
 }
 
 let hub: RealtimeHub;
-afterEach(() => hub?.close());
+afterEach(() => {
+  hub?.close();
+  vi.useRealTimers();
+});
 
 function createHub(): RealtimeHub {
   return new RealtimeHub(new EventStore(), vi.fn(), () => false);
@@ -42,4 +52,50 @@ it('reserves capacity for the local dashboard when paired devices fill their sha
   const local = new TestSocket();
   hub.attach(local as unknown as WebSocket, { role: 'local', transport: 'loopback' });
   expect(local.close).not.toHaveBeenCalled();
+});
+
+it('filters retained replay and discards disabled events from backpressured batches and snapshots', () => {
+  vi.useFakeTimers();
+  const enablement = new IntegrationEnablement();
+  const keep = enablement.acceptsEvent.bind(enablement);
+  const session = {
+    id: 'ws-1', status: 'active' as const, startedAt: new Date().toISOString(),
+    captureContent: false, retainAnonymousAggregates: false,
+  };
+  const store = new EventStore(16, keep);
+  const projection = new Projection();
+  store.reset(session.id);
+  projection.reset(session.id);
+  for (const [index, integrationId] of ['codex', 'opencode'].entries()) {
+    const event = normalizedEvent('agent.started', {
+      name: integrationId, status: 'active', statusProvenance: statusProvenance(),
+    }, { integrationId, workSessionId: session.id, agentId: integrationId, hostSequence: index + 1 });
+    store.append(event);
+    projection.apply(event);
+  }
+  hub = new RealtimeHub(store, () => projection.snapshot(session, store.recent()), () => false);
+  const hello = JSON.stringify({ type: 'hello', workSessionId: session.id, lastHostSequence: 0 });
+  function expectOnlyCodex(socket: TestSocket): void {
+    const messages = socket.send.mock.calls.map(([data]) => JSON.parse(data) as ServerMessage);
+    const batch = messages.find((message) => message.type === 'event.batch');
+    expect(batch?.events.map((event) => event.source.integrationId)).toEqual(['codex']);
+    expect(batch?.throughHostSequence).toBe(2);
+    const snapshot = messages.find((message) => message.type === 'snapshot');
+    expect(snapshot?.snapshot.recentEvents.map((event) => event.source.integrationId)).toEqual(['codex']);
+  }
+
+  const queued = attachDevice('tablet');
+  queued.bufferedAmount = 2 * 1024 * 1024;
+  queued.emit('message', hello, false);
+  expect(queued.send).not.toHaveBeenCalled();
+  enablement.record('opencode', false, null);
+  hub.filterQueuedEvents(keep);
+  const reconnecting = attachDevice('tablet');
+  reconnecting.emit('message', hello, false);
+  expectOnlyCodex(reconnecting);
+
+  enablement.record('opencode', true, null);
+  queued.bufferedAmount = 0;
+  vi.advanceTimersByTime(300);
+  expectOnlyCodex(queued);
 });

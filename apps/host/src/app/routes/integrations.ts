@@ -1,19 +1,23 @@
+import { CAPABILITY_KEYS } from '@aidash/contracts';
 import type {
-  AdapterHealthPayload, Connection, DashboardSnapshot, Id, IntegrationDetectionView, IntegrationsResponse,
+  AdapterCapabilities, AdapterHealthPayload, Connection, DashboardSnapshot, Id, IntegrationDetectionView,
+  IntegrationsResponse, ToolIntegration,
 } from '@aidash/contracts';
 import type { FastifyInstance, onRequestHookHandler } from 'fastify';
 import { requireLoopback } from '../../auth/request.js';
-import { DiscoveryService } from '../../discovery/DiscoveryService.js';
+import { DISCOVERY_INTEGRATION_NAMES, DiscoveryService } from '../../discovery/DiscoveryService.js';
 import { IntegrationEnablement } from '../../observers/IntegrationEnablement.js';
 
 export interface IntegrationRouteDeps {
   localOnly?: onRequestHookHandler;
   /** Host-side discovery. Results are metadata only; absolute paths stay on the host. */
   detect?: (signal: AbortSignal) => Promise<readonly IntegrationDetectionView[]>;
-  /** Enable/disable a detected integration without touching any tool configuration. */
+  /** Prepares the connection response for an explicitly enabled integration. */
   setEnabled?: (integrationId: Id, enabled: boolean, label?: string) => Connection | Promise<Connection>;
   /** Host-owned enablement shared with adapter supervision and event intake. */
   enablement?: IntegrationEnablement;
+  describeIntegration?: (integrationId: Id) => Pick<ToolIntegration, 'supportedVersions' | 'capabilities'> | null;
+  automaticConnection?: (integrationId: Id, label?: string) => Connection | null;
 }
 
 interface ParsedConnectRequest {
@@ -27,6 +31,7 @@ const MAX_ID = 128;
 const MAX_LABEL = 128;
 const MAX_REFERENCE = 512;
 const ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+const NO_CAPABILITIES = Object.fromEntries(CAPABILITY_KEYS.map((key) => [key, false])) as AdapterCapabilities;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -114,7 +119,9 @@ export function registerIntegrationRoutes(
   }
 
   function knownConnection(integrationId: Id, view: DashboardSnapshot): Connection | null {
-    return snapshotConnection(integrationId, view) ?? enablement.get(integrationId)?.connection ?? null;
+    const recorded = enablement.get(integrationId)?.connection;
+    return snapshotConnection(integrationId, view) ??
+      deps.automaticConnection?.(integrationId, recorded?.label) ?? recorded ?? null;
   }
 
   function disabledConnection(integrationId: Id, existing: Connection | null, label?: string): Connection {
@@ -139,33 +146,43 @@ export function registerIntegrationRoutes(
         reason: 'Integration disabled locally',
       };
     }
-    const connected = snapshotConnection(integrationId, view);
+    const connected = knownConnection(integrationId, view);
     if (connected) return connected.health;
-    if (state?.connection) return state.connection.health;
     return { status: 'disconnected', lastEventAt: null, reason: 'Integration detected but not enabled' };
   }
 
-  function visibleConnections(view: DashboardSnapshot): Connection[] {
+  function visibleConnections(view: DashboardSnapshot, integrations: readonly ToolIntegration[]): Connection[] {
     const connections = new Map<Id, Connection>();
     for (const connection of view.connections) {
       if (!isDisabled(connection.integrationId)) connections.set(connection.id, connection);
     }
-    for (const [integrationId, state] of enablement.entries()) {
-      if (!state.enabled || !state.connection) continue;
+    const ids = new Set([...integrations.map((tool) => tool.id), ...enablement.entries().map(([id]) => id)]);
+    for (const integrationId of ids) {
       if (isDisabled(integrationId)) continue;
-      if (!connections.has(state.connection.id)) connections.set(state.connection.id, state.connection);
+      const connection = knownConnection(integrationId, view);
+      if (connection && !connections.has(connection.id)) connections.set(connection.id, connection);
     }
     return [...connections.values()];
   }
 
   app.get('/api/v1/integrations', async (): Promise<IntegrationsResponse> => {
-    const view = snapshot();
     const detection = await detectEntries();
+    const view = snapshot();
+    const catalog = new Map(view.integrations.map((tool) => [tool.id, tool]));
+    for (const [id, name] of Object.entries(DISCOVERY_INTEGRATION_NAMES)) {
+      if (catalog.has(id)) continue;
+      catalog.set(id, {
+        id, name, detectedVersion: null,
+        ...(deps.describeIntegration?.(id) ?? { supportedVersions: [], capabilities: NO_CAPABILITIES }),
+      });
+    }
+    const integrations = [...catalog.values()];
     const health: Record<Id, AdapterHealthPayload> = {};
+    for (const id of catalog.keys()) health[id] = healthFor(id, view);
     for (const entry of detection.entries) health[entry.integrationId] = healthFor(entry.integrationId, view);
     return {
-      integrations: view.integrations,
-      connections: visibleConnections(view),
+      integrations,
+      connections: visibleConnections(view, integrations),
       detected: detection.entries,
       health,
       discovery: detection.discovery,
@@ -176,20 +193,25 @@ export function registerIntegrationRoutes(
     const parsed = parseConnectRequest(request.body);
     if (!parsed) return reply.code(400).send({ code: 'invalid_request', message: 'Integration request is invalid' });
 
+    if (!parsed.enabled) {
+      const view = snapshot();
+      const existing = knownConnection(parsed.integrationId, view);
+      if (!existing && !enablement.get(parsed.integrationId) &&
+          !Object.hasOwn(DISCOVERY_INTEGRATION_NAMES, parsed.integrationId) &&
+          !view.integrations.some((tool) => tool.id === parsed.integrationId)) {
+        return reply.code(404).send({ code: 'integration_not_detected', message: 'Integration was not detected on this machine' });
+      }
+      const disabled = disabledConnection(parsed.integrationId, existing, parsed.label);
+      enablement.record(parsed.integrationId, false, disabled);
+      return reply.code(200).send({ connection: disabled });
+    }
+
     const detection = await detectEntries();
     if (detection.discovery !== 'ok') {
       return reply.code(503).send({ code: 'discovery_unavailable', message: 'Integration discovery is unavailable' });
     }
-    const entry = detection.entries.find((candidate) => candidate.integrationId === parsed.integrationId);
-    if (!entry || !entry.found) {
+    if (!detection.entries.some((entry) => entry.integrationId === parsed.integrationId && entry.found)) {
       return reply.code(404).send({ code: 'integration_not_detected', message: 'Integration was not detected on this machine' });
-    }
-
-    const existing = knownConnection(parsed.integrationId, snapshot());
-    if (!parsed.enabled) {
-      const disabled = disabledConnection(parsed.integrationId, existing, parsed.label);
-      enablement.record(parsed.integrationId, false, null);
-      return reply.code(200).send({ connection: disabled });
     }
 
     const state = enablement.get(parsed.integrationId);

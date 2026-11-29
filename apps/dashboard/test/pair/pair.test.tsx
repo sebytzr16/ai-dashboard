@@ -4,20 +4,20 @@ import { PairForm } from '../../src/screens/pair';
 import {
   CONFIRMATION_CODE_MESSAGE,
   DEVICE_NAME_MESSAGE,
-  PAIR_EXPIRED_MESSAGE,
   PAIR_GENERIC_MESSAGE,
   PAIR_INVALID_MESSAGE,
   PAIR_NETWORK_MESSAGE,
   PAIR_RATE_LIMITED_MESSAGE,
   PAIR_RESTART_MESSAGE,
-  PAIR_USED_MESSAGE,
   TOKEN_STORAGE_FAILED_AFTER_REDEEM_MESSAGE,
   TOKEN_STORAGE_FAILED_MESSAGE,
   canWriteDeviceTokenStorage,
+  isInvitationRejection,
   isPairingRestartError,
   submitPairing,
   takePairingSecret,
   validatePairingForm,
+  watchPairingLinks,
 } from '../../src/screens/pair/logic';
 import { isPairingPath, shouldStartStream } from '../../src/app/router';
 import { shouldOpenLiveStream, shouldOpenStreamForCurrentPage } from '../../src/net/stream';
@@ -68,6 +68,27 @@ describe('pairing fragment secret', () => {
     expect(takePairingSecret('', { replaceState })).toBeNull();
     expect(takePairingSecret('#', { replaceState })).toBeNull();
     expect(replaceState).not.toHaveBeenCalled();
+  });
+
+  it('strips each fresh QR immediately and stops reading hashes after unmount', () => {
+    const browser = new EventTarget();
+    const location = { hash: '#first-qr' };
+    const replaceState = vi.fn(() => { location.hash = ''; });
+    const onInvitation = vi.fn(() => expect(location.hash).toBe(''));
+    const stop = watchPairingLinks(Object.assign(browser, {
+      location, history: { replaceState },
+    }) as unknown as Window, onInvitation);
+
+    location.hash = '#fresh-qr';
+    browser.dispatchEvent(new Event('hashchange'));
+    browser.dispatchEvent(new Event('hashchange'));
+    expect(onInvitation.mock.calls).toEqual([['first-qr'], ['fresh-qr']]);
+    expect(replaceState).toHaveBeenLastCalledWith(null, '', '/pair');
+
+    stop();
+    location.hash = '#after-unmount';
+    browser.dispatchEvent(new Event('hashchange'));
+    expect(onInvitation).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -124,6 +145,20 @@ describe('pairing submission', () => {
     expect(storage.getItem('aidash.token')).toBe('token-value');
     expect(storage.key(0)).toBe('aidash.token');
   });
+
+  it('ignores a token response for an invitation replaced by another QR', async () => {
+    const storage = stubBrowser();
+    const replaced = new AbortController();
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      replaced.abort();
+      return jsonResponse({ deviceId: 'dev-1', deviceToken: 'previous-token' }, 200);
+    }));
+    const result = submitPairing({
+      secret: 'fragment-secret', confirmationCode: '654321', deviceName: 'Tablet',
+    }, 0, replaced.signal);
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(storage.getItem('aidash.token')).toBeNull();
+  });
 });
 
 describe('pairing error messages', () => {
@@ -136,14 +171,6 @@ describe('pairing error messages', () => {
 
   it('maps 400 to an invalid code or link', async () => {
     await submitAndExpect(400, 'invalid_invitation', PAIR_INVALID_MESSAGE);
-  });
-
-  it('maps 409 invitation_used to an already used link', async () => {
-    await submitAndExpect(409, 'invitation_used', PAIR_USED_MESSAGE);
-  });
-
-  it('maps 410 to an expired link', async () => {
-    await submitAndExpect(410, 'invitation_expired', PAIR_EXPIRED_MESSAGE);
   });
 
   it('maps 429 to rate limiting', async () => {
@@ -207,29 +234,35 @@ describe('pairing storage preflight', () => {
 });
 
 describe('pairing terminal failures', () => {
-  async function failure(status: number, code: string): Promise<unknown> {
+  async function failure(status: number, code: string, priorRejections: number): Promise<unknown> {
     stubBrowser();
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code, message: 'host detail' }, status)));
     try {
-      await submitPairing({ secret: 'fragment-secret', confirmationCode: '654321', deviceName: 'Tablet' });
+      await submitPairing({ secret: 'fragment-secret', confirmationCode: '654321', deviceName: 'Tablet' }, priorRejections);
     } catch (error) {
       return error;
     }
     throw new Error('expected pairing to fail');
   }
 
-  it('marks a used invitation as requiring a fresh pairing on the host', async () => {
-    const error = await failure(409, 'invitation_used');
-    expect(isPairingRestartError(error)).toBe(true);
-    expect((error as Error).message).toBe(PAIR_USED_MESSAGE);
-    expect((error as Error).message).toContain(PAIR_RESTART_MESSAGE);
+  it('allows two generic invitation rejections and requires a fresh QR after the third', async () => {
+    for (const priorRejections of [0, 1]) {
+      const error = await failure(400, 'invalid_invitation', priorRejections);
+      expect(isInvitationRejection(error)).toBe(true);
+      expect(isPairingRestartError(error)).toBe(false);
+    }
+    const third = await failure(400, 'invalid_invitation', 2);
+    expect(isPairingRestartError(third)).toBe(true);
+    expect(third).toMatchObject({ message: PAIR_INVALID_MESSAGE });
   });
 
-  it('marks an expired invitation as requiring a fresh pairing on the host', async () => {
-    const error = await failure(410, 'invitation_expired');
-    expect(isPairingRestartError(error)).toBe(true);
-    expect((error as Error).message).toBe(PAIR_EXPIRED_MESSAGE);
-    expect((error as Error).message).toContain(PAIR_RESTART_MESSAGE);
+  it('keeps cooldown and device capacity failures separate from invitation rejections', async () => {
+    const rateLimit = await failure(429, 'rate_limited', 2);
+    expect(rateLimit).toMatchObject({ status: 429, message: PAIR_RATE_LIMITED_MESSAGE });
+    expect(isInvitationRejection(rateLimit)).toBe(false);
+    const deviceLimit = await failure(409, 'device_limit', 2);
+    expect(isPairingRestartError(deviceLimit)).toBe(false);
+    expect(isInvitationRejection(deviceLimit)).toBe(false);
   });
 
   it('marks a token write failure after redemption as requiring a fresh pairing', async () => {
