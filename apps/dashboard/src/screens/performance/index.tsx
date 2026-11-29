@@ -1,8 +1,8 @@
 import { Radio, Sparkles } from 'lucide-react';
-import { useCallback, useMemo, useState } from 'react';
-import type { AgentInstance } from '@aidash/contracts';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { AgentInstance, MetricRollup, Project } from '@aidash/contracts';
 import { useDashboard } from '../../store';
-import { maskAgentName, maskProjectName } from '../../store/privacy';
+import { maskAgentName } from '../../store/privacy';
 import { selectWorkSessionCostSample } from '../../store/selectors';
 import { requestReconnect } from '../../net/stream';
 import { EmptyState, Panel, SkeletonPanel, Tag } from '../../components/ui';
@@ -13,12 +13,27 @@ import {
 import type { ChipOption, Period } from './parts';
 import { SpeedSeriesPanel } from './SpeedSeriesPanel';
 import {
-  EMPTY_FILTERS, agentTokenShares, breakdownBy, contextRows, filterAgents, hasActiveFilters,
-  historyRetentionOn, latestResources, performanceTotals, projectScopedAgents, quotaRows, rateMeasurement,
-  selectResourceEvents, speedSeries, timingValues, uniqueSorted,
+  EMPTY_FILTERS, agentTokenShares, breakdownBy, contextRows, costSampleForScope, filterAgents,
+  hasActiveFilters, historyRetentionOn, latestResources, performanceTotals, projectOptionLabel,
+  projectScopedAgents, quotaRows, rateMeasurement, selectResourceEvents, speedSeries, timingValues,
+  uniqueSorted,
 } from './helpers';
 import type { PerformanceFilters } from './helpers';
 import './performance.css';
+
+const EMPTY_AGENTS: readonly AgentInstance[] = [];
+const EMPTY_ROLLUPS: readonly MetricRollup[] = [];
+const EMPTY_PROJECTS: readonly Project[] = [];
+
+/** Freshness ticks so resource rows stop claiming to be live without new events. */
+function useNow(intervalMs = 60_000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs]);
+  return now;
+}
 
 function RateBadge({ rate }: { rate: ReturnType<typeof rateMeasurement> }) {
   const tone = rate === 'streaming' ? 'mint' : rate === 'average' ? 'cyan' : 'neutral';
@@ -35,16 +50,21 @@ function RateBadge({ rate }: { rate: ReturnType<typeof rateMeasurement> }) {
  */
 function ResourcesSection({ agents }: { agents: readonly AgentInstance[] }) {
   const resourceEvents = useDashboard(selectResourceEvents);
+  const now = useNow();
   const agentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
   const rows = useMemo(
-    () => latestResources(resourceEvents, 4, agentIds),
-    [resourceEvents, agentIds],
+    () => latestResources(resourceEvents, 4, agentIds, now),
+    [resourceEvents, agentIds, now],
   );
   return <ResourcesPanel rows={rows} />;
 }
 
 export function Performance() {
-  const snapshot = useDashboard((state) => state.snapshot);
+  const agentsAll = useDashboard((state) => state.snapshot?.agents ?? EMPTY_AGENTS);
+  const rollups = useDashboard((state) => state.snapshot?.rollups ?? EMPTY_ROLLUPS);
+  const projects = useDashboard((state) => state.snapshot?.projects ?? EMPTY_PROJECTS);
+  const workSession = useDashboard((state) => state.snapshot?.workSession ?? null);
+  const hasSnapshot = useDashboard((state) => state.snapshot !== null);
   const seriesIndex = useDashboard((state) => state.series);
   const privacyMode = useDashboard((state) => state.privacyMode);
   const connection = useDashboard((state) => state.connection);
@@ -55,8 +75,8 @@ export function Performance() {
   const [period, setPeriod] = useState<Period>('session');
 
   const agentIndex = useMemo(
-    () => new Map((snapshot?.agents ?? []).map((agent, index) => [agent.id, index])),
-    [snapshot],
+    () => new Map(agentsAll.map((agent, index) => [agent.id, index])),
+    [agentsAll],
   );
   const nameOf = useCallback(
     (agent: AgentInstance, index: number) => maskAgentName(agent.name, agentIndex.get(agent.id) ?? index, privacyMode),
@@ -64,16 +84,16 @@ export function Performance() {
   );
 
   const agents = useMemo(
-    () => (snapshot ? filterAgents(snapshot.agents, globalProjectId, filters) : []),
-    [snapshot, globalProjectId, filters],
+    () => filterAgents(agentsAll, globalProjectId, filters),
+    [agentsAll, globalProjectId, filters],
   );
   const baseAgents = useMemo(
-    () => projectScopedAgents(snapshot?.agents ?? [], globalProjectId),
-    [snapshot, globalProjectId],
+    () => projectScopedAgents(agentsAll, globalProjectId),
+    [agentsAll, globalProjectId],
   );
   const totals = useMemo(
-    () => (snapshot ? performanceTotals(snapshot, agents, filters, globalProjectId) : null),
-    [snapshot, agents, filters, globalProjectId],
+    () => performanceTotals({ rollups, workSession }, agents, filters, globalProjectId),
+    [rollups, workSession, agents, filters, globalProjectId],
   );
   const speed = useMemo(
     () => speedSeries(agents, seriesIndex, nameOf),
@@ -94,45 +114,40 @@ export function Performance() {
       .sort((left, right) => left.label.localeCompare(right.label)),
     [baseAgents, agentIndex, privacyMode],
   );
-  const projectOptions = useMemo<ChipOption[]>(() => {
-    const projects = snapshot?.projects ?? [];
-    return uniqueSorted(baseAgents.map((agent) => agent.projectId)).map((projectId) => {
-      const index = projects.findIndex((project) => project.id === projectId);
-      const project = index >= 0 ? projects[index] : undefined;
-      return {
-        value: projectId,
-        label: maskProjectName(project?.name ?? projectId, Math.max(index, 0), privacyMode),
-      };
-    });
-  }, [baseAgents, snapshot, privacyMode]);
+  const projectOptions = useMemo<ChipOption[]>(() => (
+    uniqueSorted(baseAgents.map((agent) => agent.projectId)).map((projectId) => ({
+      value: projectId,
+      label: projectOptionLabel(projectId, projects, privacyMode),
+    }))
+  ), [baseAgents, projects, privacyMode]);
 
   const agentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
   const modelRows = useMemo(
-    () => (snapshot ? breakdownBy(agents, snapshot.rollups, 'model') : []),
-    [snapshot, agents],
+    () => breakdownBy(agents, rollups, 'model'),
+    [agents, rollups],
   );
   const providerRows = useMemo(
-    () => (snapshot ? breakdownBy(agents, snapshot.rollups, 'provider') : []),
-    [snapshot, agents],
+    () => breakdownBy(agents, rollups, 'provider'),
+    [agents, rollups],
   );
   const shares = useMemo(
-    () => (snapshot ? agentTokenShares(agents, snapshot.rollups) : []),
-    [snapshot, agents],
+    () => agentTokenShares(agents, rollups),
+    [agents, rollups],
   );
   const contexts = useMemo(
-    () => (snapshot ? contextRows(agents, snapshot.rollups) : []),
-    [snapshot, agents],
+    () => contextRows(agents, rollups),
+    [agents, rollups],
   );
   const timing = useMemo(
-    () => (snapshot ? timingValues(snapshot.rollups, agentIds) : { firstTokenMs: [], responseDurationMs: [] }),
-    [snapshot, agentIds],
+    () => timingValues(rollups, agentIds),
+    [rollups, agentIds],
   );
   const quotas = useMemo(
-    () => (snapshot ? quotaRows(agents, snapshot.rollups) : []),
-    [snapshot, agents],
+    () => quotaRows(agents, rollups),
+    [agents, rollups],
   );
 
-  if (!snapshot) {
+  if (!hasSnapshot) {
     if (connection === 'disconnected' || connection === 'reconnecting') {
       return (
         <div className="page">
@@ -151,10 +166,10 @@ export function Performance() {
     );
   }
 
-  const retention = historyRetentionOn(snapshot);
+  const retention = historyRetentionOn({ workSession });
   const filtered = hasActiveFilters(filters);
   const scoped = filtered || globalProjectId !== null;
-  const rate = totals ? rateMeasurement(totals.rate, speed.sampleCount > 0) : 'absent';
+  const rate = rateMeasurement(totals.rate, speed.sampleCount > 0);
 
   function update(patch: Partial<PerformanceFilters>): void {
     setFilters((current) => ({ ...current, ...patch }));
@@ -167,7 +182,7 @@ export function Performance() {
           <h1 className="page-title">Performance</h1>
           <p className="page-subtitle">
             {filtered
-              ? `${agents.length} of ${snapshot.agents.length} agents match these filters.`
+              ? `${agents.length} of ${agentsAll.length} agents match these filters.`
               : 'Token usage, throughput and context for the current WorkSession.'}
           </p>
         </div>
@@ -178,7 +193,7 @@ export function Performance() {
       </header>
 
       <section className="perf-toolbar" aria-label="Performance filters and period">
-        <PeriodSelector snapshot={snapshot} period={period} onChange={setPeriod} />
+        <PeriodSelector workSession={workSession} period={period} onChange={setPeriod} />
         <FilterChips
           label="Provider"
           options={providerOptions}
@@ -210,7 +225,7 @@ export function Performance() {
         ) : null}
       </section>
 
-      {snapshot.agents.length === 0 ? (
+      {agentsAll.length === 0 ? (
         <EmptyState
           title="No agents detected yet"
           description="Connect a coding tool or start the demo source, then keep a WorkSession open while you work. Performance metrics appear once activity arrives."
@@ -226,13 +241,11 @@ export function Performance() {
         </Panel>
       ) : (
         <>
-          {totals ? (
-            <PerformanceKpiRow
-              totals={totals}
-              rate={rate}
-              costSample={scoped ? null : costSample}
-            />
-          ) : null}
+          <PerformanceKpiRow
+            totals={totals}
+            rate={rate}
+            costSample={costSampleForScope(scoped, costSample)}
+          />
 
           <div className="perf-panels">
             <Panel
@@ -244,15 +257,13 @@ export function Performance() {
               <SpeedSeriesPanel series={speed.series} foldedCount={speed.foldedCount} />
             </Panel>
 
-            {totals ? (
-              <TokenBreakdownPanel
-                totals={totals}
-                byModel={modelRows}
-                byProvider={providerRows}
-                shares={shares}
-                nameOf={nameOf}
-              />
-            ) : null}
+            <TokenBreakdownPanel
+              totals={totals}
+              byModel={modelRows}
+              byProvider={providerRows}
+              shares={shares}
+              nameOf={nameOf}
+            />
 
             <ContextOccupancyPanel rows={contexts} nameOf={nameOf} />
             <LatencyPanel

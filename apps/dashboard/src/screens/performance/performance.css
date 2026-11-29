@@ -201,6 +201,18 @@
   min-width: 0;
 }
 
+.perf-timing-latest {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--space-2);
+  border: 1px solid var(--outline-soft);
+  border-radius: var(--radius-md);
+  background: rgba(16, 23, 34, .55);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
 /* ---------- quotas ---------- */
 
 .perf-quota-list {

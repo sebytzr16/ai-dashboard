@@ -1,15 +1,22 @@
 import type {
-  AgentInstance, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Quality, Timestamp,
+  AgentInstance, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Project, Quality, Timestamp,
 } from '@aidash/contracts';
 import type { MetricPoint } from '../../store/metrics';
 import { METRIC_NAMES, seriesKey } from '../../store/metrics';
 import type { ContextUsage } from '../../store/selectors';
 import { contextFromRollup } from '../../store/selectors';
+import { PRIVACY_PLACEHOLDER, maskProjectName } from '../../store/privacy';
 import type { ChartTone } from '../../components/charts/palette';
 
 const QUALITY_RANK: Readonly<Record<Quality, number>> = {
   exact: 0, derived: 1, estimated: 2, stale: 3, unavailable: 4,
 };
+
+/** Host sentinel for agents whose source never reported a project. */
+const UNKNOWN_PROJECT_ID = 'project:unknown';
+
+/** Narrow snapshot source: the totals only need rollups and the active WorkSession. */
+export type TotalsSource = Pick<DashboardSnapshot, 'rollups' | 'workSession'>;
 
 /** Upper bound of plotted speed series, matching the spec's "max 6 series". */
 export const MAX_SPEED_SERIES = 6;
@@ -174,20 +181,68 @@ function totals(rollups: readonly MetricRollup[]): PerfTotals {
 }
 
 /**
+ * A project rollup is authoritative only when the screen shows exactly that project's
+ * agents (global project filter and/or the project chip, no narrower chips). The host
+ * already resolves duplicate parent/child usage there, so summing agents would
+ * double-count a parent whose usage includes its descendants.
+ */
+function scopedProjectId(
+  agents: readonly AgentInstance[],
+  filters: PerformanceFilters,
+  globalProjectId: string | null,
+): string | null {
+  if (filters.provider !== null || filters.model !== null || filters.agentId !== null) return null;
+  if (globalProjectId !== null && filters.projectId !== null && filters.projectId !== globalProjectId) {
+    return null;
+  }
+  const projectId = globalProjectId ?? filters.projectId;
+  if (projectId === null || agents.length === 0) return null;
+  for (const agent of agents) {
+    if ((agent.projectId ?? UNKNOWN_PROJECT_ID) !== projectId) return null;
+  }
+  return projectId;
+}
+
+/**
+ * One rollup per in-scope agent, or `null` when any agent has no rollup. A missing
+ * rollup means that agent's usage is unknown: a partial sum must never be labelled
+ * exact (or presented as the total at all).
+ */
+function completeAgentRollups(
+  rollups: readonly MetricRollup[],
+  agents: readonly AgentInstance[],
+): MetricRollup[] | null {
+  const byId = rollupsByAgent(rollups);
+  const result: MetricRollup[] = [];
+  for (const agent of agents) {
+    const rollup = byId.get(agent.id);
+    if (!rollup) return null;
+    result.push(rollup);
+  }
+  return result;
+}
+
+/**
  * KPI totals for the filtered agents. An unfiltered session uses the host's
- * WorkSession rollup (already reconciled for parent/child attribution); filtered
- * views sum the matching agent rollups and label the result derived.
+ * WorkSession rollup (already reconciled for parent/child attribution); a project
+ * scope uses the host's project rollup for the same reason. Narrower filter views
+ * sum the matching agent rollups and label the result derived; if any in-scope
+ * agent has no rollup every total stays unknown instead of becoming a partial sum.
  */
 export function performanceTotals(
-  snapshot: DashboardSnapshot,
+  snapshot: TotalsSource,
   agents: readonly AgentInstance[],
   filters: PerformanceFilters,
   globalProjectId: string | null,
 ): PerfTotals {
-  const ids = new Set(agents.map((agent) => agent.id));
-  const agentRollups = snapshot.rollups.filter(
-    (rollup) => rollup.scope.kind === 'agent' && ids.has(rollup.scope.id),
-  );
+  const projectId = scopedProjectId(agents, filters, globalProjectId);
+  if (projectId !== null) {
+    const projectRollup = snapshot.rollups.find(
+      (rollup) => rollup.scope.kind === 'project' && rollup.scope.id === projectId,
+    );
+    return totals(projectRollup ? [projectRollup] : []);
+  }
+
   const scoped = hasActiveFilters(filters) || globalProjectId !== null;
   const workSessionId = snapshot.workSession?.id ?? null;
   if (!scoped && workSessionId !== null) {
@@ -196,7 +251,28 @@ export function performanceTotals(
     );
     if (sessionRollup) return totals([sessionRollup]);
   }
-  return totals(agentRollups);
+  const agentRollups = completeAgentRollups(snapshot.rollups, agents);
+  return totals(agentRollups ?? []);
+}
+
+/** A WorkSession-wide cost sample is only valid for the unscoped session view. */
+export function costSampleForScope<T>(scoped: boolean, sample: T | null): T | null {
+  return scoped ? null : sample;
+}
+
+/**
+ * Project chip label. Pseudonym index is the project's position in
+ * `snapshot.projects`; a project missing from that list is shown by id (or hidden)
+ * rather than being assigned another project's pseudonym.
+ */
+export function projectOptionLabel(
+  projectId: string,
+  projects: readonly Project[],
+  privacyMode: boolean,
+): string {
+  const index = projects.findIndex((project) => project.id === projectId);
+  if (index < 0) return privacyMode ? PRIVACY_PLACEHOLDER : projectId;
+  return maskProjectName(projects[index]?.name ?? projectId, index, privacyMode);
 }
 
 export interface BreakdownRow {
@@ -420,8 +496,10 @@ export interface TimingValues {
 
 /**
  * Timing is read from the agent rollups, which is the only place the host reports
- * response duration. First-token latency stays empty because the host does not
- * emit it; the panel shows an explicit empty state for that metric.
+ * response duration. Each rollup keeps the latest completed duration for that agent,
+ * so the result is at most one value per agent and never a request-sample
+ * distribution. First-token latency stays empty because the host does not emit it;
+ * the panel shows an explicit empty state for that metric.
  */
 export function timingValues(
   rollups: readonly MetricRollup[],
@@ -533,15 +611,24 @@ let cachedResourceEvents: readonly NormalizedEvent[] = EMPTY_RESOURCE_EVENTS;
 
 /**
  * Store selector for the resource panel. The filtered array is cached by event
- * batch identity so non-resource events do not force the panel to rebuild.
+ * batch identity so non-resource events do not force the panel to rebuild; when a
+ * batch leaves the resource subset unchanged its previous identity is kept.
  */
 export function selectResourceEvents(state: { events: readonly NormalizedEvent[] }): readonly NormalizedEvent[] {
   if (state.events === cachedEvents) return cachedResourceEvents;
   cachedEvents = state.events;
-  cachedResourceEvents = state.events.filter(isResourceEvent);
+  const filtered = state.events.filter(isResourceEvent);
+  const previousLast = cachedResourceEvents[cachedResourceEvents.length - 1];
+  const nextLast = filtered[filtered.length - 1];
+  if (filtered.length === cachedResourceEvents.length && nextLast === previousLast) {
+    return cachedResourceEvents;
+  }
+  cachedResourceEvents = filtered;
   return cachedResourceEvents;
 }
 
-export function historyRetentionOn(snapshot: DashboardSnapshot | null): boolean {
+export function historyRetentionOn(
+  snapshot: Pick<DashboardSnapshot, 'workSession'> | null,
+): boolean {
   return snapshot?.workSession?.retainAnonymousAggregates === true;
 }

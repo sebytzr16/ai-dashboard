@@ -1,10 +1,11 @@
 import { Bot, MessageSquare, Radio, Sparkles, Users } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { Measured } from '@aidash/contracts';
+import { useShallow } from 'zustand/react/shallow';
+import type { AgentInstance, Alert, Measured, MetricRollup, Task, Worktree } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { METRIC_NAMES, seriesKey } from '../../store/metrics';
 import {
-  contextFromRollup, findRollup, isBusyStatus, selectWorkSessionSeries,
+  contextFromRollup, isBusyStatus, selectWorkSessionSeries,
 } from '../../store/selectors';
 import { navigate } from '../../app/router';
 import { requestReconnect } from '../../net/stream';
@@ -16,52 +17,71 @@ import {
   AgentContextSummary, AgentEventsPanel, BottleneckBanner, GitPanel, RelationshipList,
   WorkflowKpiRow, WorkflowProgress, WorkflowTaskList,
 } from './parts';
+import type { AgentEventsPanelProps } from './parts';
 import { AgentTrend } from './AgentTrend';
 import {
-  agentMaskIndex, bottleneck, countStages, currentTaskFor, gitView, lastTenMinutes, maskedAgentName,
-  pickBusiestAgent, relationshipTree, reviewerIds, seriesDelta, totalChange, workflowTotals,
+  agentMaskIndex, bottleneckFromTimes, countStages, currentTaskFor, gitView, inProjectScope,
+  lastTenMinutes, maskTaskTitle, maskedAgentName, pickBusiestAgent, relationshipTree, reviewerIds,
+  selectBlockedTaskTimes, seriesDelta, totalChange, workflowTotals,
 } from './helpers';
 import type { StageKey } from './helpers';
 import './workflow.css';
+
+const EMPTY_AGENTS: readonly AgentInstance[] = [];
+const EMPTY_TASKS: readonly Task[] = [];
+const EMPTY_ROLLUPS: readonly MetricRollup[] = [];
+const EMPTY_WORKTREES: readonly Worktree[] = [];
+const EMPTY_ALERTS: readonly Alert[] = [];
 
 function deltaDirection(value: number | null): 'up' | 'down' | 'flat' {
   if (value === null || value === 0) return 'flat';
   return value > 0 ? 'up' : 'down';
 }
 
-const UNKNOWN_MEASURED: Measured<number> = { value: null, quality: 'unavailable' };
+/** Events feed subscriber isolated so a live event batch does not re-render the screen. */
+function AgentEventsSection(props: Omit<AgentEventsPanelProps, 'events'>) {
+  const events = useDashboard((state) => state.events);
+  return <AgentEventsPanel events={events} {...props} />;
+}
 
 export function Workflow() {
-  const snapshot = useDashboard((state) => state.snapshot);
-  const events = useDashboard((state) => state.events);
+  const agentsAll = useDashboard((state) => state.snapshot?.agents ?? EMPTY_AGENTS);
+  const tasksAll = useDashboard((state) => state.snapshot?.tasks ?? EMPTY_TASKS);
+  const rollups = useDashboard((state) => state.snapshot?.rollups ?? EMPTY_ROLLUPS);
+  const worktrees = useDashboard((state) => state.snapshot?.worktrees ?? EMPTY_WORKTREES);
+  const alerts = useDashboard((state) => state.snapshot?.alerts ?? EMPTY_ALERTS);
+  const workSession = useDashboard((state) => state.snapshot?.workSession ?? null);
+  const hasSnapshot = useDashboard((state) => state.snapshot !== null);
   const seriesIndex = useDashboard((state) => state.series);
   const privacyMode = useDashboard((state) => state.privacyMode);
   const connection = useDashboard((state) => state.connection);
   const globalProjectId = useDashboard((state) => state.projectId);
+  const blockedSince = useDashboard(useShallow(selectBlockedTaskTimes));
   const sessionRateSeries = useDashboard((state) => selectWorkSessionSeries(state, METRIC_NAMES.tokensPerSecond));
 
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
   const [stage, setStage] = useState<StageKey | null>(null);
 
-  const agents = useMemo(() => {
-    const list = snapshot?.agents ?? [];
-    return globalProjectId ? list.filter((agent) => agent.projectId === globalProjectId) : [...list];
-  }, [snapshot, globalProjectId]);
+  const agents = useMemo(() => (
+    globalProjectId !== null
+      ? agentsAll.filter((agent) => agent.projectId === globalProjectId)
+      : [...agentsAll]
+  ), [agentsAll, globalProjectId]);
 
-  const tasks = useMemo(() => {
-    const list = snapshot?.tasks ?? [];
-    return globalProjectId ? list.filter((task) => task.projectId === globalProjectId) : [...list];
-  }, [snapshot, globalProjectId]);
+  const tasks = useMemo(
+    () => tasksAll.filter((task) => inProjectScope(task.projectId, globalProjectId)),
+    [tasksAll, globalProjectId],
+  );
 
   const counts = useMemo(() => countStages(tasks), [tasks]);
-  const maskIndex = useMemo(() => agentMaskIndex(snapshot?.agents ?? []), [snapshot]);
+  const maskIndex = useMemo(() => agentMaskIndex(agentsAll), [agentsAll]);
   const totals = useMemo(
-    () => (snapshot ? workflowTotals(snapshot, agents, globalProjectId) : null),
-    [snapshot, agents, globalProjectId],
+    () => workflowTotals({ rollups, workSession }, agents, globalProjectId),
+    [rollups, workSession, agents, globalProjectId],
   );
   const busiestAgentId = useMemo(
-    () => pickBusiestAgent(agents, snapshot?.rollups ?? []),
-    [agents, snapshot],
+    () => pickBusiestAgent(agents, rollups),
+    [agents, rollups],
   );
   const selectedAgentId = pickedAgentId !== null && agents.some((agent) => agent.id === pickedAgentId)
     ? pickedAgentId
@@ -70,10 +90,12 @@ export function Workflow() {
     ? null
     : agents.find((agent) => agent.id === selectedAgentId) ?? null;
 
-  const selectedRollup = useMemo(
-    () => findRollup(snapshot, 'agent', selectedAgentId ?? ''),
-    [snapshot, selectedAgentId],
-  );
+  const selectedRollup = useMemo(() => {
+    if (selectedAgentId === null) return null;
+    return rollups.find(
+      (rollup) => rollup.scope.kind === 'agent' && rollup.scope.id === selectedAgentId,
+    ) ?? null;
+  }, [rollups, selectedAgentId]);
   const rateSeries = useMemo(
     () => (selectedAgentId === null
       ? []
@@ -92,22 +114,21 @@ export function Workflow() {
   const context = contextFromRollup(selectedRollup);
 
   const currentTask = selectedAgent ? currentTaskFor(selectedAgent, tasks) : undefined;
+  const currentTaskTitle = currentTask ? maskTaskTitle(currentTask.title, privacyMode) : null;
 
   const worktree = selectedAgent?.worktreeId
-    ? snapshot?.worktrees.find((candidate) => candidate.id === selectedAgent.worktreeId)
+    ? worktrees.find((candidate) => candidate.id === selectedAgent.worktreeId)
     : currentTask?.worktreeId
-      ? snapshot?.worktrees.find((candidate) => candidate.id === currentTask.worktreeId)
+      ? worktrees.find((candidate) => candidate.id === currentTask.worktreeId)
       : undefined;
-  const worktreeIndex = worktree && snapshot
-    ? snapshot.worktrees.findIndex((candidate) => candidate.id === worktree.id)
-    : -1;
+  const worktreeIndex = worktree ? worktrees.findIndex((candidate) => candidate.id === worktree.id) : -1;
   const git = gitView(worktree ?? null, privacyMode, Math.max(worktreeIndex, 0));
 
   const nodes = useMemo(() => relationshipTree(agents), [agents]);
   const reviewers = useMemo(() => reviewerIds(tasks), [tasks]);
-  const hint = useMemo(() => bottleneck(tasks, events), [tasks, events]);
+  const hint = useMemo(() => bottleneckFromTimes(tasks, blockedSince), [tasks, blockedSince]);
 
-  if (!snapshot) {
+  if (!hasSnapshot) {
     if (connection === 'disconnected' || connection === 'reconnecting') {
       return (
         <div className="page">
@@ -126,9 +147,9 @@ export function Workflow() {
     );
   }
 
-  const activeAlerts = snapshot.alerts.filter((alert) =>
+  const activeAlerts = alerts.filter((alert) =>
     alert.state === 'active' && !alert.suppressed &&
-    (globalProjectId === null || alert.projectId === globalProjectId));
+    inProjectScope(alert.projectId, globalProjectId));
   const warningAlerts = activeAlerts.filter((alert) => alert.severity !== 'info').length;
   const activeAgents = agents.filter((agent) => isBusyStatus(agent.status)).length;
   const reviewTasks = tasks.filter((task) => task.status === 'reviewing').length;
@@ -136,7 +157,7 @@ export function Workflow() {
     ? maskedAgentName(selectedAgent, maskIndex, privacyMode)
     : null;
   const currentSessionRate = seriesDelta(sessionRateSeries).current;
-  const scopedTotals = totals ?? { totalTokens: UNKNOWN_MEASURED, tokensPerSecond: UNKNOWN_MEASURED };
+  const scopedTotals = totals;
   const tokensPerSecond: Measured<number> = scopedTotals.tokensPerSecond.value !== null
     ? scopedTotals.tokensPerSecond
     : globalProjectId === null && currentSessionRate !== null
@@ -160,7 +181,7 @@ export function Workflow() {
         </Tag>
       </header>
 
-      {snapshot.agents.length === 0 ? (
+      {agentsAll.length === 0 ? (
         <EmptyState
           title="No agents detected yet"
           description="Connect a coding tool or start the demo source, then keep a WorkSession open while you work. Tasks and worktrees appear once activity arrives."
@@ -190,7 +211,7 @@ export function Workflow() {
           <WorkflowTaskList
             tasks={tasks}
             agents={agents}
-            worktrees={snapshot.worktrees}
+            worktrees={worktrees}
             privacyMode={privacyMode}
             maskIndex={maskIndex}
             selectedAgentId={selectedAgentId}
@@ -240,8 +261,11 @@ export function Workflow() {
                     </div>
                     <div className="wf-agent-meta-item">
                       <span className="metric-label">Current task</span>
-                      <span className="truncate" {...(currentTask?.title === undefined ? {} : { title: currentTask.title })}>
-                        {currentTask?.title ?? 'No task reported'}
+                      <span
+                        className="truncate"
+                        {...(privacyMode || currentTask === undefined ? {} : { title: currentTask.title })}
+                      >
+                        {currentTaskTitle ?? 'No task reported'}
                       </span>
                     </div>
                   </div>
@@ -318,10 +342,10 @@ export function Workflow() {
           </Panel>
 
           {selectedAgentId ? (
-            <AgentEventsPanel
-              events={events}
+            <AgentEventsSection
               agentId={selectedAgentId}
-              agents={snapshot.agents}
+              agents={agentsAll}
+              worktrees={worktrees}
               privacyMode={privacyMode}
               maskIndex={maskIndex}
               connected={connection === 'connected'}
