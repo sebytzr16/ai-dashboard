@@ -29,7 +29,7 @@ export function registerSettingsRoutes(
   function response(current: DashboardSettings): SettingsResponse {
     return {
       ...current,
-      lanInterfaces: listLanInterfaces().map(({ name, address }) => ({ name, address })),
+      lanInterfaces: listLanInterfaces().map(({ name, address, virtual }) => ({ name, address, virtual })),
       restartRequired: current.lanEnabled !== startupNetworkSettings.lanEnabled ||
         current.lanInterface !== startupNetworkSettings.lanInterface || current.port !== startupNetworkSettings.port,
     };

@@ -99,7 +99,7 @@ export interface DashboardSettings {
   suppressedAlertRules: readonly Id[];
 }
 export type SettingsResponse = DashboardSettings & {
-  lanInterfaces: readonly { name: string; address: string }[];
+  lanInterfaces: readonly { name: string; address: string; virtual?: boolean }[];
   /** Saved listener settings differ from the settings loaded at host startup. */
   restartRequired?: boolean;
 };

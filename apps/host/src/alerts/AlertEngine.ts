@@ -149,8 +149,10 @@ export class AlertEngine {
   /** Periodic check for known-running agents with no observable activity. */
   sweep(agents: readonly AgentInstance[], settings: DashboardSettings, nowMs = Date.now()): readonly Alert[] {
     const alerts: Alert[] = [];
+    const present = new Set<string>();
     const stallMs = this.stallMs ?? settings.thresholds.stallMinutes * 60_000;
     for (const agent of agents) {
+      present.add(agent.id);
       const existing = this.watches.get(agent.id);
       const lastActivity = existing?.lastActivityMs ?? parseMs(agent.lastObservedAt) ?? nowMs;
       const watch: AgentWatch = {
@@ -159,10 +161,9 @@ export class AlertEngine {
         lastActivityMs: lastActivity,
       };
       this.watches.set(agent.id, watch);
-      if (!isRunning(agent.status)) continue;
       const silenceMs = nowMs - lastActivity;
       const key = `possibly_stalled:${agent.id}`;
-      if (silenceMs < stallMs) {
+      if (!isRunning(agent.status) || silenceMs < stallMs) {
         const resolved = this.resolve(key);
         if (resolved) alerts.push(resolved);
         continue;
@@ -178,6 +179,11 @@ export class AlertEngine {
         raisedAt: new Date(nowMs).toISOString(),
       });
       if (alert) alerts.push(alert);
+    }
+    for (const agentId of this.watches.keys()) {
+      if (present.has(agentId)) continue;
+      const resolved = this.resolve(`possibly_stalled:${agentId}`);
+      if (resolved) alerts.push(resolved);
     }
     return alerts;
   }

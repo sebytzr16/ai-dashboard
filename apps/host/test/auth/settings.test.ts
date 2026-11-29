@@ -50,7 +50,7 @@ async function makeApp(): Promise<{
     rmdirSync(dataDir);
   });
   vi.mocked(listLanInterfaces).mockReturnValue([
-    { name: 'Wi-Fi', address: FAKE_LAN, family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '00:00:00:00:00:00' },
+    { name: 'Wi-Fi', address: FAKE_LAN, family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '00:00:00:00:00:00', virtual: false },
   ]);
   vi.mocked(primaryLanAddress).mockReturnValue(FAKE_LAN);
   return { app, settings, auth, settingsFile: join(dataDir, 'settings.json') };
@@ -153,7 +153,7 @@ describe('settings routes', () => {
   it('lists LAN choices and resolves Automatic to the primary address', async () => {
     const { app, settings } = await makeApp();
     expect((await app.inject('/api/v1/settings')).json()).toMatchObject({
-      lanInterfaces: [{ name: 'Wi-Fi', address: FAKE_LAN }],
+      lanInterfaces: [{ name: 'Wi-Fi', address: FAKE_LAN, virtual: false }],
     });
     const response = await app.inject({ method: 'PATCH', url: '/api/v1/settings', payload: { lanEnabled: true } });
     expect(response.statusCode).toBe(200);

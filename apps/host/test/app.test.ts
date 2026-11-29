@@ -14,6 +14,7 @@ import { SettingsService } from '../src/settings/SettingsService.js';
 const allowedOrigin = 'http://127.0.0.1:5173';
 const LAN_ADDRESS = '192.168.1.10';
 const LAN_CLIENT = '192.168.1.20';
+const LAN_ULA = 'fd12:3456:789a::10';
 let app: Awaited<ReturnType<typeof buildApp>>;
 let base: string;
 let dataDir: string;
@@ -23,7 +24,8 @@ const sockets = new Set<WebSocket>();
 vi.mock('../src/settings/LanInterfaces.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/settings/LanInterfaces.js')>(),
   listLanInterfaces: () => [
-    { name: 'Test LAN', address: LAN_ADDRESS, family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '' },
+    { name: 'Test LAN', address: LAN_ADDRESS, family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '', virtual: false },
+    { name: 'Test LAN', address: LAN_ULA, family: 'IPv6', netmask: 'ffff:ffff:ffff:ffff::', cidr: null, mac: '', virtual: false },
   ],
 }));
 
@@ -364,6 +366,27 @@ it.each([false, true])('gates Vite origins on dev=%s and refuses pairing without
     expect(begin.json()).not.toHaveProperty('pairingUrl');
   } finally {
     await host.close();
+    removeDataDir(directory);
+  }
+});
+
+it.each([LAN_ADDRESS, LAN_ULA])('validates the configured LAN Host header for %s', async (lanAddress) => {
+  const directory = mkdtempSync(join(tmpdir(), 'aidash-lan-host-'));
+  const lanSettings = new SettingsService({ dataDir: directory });
+  let host: Awaited<ReturnType<typeof buildApp>> | undefined;
+  try {
+    await lanSettings.update({ lanEnabled: true, lanInterface: lanAddress });
+    host = await buildApp({ mode: 'demo', dataDir: directory, settings: lanSettings });
+    const remoteAddress = lanAddress === LAN_ULA ? 'fd12:3456:789a::20' : LAN_CLIENT;
+    const request = { url: '/api/v1/health', remoteAddress };
+    const allowed = await host.inject({ ...request, headers: { host: `${formatUrlHost(lanAddress)}:4317` } });
+    expect(allowed.statusCode).toBe(200);
+    for (const rejectedHost of ['127.0.0.1:4317', `${formatUrlHost(remoteAddress)}:4317`]) {
+      const rejected = await host.inject({ ...request, headers: { host: rejectedHost } });
+      expect(rejected.statusCode).toBe(403);
+    }
+  } finally {
+    await host?.close();
     removeDataDir(directory);
   }
 });

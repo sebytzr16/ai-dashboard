@@ -52,4 +52,23 @@ describe('live alert thresholds', () => {
     expect(engine.sweep(projection.agentList(), updated, now)).toMatchObject([{ id: alertId, state: 'resolved' }]);
     expect(engine.sweep(projection.agentList(), updated, now)).toEqual([]);
   });
+
+  it.each(['idle', 'absent'] as const)('resolves a stall alert when the agent is %s in the sweep', (outcome) => {
+    const engine = new AlertEngine();
+    const projection = new Projection();
+    const settings = defaultSettings();
+    const started = normalizedEvent('agent.started', {
+      name: 'Agent', status: 'active', statusProvenance: statusProvenance(),
+    }, { agentId: 'agent' });
+    projection.reset(started.workSessionId);
+    projection.apply(started);
+
+    const now = Date.parse(started.observedTimestamp) + settings.thresholds.stallMinutes * 60_000;
+    const id = 'alert:possibly_stalled:agent';
+    expect(engine.sweep(projection.agentList(), settings, now)).toMatchObject([{ id, state: 'active' }]);
+
+    const agents = outcome === 'absent' ? [] : projection.agentList().map((agent) => ({ ...agent, status: 'idle' as const }));
+    expect(engine.sweep(agents, settings, now)).toMatchObject([{ id, state: 'resolved' }]);
+    expect(engine.sweep(agents, settings, now)).toEqual([]);
+  });
 });
