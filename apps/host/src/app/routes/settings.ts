@@ -3,6 +3,8 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import { requireAuth } from '../../auth/AuthService.js';
 import type { AuthService } from '../../auth/AuthService.js';
 import type { SettingsPatch, SettingsService } from '../../settings/SettingsService.js';
+import { LanUnavailableError } from '../../settings/SettingsService.js';
+import { listLanInterfaces } from '../../settings/LanInterfaces.js';
 import { SettingsValidationError } from '../../settings/schema.js';
 
 export interface SettingsRouteOptions {
@@ -13,7 +15,7 @@ export interface SettingsRouteOptions {
 }
 
 const DEVICE_PREFERENCES = new Set([
-  'theme', 'reducedMotion', 'notifications', 'panels', 'alertSound',
+  'theme', 'reducedMotion', 'panels',
 ]);
 
 export function registerSettingsRoutes(
@@ -27,6 +29,7 @@ export function registerSettingsRoutes(
   function response(current: DashboardSettings): SettingsResponse {
     return {
       ...current,
+      lanInterfaces: listLanInterfaces().map(({ name, address }) => ({ name, address })),
       restartRequired: current.lanEnabled !== startupNetworkSettings.lanEnabled ||
         current.lanInterface !== startupNetworkSettings.lanInterface || current.port !== startupNetworkSettings.port,
     };
@@ -36,6 +39,9 @@ export function registerSettingsRoutes(
     Object.keys(body).some((key) => !DEVICE_PREFERENCES.has(key)));
 
   function reject(reply: FastifyReply, error: unknown): FastifyReply {
+    if (error instanceof LanUnavailableError) {
+      return reply.code(409).send({ code: 'lan_unavailable', message: error.message });
+    }
     if (error instanceof SettingsValidationError) {
       return reply.code(400).send({ code: error.code, message: 'Settings request is invalid' });
     }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { DashboardSettings, UpdateSettingsRequest } from '@aidash/contracts';
+import type { DashboardSettings, SettingsResponse, UpdateSettingsRequest } from '@aidash/contracts';
 import { updateSettings } from './api';
 import { applySettingsChange } from './logic';
 
@@ -50,8 +50,8 @@ export function rebaseSettingsPatch(
  * to sibling fields compose instead of overwriting each other.
  */
 export function useSettingsSave(
-  current: DashboardSettings,
-  onSaved: (settings: DashboardSettings) => void,
+  current: SettingsResponse,
+  onSaved: (settings: SettingsResponse) => void,
 ): SettingsSaver {
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);

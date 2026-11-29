@@ -140,10 +140,10 @@ export function ChatTab({ agentId }: { agentId: string }) {
 
       {(view.status === 'ready' || view.status === 'idle') && captureOff ? (
         <EmptyState
-          title="Conversation capture is off"
-          description="Content capture is disabled for this WorkSession, so prompts and responses are not stored. Enable it in Settings if you want a read-only inspector."
+          title={view.reason ? 'Conversation unavailable' : 'Conversation capture is off'}
+          description={view.reason ?? 'Content capture is disabled for this WorkSession, so prompts and responses are not stored. Enable it in Settings if you want a read-only inspector.'}
           icon={<Lock size={18} />}
-          action={(
+          action={view.reason ? null : (
             <a
               className="btn"
               href="/settings"

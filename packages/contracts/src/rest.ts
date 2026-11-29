@@ -55,7 +55,7 @@ export interface MetricsQuery { scope?: MetricScope; since?: Timestamp; limit?: 
 export interface MetricsResponse { rollups: readonly MetricRollup[]; samples: readonly MetricSample[] }
 export interface ConversationParams { id: Id }
 export interface ConversationQuery { cursor?: string; limit?: number }
-export type ConversationResponse = ConversationPage;
+export type ConversationResponse = ConversationPage & { reason?: string };
 
 export const REDUCED_MOTION_VALUES = ['system', 'reduce', 'no-preference'] as const;
 export type ReducedMotionPreference = (typeof REDUCED_MOTION_VALUES)[number];
@@ -99,6 +99,7 @@ export interface DashboardSettings {
   suppressedAlertRules: readonly Id[];
 }
 export type SettingsResponse = DashboardSettings & {
+  lanInterfaces: readonly { name: string; address: string }[];
   /** Saved listener settings differ from the settings loaded at host startup. */
   restartRequired?: boolean;
 };

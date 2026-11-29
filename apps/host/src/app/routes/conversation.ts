@@ -1,5 +1,7 @@
 import type { ConversationMessage, DashboardSnapshot, Id } from '@aidash/contracts';
 import type { FastifyInstance } from 'fastify';
+import { admittedTransport } from '../../auth/AuthService.js';
+import { LOOPBACK_CONTENT_REASON } from '../../privacy/ContentStore.js';
 import type { ContentStore } from '../../privacy/ContentStore.js';
 import type { WorkSessionManager } from '../../privacy/WorkSessionManager.js';
 
@@ -25,6 +27,7 @@ export interface ConversationRouteResponse {
   agentId: Id;
   captureEnabled: boolean;
   entries: ConversationRouteEntry[];
+  reason?: string;
 }
 
 export interface ConversationRouteDeps {
@@ -139,6 +142,9 @@ export function registerConversationRoutes(app: FastifyInstance, deps: Conversat
       if (limit === null) {
         reply.code(400);
         return { code: 'invalid_limit', message: `limit must be an integer between 1 and ${MAX_LIMIT}` };
+      }
+      if (admittedTransport(request) !== 'loopback') {
+        return { agentId, captureEnabled: false, entries: [], reason: LOOPBACK_CONTENT_REASON };
       }
 
       const workSession = deps.sessions.current();

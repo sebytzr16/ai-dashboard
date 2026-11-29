@@ -1,6 +1,6 @@
 import { Check, Loader2, Radar, RefreshCw, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { DashboardSettings, IntegrationsResponse } from '@aidash/contracts';
+import type { IntegrationsResponse, SettingsResponse } from '@aidash/contracts';
 import { EmptyState, StatusChip, Tag } from '../../../components/ui';
 import { loadIntegrations, connectIntegration } from '../api';
 import { WifiCard } from '../cards/WifiCard';
@@ -14,8 +14,8 @@ import { SettingsError, Switch } from '../ui';
 export interface OnboardingWizardProps {
   hostname: string;
   snapshotMode: 'demo' | 'live' | null;
-  settings: DashboardSettings | null;
-  onSaved: (settings: DashboardSettings) => void;
+  settings: SettingsResponse | null;
+  onSaved: (settings: SettingsResponse) => void;
   onFinish: (completed: boolean) => void;
   /** Test/deep-link entry point; defaults to the first step. */
   initialStep?: WizardStep;

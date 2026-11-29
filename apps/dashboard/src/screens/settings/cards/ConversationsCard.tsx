@@ -1,12 +1,12 @@
 import { Panel, Tag, MeasuredValue } from '../../../components/ui';
-import type { DashboardSettings } from '@aidash/contracts';
+import type { SettingsResponse } from '@aidash/contracts';
 import { autoDeleteOptions, maxStorageOptions } from '../logic';
 import { useSettingsSave } from '../useSettingsSave';
 import { FieldRow, SavingStatus, SettingsError } from '../ui';
 
 export interface ConversationsCardProps {
-  settings: DashboardSettings;
-  onSaved: (settings: DashboardSettings) => void;
+  settings: SettingsResponse;
+  onSaved: (settings: SettingsResponse) => void;
 }
 
 export function ConversationsCard({ settings, onSaved }: ConversationsCardProps) {

@@ -57,7 +57,9 @@ interface SessionContent {
   generation: number;
 }
 
-/** Session-scoped RAM only. Check active session, consent, and transport on both writes and reads. */
+export const LOOPBACK_CONTENT_REASON = 'Captured conversation content is only available on the host PC over loopback.';
+
+/** Session-scoped RAM only. Check active session and consent on both writes and reads. */
 export class ContentStore {
   private readonly sessions = new Map<string, SessionContent>();
 

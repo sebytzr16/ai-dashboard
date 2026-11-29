@@ -23,6 +23,7 @@ export interface ConversationResponse {
   agentId: string;
   captureEnabled: boolean;
   entries: readonly ConversationEntry[];
+  reason?: string;
 }
 
 export type ConversationStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -34,6 +35,7 @@ export interface ConversationView {
   captureEnabled: boolean;
   entries: readonly ConversationEntry[];
   error: string | null;
+  reason?: string;
 }
 
 export const INITIAL_CONVERSATION: ConversationView = {
@@ -82,6 +84,7 @@ export function conversationReducer(state: ConversationView, action: Conversatio
         status: 'ready',
         captureEnabled: action.payload.captureEnabled,
         entries: action.payload.captureEnabled ? action.payload.entries : [],
+        ...(action.payload.reason === undefined ? {} : { reason: action.payload.reason }),
         error: null,
       };
     }
@@ -155,5 +158,10 @@ export function parseConversationResponse(value: unknown, agentId: string): Conv
         : 'complete',
     });
   }
-  return { agentId, captureEnabled: record.captureEnabled, entries: parsed };
+  return {
+    agentId,
+    captureEnabled: record.captureEnabled,
+    entries: parsed,
+    ...(typeof record.reason === 'string' ? { reason: record.reason } : {}),
+  };
 }

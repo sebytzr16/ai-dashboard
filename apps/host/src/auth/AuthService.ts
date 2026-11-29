@@ -7,6 +7,7 @@ import type {
   PairedDeviceSummary, PairRevokeRequest, PairRevokeResponse, RotateDeviceResponse, Timestamp,
 } from '@aidash/contracts';
 import { readJsonIfExists, resolveDataDir, writeJsonAtomic } from '../settings/storage.js';
+import { isLanAddress } from '../settings/LanInterfaces.js';
 import { AuthError } from './errors.js';
 import { SlidingWindowLimiter } from './rateLimit.js';
 import {
@@ -54,7 +55,13 @@ interface Invitation {
   confirmationCode: string;
   expiresAtMs: number;
   failedCodes: number;
-  state: 'pending' | 'reserved';
+  reservedAtMs: number | null;
+}
+
+const admittedContexts = new WeakMap<FastifyRequest, AuthContext>();
+
+export function admittedTransport(request: FastifyRequest): AuthContext['transport'] | undefined {
+  return admittedContexts.get(request)?.transport;
 }
 
 interface StoredDevice {
@@ -162,10 +169,14 @@ export class AuthService {
     if (request.label !== undefined && !validText(request.label, 64)) {
       throw new AuthError('invalid_request', 400, 'Pairing request is invalid');
     }
+    const lanAddress = this.options.lanAddress?.();
+    if (!lanAddress || !isLanAddress(lanAddress)) {
+      throw new AuthError('lan_unavailable', 409, 'Enable LAN access on a network interface and restart the host before pairing');
+    }
     const now = this.now();
     this.purgeExpiredInvitations(now);
     if (this.invitations.size >= this.maxInvitations) {
-      const evictable = [...this.invitations].find(([, invitation]) => invitation.state !== 'reserved');
+      const evictable = [...this.invitations].find(([, invitation]) => invitation.reservedAtMs === null);
       if (!evictable) throw new AuthError('invitation_limit', 429, 'Too many pending invitations');
       this.invitations.delete(evictable[0]);
     }
@@ -176,12 +187,11 @@ export class AuthService {
       confirmationCode: randomInt(0, 1_000_000).toString().padStart(6, '0'),
       expiresAtMs,
       failedCodes: 0,
-      state: 'pending',
+      reservedAtMs: null,
     };
     this.invitations.set(digestHex, invitation);
     const configuredPort = this.options.port;
     const port = typeof configuredPort === 'function' ? configuredPort() : configuredPort ?? 4317;
-    const lanAddress = this.options.lanAddress?.() ?? '127.0.0.1';
     // The secret travels only in the fragment; fragments are never sent to servers or logged.
     const pairingUrl = `http://${formatUrlHost(lanAddress)}:${port}/pair#${secret}`;
     return { code: invitation.confirmationCode, pairingUrl, expiresAt: new Date(expiresAtMs).toISOString() };
@@ -209,7 +219,7 @@ export class AuthService {
     // or retained; the lookup is a hash-table hit, not a byte comparison oracle.
     const invitation = this.invitations.get(digestHex);
     const now = this.now();
-    if (invitation === undefined || invitation.state !== 'pending' || now >= invitation.expiresAtMs) {
+    if (invitation === undefined || invitation.reservedAtMs !== null || now >= invitation.expiresAtMs) {
       throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
     }
     if (!/^\d{6}$/.test(request.confirmationCode) ||
@@ -226,9 +236,13 @@ export class AuthService {
       createdAt: new Date(now).toISOString(),
       lastSeen: new Date(now).toISOString(),
     };
-    invitation.state = 'reserved';
+    invitation.reservedAtMs = now;
     try {
       return await this.mutate(async () => {
+        this.purgeExpiredInvitations(this.now());
+        if (this.invitations.get(digestHex) !== invitation) {
+          throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
+        }
         if (this.devices.size >= this.maxDevices) {
           throw new AuthError('device_limit', 409, 'The maximum number of paired devices is reached');
         }
@@ -240,7 +254,7 @@ export class AuthService {
         return { deviceId: device.deviceId, deviceToken };
       });
     } catch (error) {
-      invitation.state = 'pending';
+      invitation.reservedAtMs = null;
       throw error;
     }
   }
@@ -437,7 +451,10 @@ export class AuthService {
 
   private purgeExpiredInvitations(now: number): void {
     for (const [digest, invitation] of this.invitations) {
-      if (invitation.state !== 'reserved' && now >= invitation.expiresAtMs) this.invitations.delete(digest);
+      const expiresAt = invitation.reservedAtMs === null
+        ? invitation.expiresAtMs
+        : invitation.reservedAtMs + this.invitationTtlMs;
+      if (now >= expiresAt) this.invitations.delete(digest);
     }
   }
 
@@ -507,6 +524,8 @@ export function requireAuth(auth: AuthService, loopbackOnly: boolean | ((request
     if (result.ok) {
       if (localRequired && result.context.role !== 'local') {
         await reply.code(403).send({ code: 'loopback_only', message: 'This operation is only available on the host' });
+      } else {
+        admittedContexts.set(request, result.context);
       }
       return;
     }

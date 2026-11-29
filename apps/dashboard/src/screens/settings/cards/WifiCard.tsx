@@ -1,6 +1,6 @@
 import { QrCode, WifiOff } from 'lucide-react';
 import { useEffect, useReducer, useState } from 'react';
-import type { DashboardSettings, PairedDeviceSummary, SettingsResponse } from '@aidash/contracts';
+import type { PairedDeviceSummary, SettingsResponse } from '@aidash/contracts';
 import { ConfirmDialog, Panel, StatusChip, Tag, formatRelativeAge } from '../../../components/ui';
 import { beginPairing, loadPairedDevices, revokePairedDevice } from '../api';
 import {
@@ -14,7 +14,7 @@ import { FieldRow, InlineSpinner, SavingStatus, SettingToggle, SettingsError } f
 export interface WifiCardProps {
   settings: SettingsResponse;
   hostname: string;
-  onSaved: (settings: DashboardSettings) => void;
+  onSaved: (settings: SettingsResponse) => void;
 }
 
 interface PairingInvite {
@@ -125,6 +125,11 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
   const remaining = invite ? remainingSeconds(invite.expiresAt, now) : null;
   const deviceCount = devices === null ? null : devices.length;
   const saving = savingKey !== null;
+  const selectedInterface = settings.lanInterface;
+  const interfaceAvailable = settings.lanInterfaces.some(({ address }) => address === selectedInterface);
+  const lanUnavailable = settings.lanEnabled && (selectedInterface === null
+    ? settings.lanInterfaces.length === 0
+    : !interfaceAvailable);
 
   return (
     <Panel
@@ -132,9 +137,11 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
       subtitle="Tablet and devices on your local network"
       badge={(
         <span className="settings-status-inline">
-          {settings.restartRequired
-            ? <StatusChip status="idle" label="Restart the host to apply" />
-            : <StatusChip status={settings.lanEnabled ? 'active' : 'idle'} label={settings.lanEnabled ? 'LAN enabled' : 'Loopback only'} />}
+          {lanUnavailable
+            ? <StatusChip status="idle" label="LAN interface unavailable" />
+            : settings.restartRequired
+              ? <StatusChip status="idle" label="Restart the host to apply" />
+              : <StatusChip status={settings.lanEnabled ? 'active' : 'idle'} label={settings.lanEnabled ? 'LAN enabled' : 'Loopback only'} />}
           <span className="xs muted">{deviceCountLabel(deviceCount)}</span>
         </span>
       )}
@@ -144,8 +151,9 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
       <div className="settings-stack">
         <SettingToggle
           title="Local network (LAN)"
-          help="Restart the host after enabling or disabling LAN access. LAN access exposes only this dashboard."
+          help={!host ? 'Change this on the host PC' : 'Restart the host after enabling or disabling LAN access.'}
           checked={settings.lanEnabled}
+          disabled={!host || saving}
           busy={savingKey === 'lanEnabled'}
           onChange={(next) => { void save('lanEnabled', { lanEnabled: next }); }}
         />
@@ -157,14 +165,17 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
           <select
             id="settings-lan-interface"
             className="settings-select"
-            value={settings.lanInterface ?? ''}
-            disabled={!settings.lanEnabled || saving}
+            value={selectedInterface ?? ''}
+            disabled={!host || saving}
             onChange={(event) => { void save('lanInterface', { lanInterface: event.target.value || null }); }}
           >
             <option value="">Automatic (primary interface)</option>
-            {settings.lanInterface
-              ? <option value={settings.lanInterface}>{settings.lanInterface}</option>
+            {selectedInterface && !interfaceAvailable
+              ? <option value={selectedInterface}>{selectedInterface} (unavailable)</option>
               : null}
+            {settings.lanInterfaces.map(({ name, address }) => (
+              <option key={`${name}:${address}`} value={address}>{name} ({address})</option>
+            ))}
           </select>
         </FieldRow>
 

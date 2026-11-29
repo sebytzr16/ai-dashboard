@@ -2,11 +2,8 @@ import type {
   AgentInstance, AgentStatus, Alert, DashboardSettings, EventPayloads, NormalizedEvent, Severity, Timestamp,
 } from '@aidash/contracts';
 
-/** Silence before a known-running agent may be labelled possibly stalled. */
-export const DEFAULT_STALL_MS = 10 * 60_000;
 const FAILURE_WINDOW_MS = 5 * 60_000;
 const FAILURE_THRESHOLD = 3;
-const CONTEXT_NEAR_LIMIT = 0.9;
 
 interface AgentWatch {
   workSessionId: string;
@@ -37,7 +34,7 @@ export class AlertEngine {
   private readonly failures = new Map<string, FailureWindow>();
   private readonly acknowledged = new Set<string>();
 
-  constructor(private readonly stallMs = DEFAULT_STALL_MS) {}
+  constructor(private readonly stallMs?: number) {}
 
   evaluate(event: NormalizedEvent, settings: DashboardSettings): readonly Alert[] {
     const nowMs = parseMs(event.observedTimestamp) ?? Date.now();
@@ -65,7 +62,7 @@ export class AlertEngine {
         const payload = event.payload as EventPayloads['metric.context'];
         if (agentId && payload.usedTokens !== null && payload.maxTokens !== null && payload.maxTokens > 0) {
           const ratio = payload.usedTokens / payload.maxTokens;
-          if (ratio >= CONTEXT_NEAR_LIMIT) {
+          if (ratio >= settings.thresholds.contextWarnPct / 100) {
             const alert = this.raise(`context_near_limit:${agentId}`, settings, {
               id: `alert:context_near_limit:${agentId}`,
               ruleId: 'context_near_limit',
@@ -152,6 +149,7 @@ export class AlertEngine {
   /** Periodic check for known-running agents with no observable activity. */
   sweep(agents: readonly AgentInstance[], settings: DashboardSettings, nowMs = Date.now()): readonly Alert[] {
     const alerts: Alert[] = [];
+    const stallMs = this.stallMs ?? settings.thresholds.stallMinutes * 60_000;
     for (const agent of agents) {
       const existing = this.watches.get(agent.id);
       const lastActivity = existing?.lastActivityMs ?? parseMs(agent.lastObservedAt) ?? nowMs;
@@ -163,7 +161,7 @@ export class AlertEngine {
       this.watches.set(agent.id, watch);
       if (!isRunning(agent.status)) continue;
       const silenceMs = nowMs - lastActivity;
-      if (silenceMs < this.stallMs) continue;
+      if (silenceMs < stallMs) continue;
       const alert = this.raise(`possibly_stalled:${agent.id}`, settings, {
         id: `alert:possibly_stalled:${agent.id}`,
         ruleId: 'possibly_stalled',

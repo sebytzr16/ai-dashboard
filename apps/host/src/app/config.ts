@@ -1,6 +1,6 @@
 import type { DashboardSettings } from '@aidash/contracts';
 import type { MockScenario } from '../mock/MockSource.js';
-import { isLanAddress } from '../settings/LanInterfaces.js';
+import { isLanAddress, listLanInterfaces, primaryLanAddress } from '../settings/LanInterfaces.js';
 import type { SettingsService } from '../settings/SettingsService.js';
 
 export type AppMode = 'demo' | 'live';
@@ -13,6 +13,7 @@ export interface AppConfig {
   bindAddress?: string | null;
   port?: number;
   allowedOrigins?: readonly string[];
+  dev?: boolean;
   staticRoot?: string;
   demoScenario?: MockScenario;
   /** Demo starts the synthetic source only; live starts the real adapter registry. Defaults to AIDASH_MODE or 'live'. */
@@ -40,9 +41,15 @@ export const DEFAULT_BIND_ADDRESS = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
 
 export function resolveLanAddress(settings: DashboardSettings, override?: string | null): string | null {
-  const address = override === undefined ? (settings.lanEnabled ? settings.lanInterface : null) : override;
+  const address = override === undefined
+    ? (settings.lanEnabled ? settings.lanInterface ?? primaryLanAddress() : null)
+    : override;
   if (address !== null && !isLanAddress(address)) {
     throw new Error('The LAN listener requires a specific IPv4 interface address');
+  }
+  if (override === undefined && settings.lanInterface !== null && address !== null &&
+      !listLanInterfaces().some((entry) => entry.address === address)) {
+    return null;
   }
   return address;
 }

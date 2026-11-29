@@ -9,6 +9,7 @@ try {
   const app = await buildApp({
     staticRoot: fileURLToPath(new URL('../../dashboard/dist/', import.meta.url)),
     mode,
+    dev: process.env.AIDASH_DEV === '1',
     settings,
   });
   try {

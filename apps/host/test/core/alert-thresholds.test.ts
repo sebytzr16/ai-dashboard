@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest';
+import { AlertEngine } from '../../src/alerts/AlertEngine.js';
+import { defaultSettings } from '../../src/settings/schema.js';
+import { Projection } from '../../src/state/Projection.js';
+import { normalizedEvent, statusProvenance } from './helpers.js';
+
+describe('live alert thresholds', () => {
+  it('uses the latest context percentage for each metric event', () => {
+    const engine = new AlertEngine();
+    const settings = defaultSettings();
+    const context = normalizedEvent('metric.context', { usedTokens: 60, maxTokens: 100 }, { agentId: 'agent' });
+    expect(engine.evaluate(context, settings)).toEqual([]);
+
+    const updated = { ...settings, thresholds: { ...settings.thresholds, contextWarnPct: 60 } };
+    expect(engine.evaluate(context, updated)).toMatchObject([{ ruleId: 'context_near_limit' }]);
+  });
+
+  it('applies a shorter stall threshold to an agent already being watched', () => {
+    const engine = new AlertEngine();
+    const projection = new Projection();
+    const settings = defaultSettings();
+    const started = normalizedEvent('agent.started', {
+      name: 'Agent', status: 'active', statusProvenance: statusProvenance(),
+    }, { agentId: 'agent' });
+    projection.reset(started.workSessionId);
+    projection.apply(started);
+    engine.evaluate(started, settings);
+
+    const afterFourMinutes = Date.parse(started.observedTimestamp) + 4 * 60_000;
+    expect(engine.sweep(projection.agentList(), settings, afterFourMinutes)).toEqual([]);
+
+    const updated = { ...settings, thresholds: { ...settings.thresholds, stallMinutes: 4 } };
+    expect(engine.sweep(projection.agentList(), updated, afterFourMinutes)).toMatchObject([{ ruleId: 'possibly_stalled' }]);
+  });
+});
