@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, opendirSync, realpathSync } from 'node:fs';
-import type { Dir, Stats } from 'node:fs';
+import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
 import type {
   Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload,
@@ -13,7 +12,7 @@ import {
   makeEvent, type EventContext, type EventDetails, type UsageTotals,
 } from '../shared/eventSupport.js';
 import { IncrementalJsonlTailer, DEFAULT_READ_CHUNK_BYTES, type JsonlPollResult } from '../shared/incrementalJsonl.js';
-import { PathDeniedError, PathGuard } from '../shared/pathGuard.js';
+import { PathDeniedError, PathGuard, type DirectoryCursor } from '../shared/pathGuard.js';
 import { createRootGuard, type PassiveAdapterOptions } from '../shared/passiveOptions.js';
 import { PollScheduler } from '../shared/pollScheduler.js';
 import {
@@ -27,13 +26,19 @@ export type { GeminiPathOptions } from './paths.js';
 
 const MAX_PROJECT_DIRS = 200;
 const MAX_FILES = 500;
+/** Raw directory entries one discovery pass may examine across every listing. */
+const MAX_DISCOVERY_ENTRIES = 16_384;
 const MAX_LISTED_SESSIONS = 128;
 const MAX_SESSIONS = 256;
 const MAX_USAGE_TOTALS = 64;
 const MAX_CONTENT_AGENTS = 32;
 const MAX_MESSAGE_TEXT = 16_384;
 const MAX_MESSAGES_PER_FILE = 10_000;
+const MAX_TRACKED_FILE_IDS = 16_384;
+const MAX_COUNTED_USAGE = 65_536;
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
+/** Only files with this name shape are session transcripts; nothing else is statted. */
+const SESSION_FILE_PATTERN = /^session-.+\.(?:json|jsonl)$/i;
 /** Total source bytes one poll may read; unread files continue on later polls. */
 const MAX_POLL_BYTES = 16 * 1024 * 1024;
 
@@ -77,6 +82,9 @@ interface SessionState {
 interface JsonFileState {
   mtimeMs: number;
   size: number;
+  /** The file left tracking and must be re-baselined instead of recounted. */
+  baselinePending: boolean;
+  usageCapped?: boolean;
 }
 
 interface FileMeta {
@@ -123,6 +131,16 @@ function opaqueId(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 16);
 }
 
+/** Identity used to remember an admitted file; path casing is normalised on Windows. */
+function fileIdentity(filePath: string): string {
+  return opaqueId(process.platform === 'win32' ? filePath.toLowerCase() : filePath);
+}
+
+/** Stable per-message identity used for events and for exactly-once usage accounting. */
+function messageKeyFor(sourceSessionId: string, message: GeminiMessage): string {
+  return opaqueId(message.id ?? `${sourceSessionId}:${message.type}:${message.timestamp}`);
+}
+
 function fileMetaFrom(meta: GeminiSessionMeta): FileSessionMeta {
   return {
     sessionId: meta.sessionId,
@@ -132,46 +150,6 @@ function fileMetaFrom(meta: GeminiSessionMeta): FileSessionMeta {
     parentSessionId: meta.parentSessionId,
     messageCount: meta.messages?.length ?? 0,
   };
-}
-
-function samePath(left: string, right: string): boolean {
-  const normalize = (value: string): string => {
-    const trimmed = value.replace(/[\\/]+$/, '');
-    return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
-  };
-  return normalize(left) === normalize(right);
-}
-
-/** Opens a directory for streaming iteration; unreadable directories are skipped. */
-function openDirectory(dirPath: string): Dir | null {
-  try {
-    return opendirSync(dirPath);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * True when a directory entry is a symlink/junction (or cannot be inspected), so
- * discovery never descends into, or reads through, a linked directory. On Windows
- * a directory whose resolved target leaves its real parent is skipped as well.
- */
-function isLinkedEntry(parentDir: string, name: string): boolean {
-  const joined = join(parentDir, name);
-  let info: Stats;
-  try {
-    info = lstatSync(joined);
-  } catch {
-    return true;
-  }
-  if (info.isSymbolicLink()) return true;
-  if (process.platform !== 'win32' || !info.isDirectory()) return false;
-  try {
-    const resolvedParent = realpathSync(parentDir);
-    return !samePath(realpathSync(joined), join(resolvedParent, name));
-  } catch {
-    return true;
-  }
 }
 
 function noteObservedUsage(observed: UsageObservation, usage: GeminiUsageSummary): void {
@@ -229,13 +207,28 @@ class GeminiTranscriptAdapter implements Adapter {
   private readonly usageTotals = new Map<Id, UsageState>();
   private readonly contentByAgent = new Map<Id, BoundedContentBuffer>();
   private readonly seenEvents = new BoundedIdSet(20_000);
-  private readonly seenUsage = new BoundedIdSet(20_000);
+  /** Whole-file JSON only, with per-file and aggregate key limits. */
+  private readonly countedUsage = new Map<string, Set<string>>();
+  private countedUsageSize = 0;
+  /** Admitted file identities survive retirement for the duration of the connection. */
+  private readonly trackedFileIds = new Set<string>();
+  private trackingCapped = false;
+  private trackingCappedPending = false;
+  /** A whole-file rewrite ledger hit its cap; its usage can never be counted again. */
+  private usageLedgerCapped = false;
   private readonly seenContent = new BoundedIdSet(5000);
   private connection: ConnectionOptions | null = null;
   private health: AdapterHealthPayload = { status: 'disconnected', lastEventAt: null };
   private sourceVersion: string | null = null;
   private boundaryMs = Number.NaN;
   private lastDiscoveryAt = 0;
+  private rootDenied = false;
+  private rootDenialPending = false;
+  private projectCursor: DirectoryCursor | null = null;
+  private projectPage: readonly string[] = [];
+  private projectIndex = 0;
+  /** Last file a poll worked on; the next poll resumes after it, so a hot file cannot starve the rest. */
+  private rotationCursor: string | null = null;
   private outOfBoundaryMessages = 0;
   private invalidRecords = 0;
   private invalidFiles = 0;
@@ -284,9 +277,11 @@ class GeminiTranscriptAdapter implements Adapter {
     this.health = { status: 'connecting', lastEventAt: null };
     await this.discover(true);
     this.lastDiscoveryAt = Date.now();
-    this.health = this.fileCount() > 0
-      ? { status: 'healthy', lastEventAt: null }
-      : { status: 'degraded', lastEventAt: null, reason: `No readable ${this.name} session logs found` };
+    if (this.fileCount() > 0) {
+      this.health = { status: 'healthy', lastEventAt: null };
+    } else if (this.health.reason !== 'root_denied') {
+      this.health = { status: 'degraded', lastEventAt: null, reason: `No readable ${this.name} session logs found` };
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -298,11 +293,20 @@ class GeminiTranscriptAdapter implements Adapter {
     this.usageTotals.clear();
     this.purgeContent();
     this.seenEvents.clear();
-    this.seenUsage.clear();
+    this.countedUsage.clear();
+    this.countedUsageSize = 0;
+    this.trackedFileIds.clear();
+    this.trackingCapped = false;
+    this.trackingCappedPending = false;
+    this.usageLedgerCapped = false;
     this.seenContent.clear();
     this.sourceVersion = null;
     this.boundaryMs = Number.NaN;
     this.lastDiscoveryAt = 0;
+    this.rootDenied = false;
+    this.rootDenialPending = false;
+    await this.resetProjectScan();
+    this.rotationCursor = null;
     this.health = { status: 'disconnected', lastEventAt: null };
   }
 
@@ -390,41 +394,61 @@ class GeminiTranscriptAdapter implements Adapter {
     const events: AdapterEvent[] = [];
 
     try {
-      if (this.fileCount() === 0) {
-        this.pushHealth(events, 'degraded', `No readable ${this.name} session logs found`);
-      }
       const now = Date.now();
       if (now - this.lastDiscoveryAt >= this.discoveryIntervalMs) {
         this.lastDiscoveryAt = now;
         await this.discover(false, events);
       }
+      if (this.rootDenialPending) {
+        this.rootDenialPending = false;
+        this.pushHealth(events, 'degraded', 'root_denied');
+      } else if (!this.rootDenied && this.fileCount() === 0) {
+        this.pushHealth(events, 'degraded', `No readable ${this.name} session logs found`);
+      }
       const budget: PollBudget = { remainingBytes: MAX_POLL_BYTES };
-      for (const [filePath, tailer] of [...this.tailers]) {
+      // One stably ordered list across both formats, walked from a rotating
+      // cursor so a file that keeps exhausting the budget cannot starve later
+      // JSONL files or the whole-file JSON sessions.
+      const filePaths = [...this.tailers.keys(), ...this.jsonFiles.keys()].sort((left, right) =>
+        (left < right ? -1 : left > right ? 1 : 0));
+      const startIndex = this.nextRotationIndex(filePaths);
+      for (let step = 0; step < filePaths.length; step++) {
         if (connection.signal.aborted) break;
-        // Defer to a later poll when a full chunk no longer fits: the read never
-        // crosses the remaining allowance, and the file stays queued.
-        if (budget.remainingBytes < this.chunkBytes) break;
-        let result: JsonlPollResult;
-        try {
-          result = await tailer.poll();
-        } catch (error) {
-          if (isMissingFile(error)) {
-            this.tailers.delete(filePath);
-            this.fileMeta.delete(filePath);
+        const filePath = filePaths[(startIndex + step) % filePaths.length];
+        if (filePath === undefined) continue;
+        const tailer = this.tailers.get(filePath);
+        if (tailer) {
+          // Defer to a later poll when a full chunk no longer fits: the read never
+          // crosses the remaining allowance, and the file stays queued.
+          if (budget.remainingBytes < this.chunkBytes) break;
+          this.rotationCursor = filePath;
+          let result: JsonlPollResult;
+          try {
+            result = await tailer.poll();
+          } catch (error) {
+            if (isMissingFile(error)) {
+              this.tailers.delete(filePath);
+              this.fileMeta.delete(filePath);
+              this.forgetFile(filePath);
+              continue;
+            }
+            this.noteReadFailure(error, events);
             continue;
           }
-          this.noteReadFailure(error, events);
+          budget.remainingBytes = Math.max(0, budget.remainingBytes - result.bytesRead);
+          for (const record of result.records) {
+            if (connection.signal.aborted) break;
+            this.handleJsonlRecord(filePath, record.value, events);
+          }
           continue;
         }
-        budget.remainingBytes = Math.max(0, budget.remainingBytes - result.bytesRead);
-        for (const record of result.records) {
-          if (connection.signal.aborted) break;
-          this.handleJsonlRecord(filePath, record.value, events);
-        }
-      }
-      for (const [filePath, state] of [...this.jsonFiles]) {
-        if (connection.signal.aborted) break;
-        await this.pollJsonFile(filePath, state, events, budget);
+        const state = this.jsonFiles.get(filePath);
+        if (!state) continue;
+        // A file that no longer fits the remaining allowance keeps the cursor on the
+        // previous file, so it leads the next poll and gets the full budget first.
+        const consumed = await this.pollJsonFile(filePath, state, events, budget);
+        if (!consumed) break;
+        this.rotationCursor = filePath;
       }
     } catch (error) {
       this.noteReadFailure(error, events);
@@ -433,6 +457,18 @@ class GeminiTranscriptAdapter implements Adapter {
     if (events.some((event) => event.type !== 'adapter.health')) {
       this.health = { status: 'healthy', lastEventAt: events.at(-1)?.sourceTimestamp ?? new Date().toISOString() };
     }
+    // A recovery reset must not hide a condition that is still true.
+    if (this.rootDenied) {
+      this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: 'root_denied' };
+    }
+    if (this.trackingCappedPending) {
+      this.trackingCappedPending = false;
+      this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: 'tracking_capped' };
+      this.pushHealth(events, 'degraded', 'tracking_capped');
+    }
+    if (this.trackingCapped) {
+      this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: 'tracking_capped' };
+    }
     return events;
   }
 
@@ -440,80 +476,190 @@ class GeminiTranscriptAdapter implements Adapter {
     return this.tailers.size + this.jsonFiles.size;
   }
 
+  /** Index of the file after the rotation cursor, wrapping to the start. */
+  private nextRotationIndex(filePaths: readonly string[]): number {
+    if (filePaths.length === 0 || this.rotationCursor === null) return 0;
+    const index = filePaths.indexOf(this.rotationCursor);
+    return index === -1 ? 0 : (index + 1) % filePaths.length;
+  }
+
   private async discover(seedAtEnd: boolean, events?: AdapterEvent[]): Promise<void> {
-    const files = this.discoverFiles();
+    const { files, completed } = await this.discoverFiles(events);
     for (const filePath of files) {
       if (this.tailers.has(filePath) || this.jsonFiles.has(filePath)) continue;
       if (this.fileCount() >= this.maxFiles) break;
+      const fileId = fileIdentity(filePath);
+      const rebaseline = this.trackedFileIds.has(fileId);
+      if (!rebaseline && this.trackedFileIds.size >= MAX_TRACKED_FILE_IDS) {
+        this.noteTrackingCapped();
+        continue;
+      }
       if (filePath.toLowerCase().endsWith('.jsonl')) {
         const tailer = new IncrementalJsonlTailer(filePath, this.guard, this.chunkBytes);
         try {
-          await tailer.seed(seedAtEnd);
+          // A file dropped from tracking is seeded at EOF so its existing rows are
+          // never replayed; a new file is tailed from the start.
+          await tailer.seed(seedAtEnd || rebaseline);
           this.tailers.set(filePath, tailer);
         } catch (error) {
           this.noteReadFailure(error, events);
+          continue;
         }
       } else {
-        this.jsonFiles.set(filePath, { mtimeMs: -1, size: -1 });
+        this.jsonFiles.set(filePath, { mtimeMs: -1, size: -1, baselinePending: rebaseline });
       }
+      this.trackedFileIds.add(fileId);
+    }
+    if (completed) this.pruneTrackedFileIds();
+  }
+
+  /**
+   * Drops identities of files that left tracking after a full discovery pass, so the
+   * identity cap counts live files and a tree that shrank lifts tracking_capped.
+   */
+  private pruneTrackedFileIds(): void {
+    // Retired identities are kept while there is room: they stop a rediscovered file
+    // from replaying its usage. Pruning only matters once the cap is reached.
+    if (this.trackedFileIds.size < MAX_TRACKED_FILE_IDS && !this.trackingCapped) return;
+    const live = new Set<string>();
+    for (const filePath of this.tailers.keys()) live.add(fileIdentity(filePath));
+    for (const filePath of this.jsonFiles.keys()) live.add(fileIdentity(filePath));
+    for (const identity of this.trackedFileIds) {
+      if (!live.has(identity)) this.trackedFileIds.delete(identity);
+    }
+    if (this.trackedFileIds.size < MAX_TRACKED_FILE_IDS && this.countedUsageSize < MAX_COUNTED_USAGE
+      && !this.usageLedgerCapped) {
+      this.trackingCapped = false;
+      this.trackingCappedPending = false;
     }
   }
 
   /**
-   * Bounded, streaming discovery: directory handles are iterated entry by entry,
-   * the caps count every entry examined (not only matches), and symlinked or
-   * junctioned directories are never descended into.
+   * Bounded discovery through the PathGuard: the root is validated with a
+   * stat, then only immediate children are listed with a raw-entry cap. Links
+   * are rejected by the guard, so no walker ever opens a directory itself.
+   *
+   * One pass examines at most MAX_DISCOVERY_ENTRIES raw entries and starts at
+   * the project after the previous pass's cursor, so a wide projects directory
+   * can never starve the project hashes that come after it. `completed` reports
+   * that the projects directory was walked to its end in this pass.
    */
-  private discoverFiles(): string[] {
+  private async discoverFiles(events?: AdapterEvent[]): Promise<{ files: string[]; completed: boolean }> {
+    const connection = this.connection;
     const files: string[] = [];
-    const root = openDirectory(this.rootDir);
-    if (!root) return files;
-    let rootEntries = 0;
+    let remaining = MAX_DISCOVERY_ENTRIES;
+    const stale = (): boolean => this.connection !== connection || connection?.signal.aborted === true;
     try {
-      while (rootEntries < MAX_PROJECT_DIRS && files.length < MAX_FILES) {
-        const entry = root.readSync();
-        if (!entry) break;
-        rootEntries++;
-        if (!entry.isDirectory()) continue;
-        if (isLinkedEntry(this.rootDir, entry.name)) continue;
-        this.listChatFiles(join(this.rootDir, entry.name), files);
+      const rootInfo = await this.guard.statPath(this.rootDir);
+      if (stale()) return { files, completed: false };
+      if (!rootInfo.isDirectory()) {
+        await this.resetProjectScan();
+        this.clearRootDenial();
+        return { files, completed: false };
       }
-    } finally {
-      root.closeSync();
+      if (this.projectIndex >= this.projectPage.length) {
+        const cursor = this.projectCursor ?? await this.guard.openDirectoryCursor(this.rootDir, MAX_PROJECT_DIRS);
+        if (stale()) {
+          // Never leave a closed cursor behind for a later pass to close again.
+          this.projectCursor = null;
+          await cursor.close();
+          return { files, completed: false };
+        }
+        this.projectCursor = cursor;
+        const page = await cursor.read(MAX_PROJECT_DIRS);
+        if (!page.truncated) {
+          this.projectCursor = null;
+          await cursor.close();
+        }
+        if (stale()) return { files, completed: false };
+        this.projectPage = page.children;
+        this.projectIndex = 0;
+        remaining -= MAX_PROJECT_DIRS;
+      }
+    } catch (error) {
+      if (stale()) return { files, completed: false };
+      await this.resetProjectScan();
+      if (error instanceof PathDeniedError) this.reportRootDenied();
+      else {
+        this.clearRootDenial();
+        if (!isMissingFile(error)) this.noteReadFailure(error, events);
+      }
+      return { files, completed: false };
     }
-    return files;
+    this.clearRootDenial();
+
+    while (this.projectIndex < this.projectPage.length && remaining > 0 && files.length < MAX_FILES) {
+      if (stale()) return { files: [], completed: false };
+      const projectDir = this.projectPage[this.projectIndex++];
+      if (projectDir === undefined) continue;
+      let projectInfo: Stats;
+      try {
+        projectInfo = await this.guard.statPath(projectDir);
+      } catch {
+        continue;
+      }
+      if (!projectInfo.isDirectory()) continue;
+      const cap = Math.min(remaining, MAX_FILES);
+      remaining -= await this.listChatFiles(projectDir, files, cap);
+    }
+    if (stale()) return { files: [], completed: false };
+    const completed = this.projectIndex >= this.projectPage.length && this.projectCursor === null;
+    return { files, completed };
   }
 
-  /** Lists `session-*.json[l]` files of one project, bounded by MAX_FILES entries. */
-  private listChatFiles(projectDir: string, files: string[]): void {
-    if (isLinkedEntry(projectDir, 'chats')) return;
+  private async resetProjectScan(): Promise<void> {
+    const cursor = this.projectCursor;
+    this.projectCursor = null;
+    this.projectPage = [];
+    this.projectIndex = 0;
+    await cursor?.close().catch(() => undefined);
+  }
+
+  /**
+   * Lists `session-*.json[l]` files of one project through the guard, bounded by
+   * `cap` raw entries. Returns the raw-entry allowance consumed so the caller can
+   * share it across projects. Only name-matched candidates are statted.
+   */
+  private async listChatFiles(projectDir: string, files: string[], cap: number): Promise<number> {
     const chatsDir = join(projectDir, 'chats');
-    const dir = openDirectory(chatsDir);
-    if (!dir) return;
-    let entriesSeen = 0;
     try {
-      while (entriesSeen < MAX_FILES && files.length < MAX_FILES) {
-        const entry = dir.readSync();
-        if (!entry) break;
-        entriesSeen++;
-        if (!entry.isFile()) continue;
-        if (!/^session-.+\.(?:json|jsonl)$/i.test(entry.name)) continue;
-        if (isLinkedEntry(chatsDir, entry.name)) continue;
-        const filePath = join(chatsDir, entry.name);
-        if (!this.guard.isAllowed(filePath)) continue;
-        if (!files.includes(filePath)) files.push(filePath);
-      }
-    } finally {
-      dir.closeSync();
+      const chatsInfo = await this.guard.statPath(chatsDir);
+      if (!chatsInfo.isDirectory()) return 0;
+    } catch {
+      return 0;
     }
+
+    let chatEntries: readonly string[];
+    try {
+      chatEntries = await this.guard.listDirectory(chatsDir, cap);
+    } catch {
+      return 0;
+    }
+
+    for (const filePath of chatEntries) {
+      if (files.length >= MAX_FILES) break;
+      if (!SESSION_FILE_PATTERN.test(basename(filePath))) continue;
+      try {
+        const fileInfo = await this.guard.statPath(filePath);
+        if (!fileInfo.isFile()) continue;
+      } catch {
+        continue;
+      }
+      if (!files.includes(filePath)) files.push(filePath);
+    }
+    return cap;
   }
 
+  /**
+   * Reads one whole-file JSON session. Returns false when the file did not fit
+   * into the remaining poll budget, so the caller must not rotate past it.
+   */
   private async pollJsonFile(
     filePath: string,
     state: JsonFileState,
     events: AdapterEvent[],
     budget: PollBudget,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let info: Stats;
     try {
       info = await this.guard.statFile(filePath);
@@ -521,32 +667,33 @@ class GeminiTranscriptAdapter implements Adapter {
       if (isMissingFile(error)) {
         this.jsonFiles.delete(filePath);
         this.fileMeta.delete(filePath);
-        return;
+        this.forgetFile(filePath);
+        return true;
       }
       this.noteReadFailure(error, events);
-      return;
+      return true;
     }
 
     if (info.size > MAX_JSON_BYTES) {
       if (state.size !== info.size || state.mtimeMs !== info.mtimeMs) this.oversizeFiles++;
       state.size = info.size;
       state.mtimeMs = info.mtimeMs;
-      return;
+      return true;
     }
-    if (state.size === info.size && state.mtimeMs === info.mtimeMs) return;
+    if (state.size === info.size && state.mtimeMs === info.mtimeMs) return true;
     // Defer to a later poll without recording the identity; the change is retried.
-    if (info.size > budget.remainingBytes) return;
+    if (info.size > budget.remainingBytes) return false;
 
     let text: string | null;
     try {
       text = await this.readWholeFile(filePath, info.size);
     } catch (error) {
       this.noteReadFailure(error, events);
-      return;
+      return true;
     }
     budget.remainingBytes = Math.max(0, budget.remainingBytes - info.size);
     // A file that changed under the reader is retried on the next poll.
-    if (text === null) return;
+    if (text === null) return true;
     state.size = info.size;
     state.mtimeMs = info.mtimeMs;
 
@@ -555,18 +702,27 @@ class GeminiTranscriptAdapter implements Adapter {
       parsed = JSON.parse(text) as unknown;
     } catch {
       this.invalidFiles++;
-      return;
+      return true;
     }
     const meta = parseGeminiSessionFile(parsed);
     if (!meta) {
       this.invalidFiles++;
-      return;
+      return true;
+    }
+    if (state.baselinePending) {
+      state.baselinePending = false;
+      // Rediscovered after leaving tracking: remember the usage it already reports so
+      // the rewrite is never counted, and publish none of its historical messages.
+      const sourceSessionId = meta.sessionId ?? sessionIdFromFilename(filePath);
+      if (meta.messages) this.markUsageCounted(filePath, sourceSessionId, meta.messages);
+      return true;
     }
     // Only metadata survives this call; the parsed messages are handled once and dropped.
     const fileMeta = this.rememberFileMeta(filePath, meta);
     const session = this.ensureSession(fileMeta.sourceSessionId, fileMeta.meta);
     this.applyMeta(session, fileMeta.meta, events);
-    if (meta.messages) this.handleMessages(session, meta.messages, events);
+    if (meta.messages) this.handleMessages(session, meta.messages, filePath, events);
+    return true;
   }
 
   private async readWholeFile(filePath: string, size: number): Promise<string | null> {
@@ -597,7 +753,7 @@ class GeminiTranscriptAdapter implements Adapter {
       const fileMeta = this.rememberFileMeta(filePath, record.meta);
       const session = this.ensureSession(fileMeta.sourceSessionId, fileMeta.meta);
       this.applyMeta(session, fileMeta.meta, events);
-      if (record.meta.messages) this.handleMessages(session, record.meta.messages, events);
+      if (record.meta.messages) this.handleMessages(session, record.meta.messages, filePath, events);
       return;
     }
 
@@ -607,10 +763,10 @@ class GeminiTranscriptAdapter implements Adapter {
 
     if (record.kind === 'replace') {
       if (record.lastUpdated) this.observeLastUpdated(session, record.lastUpdated);
-      this.handleMessages(session, record.messages, events);
+      this.handleMessages(session, record.messages, filePath, events);
       return;
     }
-    this.handleMessage(session, record.message, events);
+    this.handleMessage(session, record.message, filePath, events);
   }
 
   /**
@@ -674,15 +830,22 @@ class GeminiTranscriptAdapter implements Adapter {
     }
   }
 
-  private handleMessages(state: SessionState, messages: readonly GeminiMessage[], events: AdapterEvent[]): void {
+  private handleMessages(
+    state: SessionState,
+    messages: readonly GeminiMessage[],
+    filePath: string,
+    events: AdapterEvent[],
+  ): void {
     const bounded = messages.length > MAX_MESSAGES_PER_FILE ? messages.slice(-MAX_MESSAGES_PER_FILE) : messages;
     for (const message of bounded) {
       if (this.connection?.signal.aborted) break;
-      this.handleMessage(state, message, events);
+      this.handleMessage(state, message, filePath, events);
     }
   }
 
-  private handleMessage(state: SessionState, message: GeminiMessage, events: AdapterEvent[]): void {
+  private handleMessage(
+    state: SessionState, message: GeminiMessage, filePath: string, events: AdapterEvent[],
+  ): void {
     const timestamp = message.timestamp;
     if (!timestamp || !this.withinBoundary(timestamp)) {
       this.outOfBoundaryMessages++;
@@ -696,11 +859,11 @@ class GeminiTranscriptAdapter implements Adapter {
     this.announceModel(state, timestamp, events);
 
     // Source ids never reach an id string directly: the message key is a digest.
-    const messageKey = opaqueId(message.id ?? `${state.sourceSessionId}:${message.type}:${timestamp}`);
+    const messageKey = messageKeyFor(state.sourceSessionId, message);
     if (message.type === 'user') {
       this.handlePrompt(state, message, messageKey, timestamp, events);
     } else if (message.type === 'gemini') {
-      this.handleResponse(state, message, messageKey, timestamp, events);
+      this.handleResponse(state, message, messageKey, timestamp, filePath, events);
     } else if (message.type === 'error') {
       this.handleError(state, messageKey, timestamp, events);
     }
@@ -764,7 +927,12 @@ class GeminiTranscriptAdapter implements Adapter {
   }
 
   private handleResponse(
-    state: SessionState, message: GeminiMessage, messageKey: string, timestamp: Timestamp, events: AdapterEvent[],
+    state: SessionState,
+    message: GeminiMessage,
+    messageKey: string,
+    timestamp: Timestamp,
+    filePath: string,
+    events: AdapterEvent[],
   ): void {
     const model = message.model ?? state.model;
     this.push(events, 'response.completed', {
@@ -780,7 +948,9 @@ class GeminiTranscriptAdapter implements Adapter {
 
     const tokens = message.tokens;
     const usageKey = `${this.id}:${opaqueId(state.sourceSessionId)}:${messageKey}`;
-    if (tokens && this.seenUsage.add(usageKey)) {
+    // Only whole-file rewrites need a separate usage ledger. JSONL uses the
+    // tailer's offset and shared event IDs, including for repeated snapshots.
+    if (tokens && this.rememberUsageKey(filePath, messageKey)) {
       const emitted = this.push(events, 'metric.usage', {
         usageMode: 'delta',
         inputTokens: tokens.inputTokens,
@@ -921,6 +1091,46 @@ class GeminiTranscriptAdapter implements Adapter {
     this.usageTotals.set(runtimeSessionId, entry);
   }
 
+  private rememberUsageKey(filePath: string, key: string): boolean {
+    const state = this.jsonFiles.get(filePath);
+    if (!state) return true;
+    if (state.usageCapped) return false;
+    let counted = this.countedUsage.get(filePath);
+    if (counted?.has(key)) return false;
+    if (this.countedUsageSize >= MAX_COUNTED_USAGE || (counted?.size ?? 0) >= MAX_MESSAGES_PER_FILE) {
+      // Continuing without a complete ledger could replay counters on rewrites.
+      state.usageCapped = true;
+      this.usageLedgerCapped = true;
+      this.noteTrackingCapped();
+      return false;
+    }
+    if (!counted) {
+      counted = new Set<string>();
+      this.countedUsage.set(filePath, counted);
+    }
+    counted.add(key);
+    this.countedUsageSize++;
+    return true;
+  }
+
+  /** Records the usage a re-baselined file already reports without emitting it. */
+  private markUsageCounted(
+    filePath: string, sourceSessionId: string, messages: readonly GeminiMessage[],
+  ): void {
+    for (const message of messages) {
+      if (this.jsonFiles.get(filePath)?.usageCapped) break;
+      if (message.type !== 'gemini' || !message.tokens || !message.timestamp) continue;
+      if (!this.withinBoundary(message.timestamp)) continue;
+      this.rememberUsageKey(filePath, messageKeyFor(sourceSessionId, message));
+    }
+  }
+
+  /** Drops active usage keys. The admitted identity remains reserved for re-baselining. */
+  private forgetFile(filePath: string): void {
+    this.countedUsageSize -= this.countedUsage.get(filePath)?.size ?? 0;
+    this.countedUsage.delete(filePath);
+  }
+
   private contentFor(agentId: Id): BoundedContentBuffer {
     let buffer = this.contentByAgent.get(agentId);
     if (!buffer) {
@@ -986,11 +1196,43 @@ class GeminiTranscriptAdapter implements Adapter {
     if (events) this.pushHealth(events, 'degraded', reason);
   }
 
+  /** A denied transcript root is skipped; the reason is fixed and never contains a path. */
+  private reportRootDenied(): void {
+    if (this.rootDenied) return;
+    this.rootDenied = true;
+    this.rootDenialPending = true;
+    this.readFailures++;
+    this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: 'root_denied' };
+  }
+
+  private clearRootDenial(): void {
+    this.rootDenied = false;
+    this.rootDenialPending = false;
+    if (this.health.reason === 'root_denied') {
+      // Recovery must not claim "nothing readable" while files are still tracked.
+      const { lastEventAt } = this.health;
+      this.health = this.fileCount() > 0
+        ? { status: 'healthy', lastEventAt }
+        : { status: 'degraded', lastEventAt, reason: `No readable ${this.name} session logs found` };
+    }
+  }
+
+  /** The file or usage ledger reached its cap; reported once instead of silently stopping. */
+  private noteTrackingCapped(): void {
+    if (this.trackingCapped) return;
+    this.trackingCapped = true;
+    this.trackingCappedPending = true;
+  }
+
   private pushHealth(events: AdapterEvent[], status: AdapterHealthPayload['status'], reason: string): void {
     const connection = this.connection;
     if (!connection) return;
+    // The fixed reason is part of the identity so two different reasons reported at
+    // the same read-failure count never collide; tracking_capped stays once per
+    // connection and is queued only on the transition.
+    const key = reason === 'tracking_capped' ? reason : `${this.readFailures}:${opaqueId(reason)}`;
     this.push(events, 'adapter.health', { status, lastEventAt: this.health.lastEventAt, reason }, {
-      eventId: `health:${this.id}:${connection.connectionId}:${this.readFailures}:${status}`,
+      eventId: `health:${this.id}:${connection.connectionId}:${key}`,
       severity: status === 'failed' ? 'critical' : 'warning',
     }, this.eventContext(null));
   }

@@ -28,6 +28,12 @@ export class BoundedIdSet {
     return this.ids.has(id);
   }
 
+  deletePrefix(prefix: string): void {
+    for (const id of this.ids) {
+      if (id.startsWith(prefix)) this.ids.delete(id);
+    }
+  }
+
   clear(): void {
     this.ids.clear();
   }
@@ -173,13 +179,33 @@ export class BoundedContentBuffer {
   }
 
   append(message: ConversationMessage): void {
+    const bounded = this.boundMessage(message);
+    this.messages.push(bounded);
+    this.byteCount += bounded.text === null ? 0 : Buffer.byteLength(bounded.text);
+    this.trim();
+  }
+
+  private boundMessage(message: ConversationMessage): ConversationMessage {
     const text = message.text === null ? null : message.text.slice(0, this.maxMessageBytes);
     const truncated = text !== null && message.text !== null && text.length !== message.text.length;
-    const bounded: ConversationMessage = truncated && message.state === 'complete'
+    return truncated && message.state === 'complete'
       ? { ...message, text, state: 'partial' }
       : { ...message, text };
-    this.messages.push(bounded);
-    this.byteCount += text === null ? 0 : Buffer.byteLength(text);
+  }
+
+  /** Updates a retained snapshot in place so its id and position stay valid for paging. */
+  appendOrReplace(message: ConversationMessage, appendMissing: boolean): void {
+    const index = this.messages.findIndex((candidate) => candidate.id === message.id && candidate.kind === message.kind);
+    const existing = this.messages[index];
+    if (!existing) {
+      if (appendMissing) this.append(message);
+      return;
+    }
+    const bounded = this.boundMessage({ ...message, observedAt: existing.observedAt });
+    if (existing.text === bounded.text && existing.state === bounded.state && existing.model === bounded.model) return;
+    this.messages[index] = bounded;
+    this.byteCount += (bounded.text === null ? 0 : Buffer.byteLength(bounded.text))
+      - (existing.text === null ? 0 : Buffer.byteLength(existing.text));
     this.trim();
   }
 

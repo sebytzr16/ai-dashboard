@@ -14,7 +14,7 @@ import { DEFAULT_PORT, resolveLanAddress, resolveMode } from './app/config.js';
 import type { AppConfig } from './app/config.js';
 import { createHostListeners } from './app/listen.js';
 import { AdapterRegistry, registerBuiltInAdapters } from './adapters/registry.js';
-import { DEMO_INTEGRATIONS, IntegrationEnablement, adapterServesIntegration } from './observers/IntegrationEnablement.js';
+import { DEMO_INTEGRATIONS, IntegrationEnablement, OPT_IN_INTEGRATIONS, adapterServesIntegration } from './observers/IntegrationEnablement.js';
 import { IntegrationSupervisor } from './observers/IntegrationSupervisor.js';
 import { DISCOVERY_INTEGRATION_NAMES, DiscoveryService } from './discovery/DiscoveryService.js';
 import { GitWatcher } from './git/GitWatcher.js';
@@ -108,14 +108,17 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   });
 
   const supervisor = new IntegrationSupervisor(registry, integrationEnablement, (event) => bus.enqueue(event));
+  const integrationGenerations = new Map<string, number>();
   const unsubscribeEnablement = integrationEnablement.onChange((integrationId, enabled, wasDisabled) => {
+    integrationGenerations.set(integrationId, (integrationGenerations.get(integrationId) ?? 0) + 1);
     if (!enabled) {
       bus.discardPending(acceptsIntegrationEvent);
       bus.forgetUsage(acceptsIntegrationSource);
       metrics.rebaseline((sourceIntegrationId) => !acceptsIntegrationSource(sourceIntegrationId));
       hub?.filterQueuedEvents(acceptsIntegrationEvent, acceptsAgent, acceptsSample, acceptsAlert);
     }
-    const startedAt = enabled && wasDisabled ? new Date().toISOString() : undefined;
+    // An opt-in tool never reads activity from before its explicit enable.
+    const startedAt = enabled && (wasDisabled || OPT_IN_INTEGRATIONS.includes(integrationId)) ? new Date().toISOString() : undefined;
     for (const adapterId of registry.ids()) {
       if (!adapterServesIntegration(adapterId, integrationId)) continue;
       if (enabled) supervisor.start(adapterId, startedAt);
@@ -207,7 +210,11 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   async function startLive(session: { id: string; startedAt: string; captureContent: boolean }, signal: AbortSignal): Promise<void> {
     if (!adaptersRegistered) {
       adaptersRegistered = true;
-      await registerBuiltInAdapters(registry);
+      await registerBuiltInAdapters(registry, {
+        // A tool the user did not opt in to is never read by a shared adapter.
+        isIntegrationEnabled: (integrationId) => integrationEnablement.acceptsIntegration(integrationId),
+        getIntegrationGeneration: (integrationId) => integrationGenerations.get(integrationId) ?? 0,
+      });
     }
     if (signal.aborted) return;
     supervisor.startSession(session, signal);

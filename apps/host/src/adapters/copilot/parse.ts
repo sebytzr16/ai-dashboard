@@ -51,8 +51,10 @@ export interface CopilotLine {
   selectedModel: string | null;
   cwd: string | null;
   turnId: string | null;
-  /** session.start.startTime or session.resume.resumeTime. */
+  /** Original session start only (session.start.startTime or sessionStartTime), never a resume time. */
   startedAt: string | null;
+  /** session.resume.resumeTime; a resume says nothing about when the session began. */
+  resumedAt: string | null;
   usage: CopilotUsageSummary | null;
   modelUsage: readonly CopilotModelUsage[];
   currentTokens: number | null;
@@ -138,10 +140,9 @@ export function parseCopilotLine(value: unknown): CopilotLine | null {
     cwd: context ? stringOrNull(context['cwd']) : null,
     turnId: data ? stringOrNull(data['turnId']) : null,
     startedAt: data
-      ? isoTimestampOrNull(data['startTime'])
-        ?? isoTimestampOrNull(data['resumeTime'])
-        ?? isoTimestampOrNull(data['sessionStartTime'])
+      ? isoTimestampOrNull(data['startTime']) ?? isoTimestampOrNull(data['sessionStartTime'])
       : null,
+    resumedAt: data ? isoTimestampOrNull(data['resumeTime']) : null,
     usage: null,
     modelUsage: [],
     currentTokens: data ? tokenOrNull(data['currentTokens']) : null,
@@ -150,7 +151,7 @@ export function parseCopilotLine(value: unknown): CopilotLine | null {
     errorType: data ? stringOrNull(data['errorType']) : null,
     statusCode: data ? tokenOrNull(data['statusCode']) : null,
   };
-  if (line.timestamp === null) line.timestamp = line.startedAt;
+  if (line.timestamp === null) line.timestamp = line.startedAt ?? line.resumedAt;
   if (!data) return line;
 
   switch (type) {

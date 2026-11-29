@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, opendirSync, realpathSync } from 'node:fs';
-import type { Dirent, Dir, Stats } from 'node:fs';
-import { basename, join } from 'node:path';
+import type { Stats } from 'node:fs';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
 import type {
   Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload,
@@ -22,6 +21,8 @@ import {
 import { clineRoots, kiloRoots, rooRoots, type AdapterPathOptions } from './paths.js';
 
 const MAX_TASK_DIRS = 200;
+/** Raw directory entries one root may yield per discovery pass: files and links are skipped. */
+const MAX_LISTED_ENTRIES = MAX_TASK_DIRS * 8;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_METADATA_BYTES = 1024 * 1024;
 /** Total source bytes one poll may read, so many changed tasks cannot stall the host. */
@@ -30,6 +31,10 @@ const MAX_LISTED_SESSIONS = 128;
 const MAX_SESSIONS = 256;
 const MAX_CONTENT_TASKS = 32;
 const MAX_MESSAGE_TEXT = 16_384;
+/** Fixed health reason for a configured root the guard rejected; the path never appears. */
+const ROOT_DENIED_REASON = 'root_denied';
+/** Fixed health reason when every integration label is disabled: idle, not a failure. */
+const NO_ENABLED_ROOTS_REASON = 'no_enabled_roots';
 
 interface TaskState {
   runtimeSessionId: Id;
@@ -44,6 +49,7 @@ interface TaskState {
 }
 
 interface TaskFileState {
+  taskHash: string;
   uiMtimeMs: number;
   uiSize: number;
   uiOversize: boolean;
@@ -51,12 +57,30 @@ interface TaskFileState {
   metaSize: number;
   metaLoaded: boolean;
   model: string | null;
+  costedRequests: number;
+  reportedCostUsd: number;
 }
 
 /** Byte allowance shared by every task read in one poll. */
 interface PollBudget {
   remainingBytes: number;
 }
+
+/** Outcome of one root enumeration pass, so refusal can be reported without a path. */
+interface DiscoveryResult {
+  root: ClineRoot;
+  current: () => boolean;
+  dirs: string[] | null;
+  denied: boolean;
+}
+
+interface QueuedEvent {
+  event: AdapterEvent;
+  current: () => boolean;
+  onEmit?: () => void;
+}
+
+class StaleLabelError extends Error {}
 
 /** Which token counters the source actually reported for a task. */
 interface UsageObserved {
@@ -66,10 +90,20 @@ interface UsageObserved {
   cacheWriteTokens: boolean;
 }
 
+/** Integration labels that share the Cline task format. */
+export type ClineLabel = 'cline' | 'roo' | 'kilo';
+
+/** A candidate task root tagged with the integration label that owns it. */
+export interface ClineRoot {
+  label: ClineLabel;
+  path: string;
+}
+
 export interface ClineAdapterConfig {
   id: Id;
   name: string;
-  roots: readonly string[];
+  roots: readonly ClineRoot[];
+  otherRoots?: readonly ClineRoot[];
 }
 
 /** PassiveAdapterOptions plus the path overrides needed for hermetic tests. */
@@ -77,6 +111,13 @@ export interface ClineAdapterOptions extends PassiveAdapterOptions {
   appData?: string | null;
   env?: Readonly<Record<string, string | undefined>>;
   platform?: NodeJS.Platform;
+  /**
+   * Host-owned enablement check. A root whose label is not enabled is never
+   * stat'ed, listed or read, and its tracked task directories are dropped.
+   */
+  isLabelEnabled?: (label: ClineLabel) => boolean;
+  /** Host revision detects a disable and re-enable between two I/O checks. */
+  getLabelGeneration?: (label: ClineLabel) => number;
 }
 
 function isMissingFile(error: unknown): boolean {
@@ -88,47 +129,6 @@ function opaqueTaskId(taskId: string): string {
   return createHash('sha256').update(taskId).digest('hex').slice(0, 16);
 }
 
-function resolveRealPath(pathValue: string): string | null {
-  try {
-    return realpathSync(pathValue);
-  } catch {
-    return null;
-  }
-}
-
-/** Opens a directory for streaming; a missing or unreadable root is simply absent. */
-function openDirectory(root: string): Dir | null {
-  try {
-    return opendirSync(root);
-  } catch {
-    return null;
-  }
-}
-
-/** Reads the next streamed entry; a vanished directory ends the listing. */
-function nextDirectoryEntry(directory: Dir): Dirent | null {
-  try {
-    return directory.readSync();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * True when a listed directory is a link, a junction or another reparse point,
- * so it is never treated as (or descended into as) a task directory.
- */
-function isLinkedDirectory(taskDir: string, expectedRealPath: string | null): boolean {
-  try {
-    if (lstatSync(taskDir).isSymbolicLink()) return true;
-  } catch {
-    return true; // Vanished or unreadable between listing and inspection.
-  }
-  if (process.platform !== 'win32' || expectedRealPath === null) return false;
-  const realPath = resolveRealPath(taskDir);
-  return realPath === null || realPath.toLowerCase() !== expectedRealPath.toLowerCase();
-}
-
 function pathOptions(options: ClineAdapterOptions): AdapterPathOptions {
   return {
     ...(options.homeDir !== undefined ? { home: options.homeDir } : {}),
@@ -136,6 +136,16 @@ function pathOptions(options: ClineAdapterOptions): AdapterPathOptions {
     ...(options.env !== undefined ? { env: options.env } : {}),
     ...(options.platform !== undefined ? { platform: options.platform } : {}),
   };
+}
+
+/** Tags each candidate path with the integration label that owns it. */
+function labeledRoots(label: ClineLabel, paths: readonly string[]): ClineRoot[] {
+  return paths.map((path) => ({ label, path }));
+}
+
+function containsPath(parent: string, child: string): boolean {
+  const suffix = relative(parent, child);
+  return suffix === '' || (suffix !== '..' && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix));
 }
 
 function contentKind(message: ClineTaskMessage): 'prompt' | 'response' | null {
@@ -173,11 +183,15 @@ export class ClineAdapter implements Adapter {
   readonly name: string;
   readonly supportedVersions: readonly string[] = SUPPORTED_CLINE_VERSIONS;
 
-  private readonly roots: readonly string[];
+  private readonly roots: readonly ClineRoot[];
+  private readonly overlaps = new Map<ClineRoot, readonly ClineLabel[]>();
+  private readonly labels = new Map<ClineLabel, { enabled: boolean; generation: number; hostGeneration: number }>();
+  private readonly isLabelEnabled: (label: ClineLabel) => boolean;
+  private readonly getLabelGeneration: (label: ClineLabel) => number;
   private readonly discoveryIntervalMs: number;
   private readonly chunkBytes: number;
   private readonly guard: PathGuard;
-  private readonly taskDirs = new Set<string>();
+  private readonly taskRoots = new Map<string, ClineRoot>();
   private readonly taskFiles = new Map<string, TaskFileState>();
   private readonly sessions = new Map<Id, TaskState>();
   private readonly usageTotals = new Map<Id, UsageTotals>();
@@ -188,6 +202,10 @@ export class ClineAdapter implements Adapter {
   private readonly seenContent = new BoundedIdSet(5000);
   private connection: ConnectionOptions | null = null;
   private health: AdapterHealthPayload = { status: 'disconnected', lastEventAt: null };
+  private readonly deniedRoots = new Set<ClineRoot>();
+  private readonly reportedDenials = new Set<ClineRoot>();
+  /** Counts denial episodes so each one is reported once, without spamming repeats. */
+  private rootDenials = 0;
   private sourceVersion: string | null = null;
   private boundaryMs = Number.NaN;
   private lastDiscoveryAt = 0;
@@ -201,21 +219,96 @@ export class ClineAdapter implements Adapter {
   constructor(config: ClineAdapterConfig, options: ClineAdapterOptions = {}) {
     this.id = config.id;
     this.name = config.name;
-    this.roots = [...new Set(config.roots)];
+    this.roots = config.roots;
+    this.isLabelEnabled = options.isLabelEnabled ?? (() => true);
+    this.getLabelGeneration = options.getLabelGeneration ?? (() => 0);
+    const allRoots = [...this.roots, ...(config.otherRoots ?? [])];
+    for (const root of allRoots) {
+      this.labels.set(root.label, {
+        enabled: this.isLabelEnabled(root.label), generation: 0, hostGeneration: this.getLabelGeneration(root.label),
+      });
+    }
+    for (const root of this.roots) {
+      // The guard checks from the outermost allowed ancestor of the requested path.
+      const ancestors = this.roots.filter((candidate) => containsPath(candidate.path, root.path));
+      const overlaps = allRoots.filter((other) => other.label !== root.label && ancestors.some((ancestor) =>
+        containsPath(ancestor.path, other.path) || containsPath(other.path, ancestor.path)));
+      this.overlaps.set(root, [...new Set(overlaps.map((other) => other.label))]);
+    }
     this.discoveryIntervalMs = Math.max(0, options.discoveryIntervalMs ?? 5000);
     this.chunkBytes = Math.max(1, options.chunkBytes ?? DEFAULT_READ_CHUNK_BYTES);
     this.guard = new PathGuard({
-      roots: this.roots,
+      roots: this.roots.map((root) => root.path),
       ...(options.openFn ? { openFn: options.openFn } : {}),
     });
   }
 
+  private hasEnabledRoots(): boolean {
+    return this.roots.some((root) => this.labels.get(root.label)?.enabled);
+  }
+
+  private isOverlappingDisabledRoot(root: ClineRoot): boolean {
+    return this.overlaps.get(root)?.some((label) => !this.labels.get(label)?.enabled) ?? false;
+  }
+
+  private rootDenied(root: ClineRoot): boolean {
+    return this.labels.get(root.label)?.enabled === true &&
+      (this.deniedRoots.has(root) || this.isOverlappingDisabledRoot(root));
+  }
+
+  private syncEnablement(): void {
+    const changed = new Set<ClineLabel>();
+    for (const [label, state] of this.labels) {
+      const enabled = this.isLabelEnabled(label);
+      const hostGeneration = this.getLabelGeneration(label);
+      if (enabled === state.enabled && hostGeneration === state.hostGeneration) continue;
+      state.enabled = enabled;
+      state.hostGeneration = hostGeneration;
+      state.generation++;
+      changed.add(label);
+    }
+    if (changed.size === 0) return;
+    const rootChanged = (root: ClineRoot) => changed.has(root.label) ||
+      (this.overlaps.get(root)?.some((label) => changed.has(label)) ?? false);
+    for (const root of this.deniedRoots) {
+      if (rootChanged(root)) this.deniedRoots.delete(root);
+    }
+    for (const [dir, root] of this.taskRoots) {
+      if (rootChanged(root)) this.dropTask(dir);
+    }
+    this.lastDiscoveryAt = Number.NEGATIVE_INFINITY;
+    for (const root of this.reportedDenials) {
+      if (rootChanged(root) || !this.rootDenied(root)) this.reportedDenials.delete(root);
+    }
+    if (this.connection) this.health = { ...this.discoveryHealth(), lastEventAt: null };
+  }
+
+  private rootScope(root: ClineRoot, connection?: ConnectionOptions, signal = connection?.signal): () => boolean {
+    this.syncEnablement();
+    const labels = [root.label, ...(this.overlaps.get(root) ?? [])];
+    const generations = labels.map((label) => this.labels.get(label)?.generation);
+    return () => {
+      this.syncEnablement();
+      return !signal?.aborted && (!connection || this.connection === connection) &&
+        this.labels.get(root.label)?.enabled === true && !this.isOverlappingDisabledRoot(root) &&
+        labels.every((label, index) => this.labels.get(label)?.generation === generations[index]);
+    };
+  }
+
+  private discoveryHealth(): AdapterHealthPayload {
+    if (!this.hasEnabledRoots()) return { status: 'disconnected', lastEventAt: null, reason: NO_ENABLED_ROOTS_REASON };
+    return this.taskRoots.size > 0
+      ? { status: 'healthy', lastEventAt: this.health.lastEventAt }
+      : { status: 'degraded', lastEventAt: null, reason: `No readable ${this.name} task directories found` };
+  }
+
   async detect(signal: AbortSignal): Promise<AdapterDetection> {
-    if (signal.aborted) return { detected: false, sourceVersion: null, permissionRequired: false, reason: 'Aborted' };
     for (const root of this.roots) {
+      const current = this.rootScope(root, undefined, signal);
+      if (!current()) continue;
       try {
-        const info = await this.guard.statPath(root);
-        if (info.isDirectory()) {
+        const info = await this.guard.statPath(root.path, () => this.checkCurrent(current));
+        if (current() && info.isDirectory()) {
           return { detected: true, sourceVersion: this.sourceVersion, permissionRequired: false };
         }
       } catch {
@@ -226,26 +319,32 @@ export class ClineAdapter implements Adapter {
       detected: false,
       sourceVersion: null,
       permissionRequired: false,
-      reason: `${this.name} task directory not found or not readable`,
+      reason: signal.aborted ? 'Aborted' : `${this.name} task directory not found or not readable`,
     };
   }
 
   async connect(options: ConnectionOptions): Promise<void> {
     if (this.connection && !this.connection.signal.aborted) throw new Error(`${this.name} adapter is already connected`);
-    await this.disconnect();
+    this.resetConnection();
+    this.syncEnablement();
     this.connection = options;
     this.boundaryMs = Date.parse(options.boundary.startedAt);
     this.health = { status: 'connecting', lastEventAt: null };
-    await this.refreshTasks();
     this.lastDiscoveryAt = Date.now();
-    this.health = this.taskDirs.size > 0
-      ? { status: 'healthy', lastEventAt: null }
-      : { status: 'degraded', lastEventAt: null, reason: `No readable ${this.name} task directories found` };
+    await this.refreshTasks(options);
+    if (this.connection !== options || options.signal.aborted) return;
+    this.syncEnablement();
+    this.health = this.discoveryHealth();
   }
 
   async disconnect(): Promise<void> {
+    this.resetConnection();
+  }
+
+  private resetConnection(): void {
     this.connection = null;
-    this.taskDirs.clear();
+    for (const state of this.labels.values()) state.generation++;
+    this.taskRoots.clear();
     this.taskFiles.clear();
     this.sessions.clear();
     this.usageTotals.clear();
@@ -255,6 +354,9 @@ export class ClineAdapter implements Adapter {
     this.seenUsage.clear();
     this.seenContent.clear();
     this.sourceVersion = null;
+    this.deniedRoots.clear();
+    this.reportedDenials.clear();
+    this.rootDenials = 0;
     this.boundaryMs = Number.NaN;
     this.outOfBoundaryMessages = 0;
     this.invalidFiles = 0;
@@ -266,6 +368,7 @@ export class ClineAdapter implements Adapter {
   }
 
   async listSessions(): Promise<readonly RuntimeSession[]> {
+    this.syncEnablement();
     const connection = this.connection;
     if (!connection) return [];
     const result: RuntimeSession[] = [];
@@ -294,15 +397,19 @@ export class ClineAdapter implements Adapter {
     if (!connection || connection.signal.aborted) throw new Error(`${this.name} adapter is not connected`);
     const scheduler = new PollScheduler();
     return scheduler.start(async () => {
-      const events = await this.collect();
-      for (const event of events) {
+      const queued = await this.collectQueued(connection);
+      let emitted = false;
+      for (const { event, current, onEmit } of queued) {
+        if (!current()) continue;
+        onEmit?.();
+        emitted = true;
         try {
           onEvent(event);
         } catch {
           // A consumer failure must never break observation of the coding tool.
         }
       }
-      return events.length > 0 ? 'changed' : 'unchanged';
+      return emitted ? 'changed' : 'unchanged';
     }, connection.signal);
   }
 
@@ -312,10 +419,15 @@ export class ClineAdapter implements Adapter {
   }
 
   getHealth(): AdapterHealthPayload {
+    this.syncEnablement();
+    if (this.connection && this.roots.some((root) => this.rootDenied(root))) {
+      return { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: ROOT_DENIED_REASON };
+    }
     return { ...this.health };
   }
 
   async getMessageHistory(runtimeSessionId: Id, cursor: string | null, limit: number): Promise<ConversationPage> {
+    this.syncEnablement();
     if (!this.connection?.captureContent) return { messages: [], nextCursor: null, availability: 'capture_disabled' };
     const buffer = this.contentByAgent.get(runtimeSessionId);
     if (!buffer) return { messages: [], nextCursor: null, availability: 'available' };
@@ -323,6 +435,7 @@ export class ClineAdapter implements Adapter {
   }
 
   async getUsage(runtimeSessionId: Id): Promise<UsagePayload | null> {
+    this.syncEnablement();
     const totals = this.usageTotals.get(runtimeSessionId);
     if (!totals) return null;
     const observed = this.usageObserved.get(runtimeSessionId);
@@ -345,110 +458,211 @@ export class ClineAdapter implements Adapter {
   /** Runs one bounded poll. Public for deterministic tests and the supervisor's wiring. */
   async collect(): Promise<readonly AdapterEvent[]> {
     const connection = this.connection;
-    if (!connection || connection.signal.aborted) return [];
+    if (!connection) return [];
+    const queued = await this.collectQueued(connection);
     const events: AdapterEvent[] = [];
-
-    try {
-      const now = Date.now();
-      if (now - this.lastDiscoveryAt >= this.discoveryIntervalMs) {
-        this.lastDiscoveryAt = now;
-        await this.refreshTasks(events);
-      }
-      if (this.taskDirs.size === 0) {
-        this.pushHealth(events, 'degraded', `No readable ${this.name} task directories found`);
-      }
-      const taskDirs = [...this.taskDirs].sort((left, right) => left.localeCompare(right));
-      const budget: PollBudget = { remainingBytes: MAX_POLL_BYTES };
-      for (const taskDir of taskDirs) {
-        if (connection.signal.aborted) break;
-        await this.processTask(taskDir, events, budget);
-      }
-    } catch (error) {
-      this.noteReadFailure(error, events);
-    }
-
-    if (events.some((event) => event.type !== 'adapter.health')) {
-      this.health = { status: 'healthy', lastEventAt: events.at(-1)?.sourceTimestamp ?? new Date().toISOString() };
+    for (const { event, current, onEmit } of queued) {
+      if (!current()) continue;
+      onEmit?.();
+      events.push(event);
     }
     return events;
   }
 
-  private async refreshTasks(events?: AdapterEvent[]): Promise<void> {
-    try {
-      const discovered = this.discoverTaskDirs();
-      if (discovered === null) return; // No candidate root was readable; keep the last known set.
-      this.taskDirs.clear();
-      for (const taskDir of discovered) this.taskDirs.add(taskDir);
-      this.pruneMissingTasks();
-    } catch (error) {
-      this.noteReadFailure(error, events);
+  private async collectQueued(connection: ConnectionOptions): Promise<QueuedEvent[]> {
+    const connected = () => this.connection === connection && !connection.signal.aborted;
+    if (!connected()) return [];
+    const queued: QueuedEvent[] = [];
+    this.syncEnablement();
+    const now = Date.now();
+    if (now - this.lastDiscoveryAt >= this.discoveryIntervalMs) {
+      this.lastDiscoveryAt = now;
+      await this.refreshTasks(connection, queued);
     }
-  }
+    if (!connected()) return [];
+    this.syncEnablement();
+    if (!this.hasEnabledRoots()) return [];
 
-  /** Bounded discovery: streams the listing and stops at MAX_TASK_DIRS non-link task directories. */
-  private discoverTaskDirs(): Set<string> | null {
-    const dirs = new Set<string>();
-    let readableRoots = 0;
-    for (const root of this.roots) {
-      if (dirs.size >= MAX_TASK_DIRS) break;
-      const directory = openDirectory(root);
-      if (directory === null) continue;
-      readableRoots++;
-      // Comparing against the resolved root keeps an allowed root that lives
-      // behind its own reparse point from looking like a linked task directory.
-      const resolvedRoot = resolveRealPath(root);
+    const denials = this.roots.filter((root) => this.rootDenied(root));
+    const newDenials = denials.filter((root) => !this.reportedDenials.has(root));
+    if (newDenials.length > 0) {
+      const generations = newDenials.map((root) => this.labels.get(root.label)?.generation);
+      const currentDenials = () => newDenials.filter((root, index) => this.rootDenied(root) &&
+        this.labels.get(root.label)?.generation === generations[index]);
+      const current = () => {
+        this.syncEnablement();
+        return connected() && currentDenials().some((root) => !this.reportedDenials.has(root));
+      };
+      const events: AdapterEvent[] = [];
+      this.rootDenials++;
+      this.pushRootDenied(events);
+      const onEmit = () => { for (const root of currentDenials()) this.reportedDenials.add(root); };
+      queued.push(...events.map((event) => ({ event, current, onEmit })));
+    } else if (denials.length === 0 && this.taskRoots.size === 0) {
+      const scopes = this.roots.map((root) => this.rootScope(root, connection)).filter((current) => current());
+      const events: AdapterEvent[] = [];
+      this.pushHealth(events, 'degraded', `No readable ${this.name} task directories found`);
+      queued.push(...events.map((event) => ({ event, current: () => scopes.some((current) => current()) })));
+    }
+
+    const taskDirs = [...this.taskRoots.keys()].sort((left, right) => left.localeCompare(right));
+    const budget: PollBudget = { remainingBytes: MAX_POLL_BYTES };
+    for (const taskDir of taskDirs) {
+      if (!connected()) break;
+      const root = this.taskRoots.get(taskDir);
+      if (!root) continue;
+      const rootCurrent = this.rootScope(root, connection);
+      const current = () => rootCurrent() && this.taskRoots.get(taskDir) === root;
+      if (!current()) continue;
+      const events: AdapterEvent[] = [];
       try {
-        for (;;) {
-          if (dirs.size >= MAX_TASK_DIRS) break;
-          const entry = nextDirectoryEntry(directory);
-          if (entry === null) break;
-          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-          const taskDir = join(root, entry.name);
-          const expectedRealPath = resolvedRoot === null ? null : join(resolvedRoot, entry.name);
-          if (isLinkedDirectory(taskDir, expectedRealPath)) continue;
-          if (!this.guard.isAllowed(taskDir)) continue;
-          dirs.add(taskDir);
-        }
-      } finally {
-        directory.closeSync();
+        await this.processTask(taskDir, events, budget, current);
+      } catch (error) {
+        if (current()) this.noteReadFailure(error, events);
       }
+      if (current()) queued.push(...events.map((event) => ({ event, current })));
     }
-    return readableRoots > 0 ? dirs : null;
+
+    const valid = queued.filter(({ current }) => current());
+    if (!this.roots.some((root) => this.rootDenied(root)) && valid.some(({ event }) => event.type !== 'adapter.health')) {
+      this.health = { status: 'healthy', lastEventAt: valid.at(-1)?.event.sourceTimestamp ?? new Date().toISOString() };
+    }
+    return valid;
   }
 
-  private pruneMissingTasks(): void {
-    for (const taskDir of [...this.taskFiles.keys()]) {
-      if (!this.taskDirs.has(taskDir)) this.taskFiles.delete(taskDir);
-    }
-    for (const state of [...this.sessions.values()]) {
-      if (this.taskDirs.has(state.taskDir)) continue;
-      this.sessions.delete(state.runtimeSessionId);
-      this.usageTotals.delete(state.runtimeSessionId);
-      this.usageObserved.delete(state.runtimeSessionId);
-      const buffer = this.contentByAgent.get(state.runtimeSessionId);
-      if (buffer) {
-        buffer.purge();
-        this.contentByAgent.delete(state.runtimeSessionId);
+  private async refreshTasks(connection: ConnectionOptions, queued?: QueuedEvent[]): Promise<void> {
+    const discovered: DiscoveryResult[] = [];
+    let count = 0;
+    for (const root of this.roots) {
+      if (this.connection !== connection || connection.signal.aborted || count >= MAX_TASK_DIRS) break;
+      const current = this.rootScope(root, connection);
+      if (!current()) continue;
+      try {
+        const result = await this.discoverRoot(root, MAX_TASK_DIRS - count, current);
+        if (!current()) continue;
+        discovered.push(result);
+        count += result.dirs?.length ?? 0;
+      } catch (error) {
+        if (!current()) continue;
+        const events: AdapterEvent[] = [];
+        this.noteReadFailure(error, queued ? events : undefined);
+        queued?.push(...events.map((event) => ({ event, current })));
       }
+    }
+
+    if (this.connection !== connection || connection.signal.aborted) return;
+    this.syncEnablement();
+    const valid = discovered.filter(({ current }) => current());
+    for (const { root, denied } of valid) {
+      if (denied) this.deniedRoots.add(root);
+      else this.deniedRoots.delete(root);
+    }
+    for (const root of this.reportedDenials) {
+      if (!this.rootDenied(root)) this.reportedDenials.delete(root);
+    }
+    if (!valid.some(({ dirs, denied }) => dirs !== null || denied)) return;
+
+    const inspected = new Set(valid.map(({ root }) => root));
+    const next = new Map<string, ClineRoot>();
+    for (const { root, dirs } of valid) {
+      for (const dir of dirs ?? []) {
+        if (!next.has(dir)) next.set(dir, root);
+      }
+    }
+    for (const [dir, root] of this.taskRoots) {
+      if (next.size >= MAX_TASK_DIRS) break;
+      if (!inspected.has(root) && !next.has(dir)) next.set(dir, root);
+    }
+    const hadTasks = this.taskRoots.size > 0;
+    for (const [dir, root] of this.taskRoots) {
+      if (next.get(dir) !== root) this.dropTask(dir);
+    }
+    for (const [dir, root] of next) this.taskRoots.set(dir, root);
+    if (hadTasks !== (this.taskRoots.size > 0)) this.health = this.discoveryHealth();
+  }
+
+  private async discoverRoot(root: ClineRoot, limit: number, current: () => boolean): Promise<DiscoveryResult> {
+    const check = () => this.checkCurrent(current);
+    let children: readonly string[];
+    try {
+      check();
+      const info = await this.guard.statPath(root.path, check);
+      check();
+      if (!info.isDirectory()) return { root, current, dirs: null, denied: false };
+      children = await this.guard.listDirectory(root.path, MAX_LISTED_ENTRIES, check);
+      check();
+    } catch (error) {
+      if (error instanceof PathDeniedError) return { root, current, dirs: null, denied: true };
+      if (isMissingFile(error)) return { root, current, dirs: null, denied: false };
+      throw error;
+    }
+    const dirs: string[] = [];
+    for (const child of children) {
+      if (dirs.length >= limit) break;
+      try {
+        check();
+        const info = await this.guard.statPath(child, check);
+        check();
+        if (info.isDirectory()) dirs.push(child);
+      } catch (error) {
+        if (!(error instanceof PathDeniedError) && !isMissingFile(error)) throw error;
+      }
+    }
+    return { root, current, dirs, denied: false };
+  }
+
+  private dropTask(taskDir: string): void {
+    const root = this.taskRoots.get(taskDir);
+    if (root) {
+      const state = this.labels.get(root.label);
+      if (state) state.generation++;
+    }
+    this.taskRoots.delete(taskDir);
+    const file = this.taskFiles.get(taskDir);
+    if (!file) return;
+    this.taskFiles.delete(taskDir);
+    const { taskHash } = file;
+    this.costedRequests -= file.costedRequests;
+    this.reportedCostUsd -= file.reportedCostUsd;
+    const runtimeSessionId = `${this.id}:${this.connection?.connectionId}:${taskHash}`;
+    this.forgetSession(runtimeSessionId);
+    this.seenEvents.deletePrefix(`${taskHash}:`);
+    this.seenUsage.deletePrefix(`${taskHash}:`);
+    this.seenContent.deletePrefix(`${runtimeSessionId}:`);
+  }
+
+  private checkCurrent(current: () => boolean): void {
+    if (!current()) throw new StaleLabelError();
+  }
+
+  private forgetSession(runtimeSessionId: Id): void {
+    this.sessions.delete(runtimeSessionId);
+    this.usageTotals.delete(runtimeSessionId);
+    this.usageObserved.delete(runtimeSessionId);
+    const buffer = this.contentByAgent.get(runtimeSessionId);
+    if (buffer) {
+      buffer.purge();
+      this.contentByAgent.delete(runtimeSessionId);
     }
   }
 
-  private async processTask(taskDir: string, events: AdapterEvent[], budget: PollBudget): Promise<void> {
-    const taskId = basename(taskDir);
-    if (taskId.length === 0) return;
-    // Every id below is derived from this digest: the directory name never reaches an event.
-    const taskHash = opaqueTaskId(taskId);
+  private async processTask(taskDir: string, events: AdapterEvent[], budget: PollBudget, current: () => boolean): Promise<void> {
+    const check = () => this.checkCurrent(current);
+    check();
     const fileState = this.taskFileStateFor(taskDir);
-    const model = await this.readModel(taskDir, fileState, events, budget);
+    const model = await this.readModel(taskDir, fileState, events, budget, check);
+    check();
 
     const filePath = join(taskDir, UI_MESSAGES_FILE);
     let info: Stats;
     try {
-      info = await this.guard.statFile(filePath);
+      info = await this.guard.statFile(filePath, check);
     } catch (error) {
+      check();
       if (!isMissingFile(error) && !(error instanceof PathDeniedError)) this.noteReadFailure(error, events);
       return;
     }
+    check();
     if (info.size > MAX_FILE_BYTES) {
       if (!fileState.uiOversize) {
         fileState.uiOversize = true;
@@ -466,11 +680,13 @@ export class ClineAdapter implements Adapter {
 
     let text: string;
     try {
-      text = await this.readText(filePath, allowance);
+      text = await this.readText(filePath, allowance, check);
     } catch (error) {
+      check();
       this.noteReadFailure(error, events);
       return;
     }
+    check();
     budget.remainingBytes = Math.max(0, budget.remainingBytes - info.size);
     // Record the source identity after a successful read so a garbage file is not re-read
     // every poll but an unreadable file is retried.
@@ -490,18 +706,23 @@ export class ClineAdapter implements Adapter {
       return;
     }
     for (let index = 0; index < messages.length; index++) {
-      if (this.connection?.signal.aborted) return;
       const message = messages[index];
-      if (message) this.handleMessage(taskHash, taskDir, message, index, model, events);
+      if (message) this.handleMessage(fileState, taskDir, message, index, model, events);
     }
   }
 
   private taskFileStateFor(taskDir: string): TaskFileState {
     let state = this.taskFiles.get(taskDir);
     if (!state) {
+      const baseHash = opaqueTaskId(basename(taskDir));
+      // Two integrations can generate the same task directory name.
+      const taskHash = [...this.taskFiles.values()].some((file) => file.taskHash === baseHash)
+        ? opaqueTaskId(taskDir) : baseHash;
       state = {
+        taskHash,
         uiMtimeMs: -1, uiSize: -1, uiOversize: false,
         metaMtimeMs: -1, metaSize: -1, metaLoaded: false, model: null,
+        costedRequests: 0, reportedCostUsd: 0,
       };
       this.taskFiles.set(taskDir, state);
     }
@@ -513,17 +734,21 @@ export class ClineAdapter implements Adapter {
     fileState: TaskFileState,
     events: AdapterEvent[],
     budget: PollBudget,
+    check: () => void,
   ): Promise<string | null> {
     const filePath = join(taskDir, TASK_METADATA_FILE);
     let info: Stats;
     try {
-      info = await this.guard.statFile(filePath);
+      check();
+      info = await this.guard.statFile(filePath, check);
     } catch (error) {
+      check();
       if (!isMissingFile(error) && !(error instanceof PathDeniedError)) this.noteReadFailure(error, events);
       fileState.metaLoaded = false;
       fileState.model = null;
       return null;
     }
+    check();
     if (info.size > MAX_METADATA_BYTES) {
       fileState.metaLoaded = false;
       return null;
@@ -536,12 +761,14 @@ export class ClineAdapter implements Adapter {
 
     let text: string;
     try {
-      text = await this.readText(filePath, allowance);
+      text = await this.readText(filePath, allowance, check);
     } catch (error) {
+      check();
       this.noteReadFailure(error, events);
       fileState.metaLoaded = false;
       return null;
     }
+    check();
     budget.remainingBytes = Math.max(0, budget.remainingBytes - info.size);
     fileState.metaMtimeMs = info.mtimeMs;
     fileState.metaSize = info.size;
@@ -566,9 +793,11 @@ export class ClineAdapter implements Adapter {
    * remaining allowance plus one overflow-probe byte, so the hard ceiling and
    * the poll budget are never exceeded by a whole chunk.
    */
-  private async readText(filePath: string, maxBytes: number): Promise<string> {
-    const handle = await this.guard.openReadOnly(filePath);
+  private async readText(filePath: string, maxBytes: number, check: () => void): Promise<string> {
+    check();
+    const handle = await this.guard.openReadOnly(filePath, check);
     try {
+      check();
       const chunks: Buffer[] = [];
       let total = 0;
       for (;;) {
@@ -576,7 +805,9 @@ export class ClineAdapter implements Adapter {
         if (allowance <= 0) break;
         const size = Math.min(this.chunkBytes, allowance);
         const buffer = Buffer.allocUnsafe(size);
+        check();
         const { bytesRead } = await handle.read(buffer, 0, size, null);
+        check();
         if (bytesRead <= 0) break;
         total += bytesRead;
         if (total > maxBytes) throw new Error('Source file exceeds the bounded read cap');
@@ -589,7 +820,7 @@ export class ClineAdapter implements Adapter {
   }
 
   private handleMessage(
-    taskHash: string,
+    fileState: TaskFileState,
     taskDir: string,
     message: ClineTaskMessage,
     index: number,
@@ -598,6 +829,7 @@ export class ClineAdapter implements Adapter {
   ): void {
     const connection = this.connection;
     if (!connection) return;
+    const { taskHash } = fileState;
     if (message.partial) return;
     const timestamp = new Date(message.ts).toISOString();
     if (!this.withinBoundary(timestamp)) {
@@ -669,6 +901,8 @@ export class ClineAdapter implements Adapter {
           observed.cacheWriteTokens = observed.cacheWriteTokens || usage.cacheWriteTokens !== null;
           this.usageObserved.set(state.runtimeSessionId, observed);
           if (usage.cost !== null) {
+            fileState.costedRequests++;
+            fileState.reportedCostUsd += usage.cost;
             this.costedRequests++;
             this.reportedCostUsd += usage.cost;
           }
@@ -809,7 +1043,7 @@ export class ClineAdapter implements Adapter {
   private push<K extends EventType>(
     events: AdapterEvent[], type: K, payload: EventPayloads[K], details: EventDetails, context: EventContext,
   ): boolean {
-    if (!this.seenEvents.add(details.eventId)) return false;
+    if (!this.seenEvents.add(`${context.sourceSessionId ?? ''}:${details.eventId}`)) return false;
     events.push(makeEvent(context, type, payload, details));
     return true;
   }
@@ -838,14 +1072,27 @@ export class ClineAdapter implements Adapter {
     }, this.eventContext(null));
   }
 
+  /** Reports a guard-rejected root once per denial episode; the reason is fixed and path-free. */
+  private pushRootDenied(events: AdapterEvent[]): void {
+    const connection = this.connection;
+    if (!connection) return;
+    this.push(events, 'adapter.health', {
+      status: 'degraded', lastEventAt: this.health.lastEventAt, reason: ROOT_DENIED_REASON,
+    }, {
+      eventId: `health:${this.id}:${connection.connectionId}:root_denied:${this.rootDenials}`,
+      severity: 'warning',
+    }, this.eventContext(null));
+  }
+
   /** Diagnostics without paths or content. */
   getDiagnostics(): {
     tasks: number; files: number; sessions: number; outOfBoundaryMessages: number; invalidFiles: number;
     oversizeFiles: number; readFailures: number; costedRequests: number; reportedCostUsd: number;
     sourceVersion: string | null;
   } {
+    this.syncEnablement();
     return {
-      tasks: this.taskDirs.size,
+      tasks: this.taskRoots.size,
       files: this.taskFiles.size,
       sessions: this.sessions.size,
       outOfBoundaryMessages: this.outOfBoundaryMessages,
@@ -859,14 +1106,27 @@ export class ClineAdapter implements Adapter {
   }
 }
 
+function createVariant(id: ClineLabel, name: string, options: ClineAdapterOptions): ClineAdapter {
+  const paths = pathOptions(options);
+  const allRoots = [
+    ...labeledRoots('cline', clineRoots(paths)),
+    ...labeledRoots('roo', rooRoots(paths)),
+    ...labeledRoots('kilo', kiloRoots(paths)),
+  ];
+  return new ClineAdapter({
+    id, name, roots: allRoots.filter((root) => root.label === id),
+    otherRoots: allRoots.filter((root) => root.label !== id),
+  }, options);
+}
+
 export function createClineAdapter(options: ClineAdapterOptions = {}): ClineAdapter {
-  return new ClineAdapter({ id: 'cline', name: 'Cline', roots: clineRoots(pathOptions(options)) }, options);
+  return createVariant('cline', 'Cline', options);
 }
 
 export function createRooAdapter(options: ClineAdapterOptions = {}): ClineAdapter {
-  return new ClineAdapter({ id: 'roo', name: 'Roo Code', roots: rooRoots(pathOptions(options)) }, options);
+  return createVariant('roo', 'Roo Code', options);
 }
 
 export function createKiloAdapter(options: ClineAdapterOptions = {}): ClineAdapter {
-  return new ClineAdapter({ id: 'kilo', name: 'Kilo Code', roots: kiloRoots(pathOptions(options)) }, options);
+  return createVariant('kilo', 'Kilo Code', options);
 }

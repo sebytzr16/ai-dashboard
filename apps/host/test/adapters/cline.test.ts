@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
 import { mkdir, open, readFile, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { AdapterEvent } from '@aidash/contracts';
 import {
-  createClineAdapter, createKiloAdapter, createRooAdapter, type ClineAdapterOptions,
+  ClineAdapter, createClineAdapter, createKiloAdapter, createRooAdapter,
+  type ClineAdapterOptions, type ClineLabel,
 } from '../../src/adapters/cline/index.js';
 import { clineRoots, kiloRoots, rooRoots } from '../../src/adapters/cline/paths.js';
+import { PathDeniedError, PathGuard } from '../../src/adapters/shared/pathGuard.js';
+import { PollScheduler } from '../../src/adapters/shared/pollScheduler.js';
 import {
   cleanupTempDirs, copyFixture, eventsOfType, FIXTURES, makeConnection, makeHome,
 } from './support.js';
@@ -20,6 +23,7 @@ const RUNTIME_ID = `cline:conn-test:${TASK_HASH}`;
 const BOUNDARY = '2026-11-28T09:59:00.000Z';
 const CLINE_TASKS = 'appdata/Code/User/globalStorage/saoudrizwan.claude-dev/tasks';
 const ROO_TASKS = 'appdata/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks';
+const KILO_TASKS = 'appdata/Code/User/globalStorage/kilocode.kilo-code/tasks';
 
 /** Mirrors the adapter's opaque id derivation. */
 function taskHash(taskId: string): string {
@@ -45,7 +49,11 @@ function optionsFor(home: string): ClineAdapterOptions {
 }
 
 async function installTask(home: string, tasksRelative = CLINE_TASKS): Promise<string> {
-  const relative = `${tasksRelative}/${TASK_ID}`;
+  return installTaskNamed(home, tasksRelative, TASK_ID);
+}
+
+async function installTaskNamed(home: string, tasksRelative: string, taskId: string): Promise<string> {
+  const relative = `${tasksRelative}/${taskId}`;
   await copyFixture(home, `${relative}/ui_messages.json`, 'cline/task-alpha/ui_messages.json');
   await copyFixture(home, `${relative}/task_metadata.json`, 'cline/task-alpha/task_metadata.json');
   return join(home, relative, 'ui_messages.json');
@@ -53,6 +61,12 @@ async function installTask(home: string, tasksRelative = CLINE_TASKS): Promise<s
 
 async function fixtureRows(): Promise<Record<string, unknown>[]> {
   return JSON.parse(await readFile(join(FIXTURES, 'cline/task-alpha/ui_messages.json'), 'utf8')) as Record<string, unknown>[];
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 describe('ClineAdapter', () => {
@@ -352,6 +366,61 @@ describe('ClineAdapter', () => {
     expect(adapter.getDiagnostics()).toMatchObject({ tasks: 200, readFailures: 0 });
   });
 
+  it('skips a guard-denied root for cline, roo and kilo and reports the fixed reason root_denied', async () => {
+    const variants: Array<{ label: string; tasks: string; create: (options: ClineAdapterOptions) => ReturnType<typeof createClineAdapter> }> = [
+      { label: 'cline', tasks: CLINE_TASKS, create: createClineAdapter },
+      { label: 'roo', tasks: ROO_TASKS, create: createRooAdapter },
+      { label: 'kilo', tasks: KILO_TASKS, create: createKiloAdapter },
+    ];
+    for (const variant of variants) {
+      const home = await makeHome(`cline-denied-${variant.label}`);
+      await installTask(home, variant.tasks);
+      const deniedRoot = resolve(join(home, variant.tasks));
+      // A root the guard rejects as a link/junction is never enumerated.
+      const originalStat = PathGuard.prototype.statPath;
+      const spy = vi.spyOn(PathGuard.prototype, 'statPath').mockImplementation(
+        async function (this: PathGuard, filePath, check) {
+          if (resolve(filePath) === deniedRoot) throw new PathDeniedError(filePath, 'symbolic link or junction');
+          return originalStat.call(this, filePath, check);
+        },
+      );
+      try {
+        const { options } = makeConnection({ startedAt: BOUNDARY });
+        let enabled = true;
+        const adapter = variant.create({ ...optionsFor(home), isLabelEnabled: () => enabled });
+        await adapter.connect(options);
+
+        expect(adapter.getHealth()).toMatchObject({ status: 'degraded', reason: 'root_denied' });
+
+        const events = await adapter.collect();
+        expect(eventsOfType(events, 'metric.usage')).toHaveLength(0);
+        expect(eventsOfType(events, 'prompt.created')).toHaveLength(0);
+        expect(eventsOfType(events, 'agent.started')).toHaveLength(0);
+        expect(await adapter.listSessions()).toHaveLength(0);
+        expect(adapter.getDiagnostics().tasks).toBe(0);
+        expect(adapter.getHealth()).toMatchObject({ status: 'degraded', reason: 'root_denied', lastEventAt: null });
+
+        const health = eventsOfType(events, 'adapter.health');
+        expect(health.map((event) => event.payload.reason)).toEqual(['root_denied']);
+        const serialized = JSON.stringify(events);
+        // JSON escapes Windows separators, so compare the encoded form.
+        expect(serialized).not.toContain(JSON.stringify(deniedRoot).slice(1, -1));
+        expect(serialized).not.toContain(JSON.stringify(home).slice(1, -1));
+        expect(serialized).not.toContain(TASK_ID);
+
+        // A second pass over the same denied root reports nothing new.
+        await expect(adapter.collect()).resolves.toHaveLength(0);
+        enabled = false;
+        spy.mockClear();
+        await expect(adapter.collect()).resolves.toHaveLength(0);
+        expect(adapter.getHealth()).toMatchObject({ status: 'disconnected', reason: 'no_enabled_roots' });
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  });
+
   it('skips garbage and oversize JSON without emitting events', async () => {
     const home = await makeHome('cline-bad');
     const tasksRoot = join(home, CLINE_TASKS);
@@ -454,5 +523,378 @@ describe('ClineAdapter', () => {
     expect(linux[0]).toBe(join(home, 'xdg', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'tasks'));
     const darwin = kiloRoots({ home, env: {}, platform: 'darwin' });
     expect(darwin[0]).toBe(join(home, 'Library', 'Application Support', 'Code', 'User', 'globalStorage', 'kilocode.kilo-code', 'tasks'));
+  });
+
+  it('never stats or reads a root whose label is not enabled, picks a label up later and drops it when disabled', async () => {
+    const home = await makeHome('cline-label-privacy');
+    await installTaskNamed(home, CLINE_TASKS, 'task-cline');
+    await installTaskNamed(home, ROO_TASKS, 'task-roo');
+    await installTaskNamed(home, KILO_TASKS, 'task-kilo');
+    const clineRoot = join(home, CLINE_TASKS);
+    const rooRoot = join(home, ROO_TASKS);
+    const kiloRoot = join(home, KILO_TASKS);
+    const enabled = new Set<ClineLabel>(['cline']);
+    const touched: string[] = [];
+    const note = <T>(pathValue: string, run: () => Promise<T>): Promise<T> => {
+      touched.push(resolve(pathValue));
+      return run();
+    };
+    const under = (root: string): string[] => {
+      const base = resolve(root);
+      return touched.filter((pathValue) => {
+        const rel = relative(base, pathValue);
+        return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+      });
+    };
+    const originalStat = PathGuard.prototype.statPath;
+    const originalList = PathGuard.prototype.listDirectory;
+    const originalOpen = PathGuard.prototype.openReadOnly;
+    const statSpy = vi.spyOn(PathGuard.prototype, 'statPath').mockImplementation(
+      function (this: PathGuard, pathValue, check) {
+        return note(pathValue, () => originalStat.call(this, pathValue, check));
+      },
+    );
+    const listSpy = vi.spyOn(PathGuard.prototype, 'listDirectory').mockImplementation(
+      function (this: PathGuard, pathValue, maxEntries, check) {
+        return note(pathValue, () => originalList.call(this, pathValue, maxEntries, check));
+      },
+    );
+    const openSpy = vi.spyOn(PathGuard.prototype, 'openReadOnly').mockImplementation(
+      function (this: PathGuard, pathValue, check) {
+        return note(pathValue, () => originalOpen.call(this, pathValue, check));
+      },
+    );
+
+    const { options } = makeConnection({ startedAt: BOUNDARY, captureContent: true });
+    const adapter = new ClineAdapter({
+      id: 'cline',
+      name: 'Cline',
+      roots: [
+        { label: 'cline', path: clineRoot },
+        { label: 'roo', path: rooRoot },
+        { label: 'kilo', path: kiloRoot },
+      ],
+    }, { ...optionsFor(home), isLabelEnabled: (label) => enabled.has(label) });
+    try {
+      await adapter.connect(options);
+      await adapter.collect();
+
+      expect(adapter.getDiagnostics().tasks).toBe(1);
+      expect(under(clineRoot).length).toBeGreaterThan(0);
+      expect(under(rooRoot)).toHaveLength(0);
+      expect(under(kiloRoot)).toHaveLength(0);
+      const [clineSession] = await adapter.listSessions();
+      expect(clineSession?.sourceSessionId).toBe(taskHash('task-cline'));
+      expect(clineSession).toBeDefined();
+      const clineSessionId = clineSession!.id;
+      const captured = await adapter.getMessageHistory(clineSessionId, null, 100);
+      expect(captured.messages.length).toBeGreaterThan(0);
+      const usage = await adapter.getUsage(clineSessionId);
+      expect(usage).not.toBeNull();
+
+      touched.length = 0;
+      enabled.add('roo');
+      const rooPass = await adapter.collect();
+
+      expect(adapter.getDiagnostics().tasks).toBe(2);
+      expect(under(rooRoot).length).toBeGreaterThan(0);
+      expect(under(kiloRoot)).toHaveLength(0);
+      expect(eventsOfType(rooPass, 'agent.started')).toHaveLength(1);
+      expect(new Set((await adapter.listSessions()).map((state) => state.sourceSessionId)))
+        .toEqual(new Set([taskHash('task-cline'), taskHash('task-roo')]));
+
+      touched.length = 0;
+      enabled.delete('cline');
+      const clineDisabledPass = await adapter.collect();
+
+      expect(adapter.getDiagnostics().tasks).toBe(1);
+      expect(under(clineRoot)).toHaveLength(0);
+      expect(under(kiloRoot)).toHaveLength(0);
+      expect((await adapter.listSessions()).map((state) => state.sourceSessionId)).toEqual([taskHash('task-roo')]);
+      expect(clineDisabledPass.every((event) => event.source.sourceSessionId !== taskHash('task-cline'))).toBe(true);
+      expect((await adapter.getMessageHistory(clineSessionId, null, 100)).messages).toEqual([]);
+      expect(await adapter.getUsage(clineSessionId)).toBeNull();
+
+      enabled.add('cline');
+      const restoredPass = await adapter.collect();
+      expect(eventsOfType(restoredPass, 'agent.started').map((event) => event.source.sourceSessionId))
+        .toEqual([taskHash('task-cline')]);
+      expect(eventsOfType(restoredPass, 'metric.usage')).toHaveLength(eventsOfType(rooPass, 'metric.usage').length);
+      expect(adapter.getDiagnostics().costedRequests).toBe(4);
+      expect(await adapter.getMessageHistory(clineSessionId, null, 100)).toEqual(captured);
+      expect(await adapter.getUsage(clineSessionId)).toEqual(usage);
+    } finally {
+      statSpy.mockRestore();
+      listSpy.mockRestore();
+      openSpy.mockRestore();
+    }
+  });
+
+  it('is idle and touches no root when every label is disabled, then picks a label enabled later', async () => {
+    const home = await makeHome('cline-idle');
+    await installTaskNamed(home, CLINE_TASKS, 'task-cline');
+    const clineRoot = join(home, CLINE_TASKS);
+    const enabled = new Set<ClineLabel>();
+    const touched: string[] = [];
+    const originalStat = PathGuard.prototype.statPath;
+    const statSpy = vi.spyOn(PathGuard.prototype, 'statPath').mockImplementation(
+      function (this: PathGuard, pathValue, check) {
+        touched.push(resolve(pathValue));
+        return originalStat.call(this, pathValue, check);
+      },
+    );
+
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = new ClineAdapter({
+      id: 'cline', name: 'Cline', roots: [{ label: 'cline', path: clineRoot }],
+    }, { ...optionsFor(home), isLabelEnabled: (label) => enabled.has(label) });
+    try {
+      await adapter.connect(options);
+
+      expect(adapter.getHealth()).toMatchObject({ status: 'disconnected', reason: 'no_enabled_roots' });
+      await expect(adapter.collect()).resolves.toHaveLength(0);
+      expect(touched).toHaveLength(0);
+      expect(adapter.getDiagnostics().tasks).toBe(0);
+
+      enabled.add('cline');
+      const events = await adapter.collect();
+
+      expect(adapter.getHealth().reason).not.toBe('root_denied');
+      expect(adapter.getDiagnostics().tasks).toBe(1);
+      expect(eventsOfType(events, 'agent.started')).toHaveLength(1);
+    } finally {
+      statSpy.mockRestore();
+    }
+  });
+
+  it.each(['disable', 'disable and re-enable', 'abort'])('discards a paused detect result on %s', async (change) => {
+    const home = await makeHome('cline-detect-paused');
+    await installTask(home);
+    const root = join(home, CLINE_TASKS);
+    const entered = deferred();
+    const resume = deferred();
+    const originalStat = PathGuard.prototype.statPath;
+    const stat = vi.spyOn(PathGuard.prototype, 'statPath').mockImplementation(async function (this: PathGuard, path, check) {
+      const result = await originalStat.call(this, path, check);
+      entered.resolve();
+      await resume.promise;
+      return result;
+    });
+    let enabled = true;
+    let generation = 0;
+    const controller = new AbortController();
+    const adapter = new ClineAdapter({ id: 'cline', name: 'Cline', roots: [{ label: 'cline', path: root }] }, {
+      isLabelEnabled: () => enabled,
+      getLabelGeneration: () => generation,
+    });
+    try {
+      const detecting = adapter.detect(controller.signal);
+      await entered.promise;
+      if (change === 'abort') controller.abort();
+      else {
+        enabled = change === 'disable and re-enable';
+        generation += enabled ? 2 : 1;
+      }
+      resume.resolve();
+      expect(await detecting).toMatchObject({ detected: false });
+      expect(stat).toHaveBeenCalledTimes(1);
+    } finally {
+      resume.resolve();
+      stat.mockRestore();
+    }
+  });
+
+  it('drops stale discovery results and skips roots disabled while listing another root', async () => {
+    const home = await makeHome('cline-discovery-paused');
+    await installTaskNamed(home, CLINE_TASKS, 'task-cline');
+    await installTaskNamed(home, ROO_TASKS, 'task-roo');
+    await installTaskNamed(home, KILO_TASKS, 'task-kilo');
+    const clineRoot = join(home, CLINE_TASKS);
+    const rooRoot = join(home, ROO_TASKS);
+    const kiloRoot = join(home, KILO_TASKS);
+    const enabled = new Set<ClineLabel>(['cline', 'roo', 'kilo']);
+    const adapter = new ClineAdapter({ id: 'cline', name: 'Cline', roots: [
+      { label: 'cline', path: clineRoot }, { label: 'roo', path: rooRoot }, { label: 'kilo', path: kiloRoot },
+    ] }, { isLabelEnabled: (label) => enabled.has(label) });
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const entered = deferred();
+    const resume = deferred();
+    const stat = vi.spyOn(PathGuard.prototype, 'statPath');
+    const originalList = PathGuard.prototype.listDirectory;
+    const list = vi.spyOn(PathGuard.prototype, 'listDirectory').mockImplementation(async function (this: PathGuard, path, limit, check) {
+      const result = await originalList.call(this, path, limit, check);
+      if (path === rooRoot) {
+        entered.resolve();
+        await resume.promise;
+      }
+      return result;
+    });
+    const statFile = vi.spyOn(PathGuard.prototype, 'statFile');
+    try {
+      const connecting = adapter.connect(options);
+      await entered.promise;
+      enabled.clear();
+      stat.mockClear();
+      list.mockClear();
+      resume.resolve();
+      await connecting;
+      expect(stat).not.toHaveBeenCalled();
+      expect(list).not.toHaveBeenCalled();
+      expect(statFile).not.toHaveBeenCalled();
+      expect(adapter.getDiagnostics().tasks).toBe(0);
+      expect(await adapter.collect()).toEqual([]);
+    } finally {
+      resume.resolve();
+      stat.mockRestore();
+      list.mockRestore();
+      statFile.mockRestore();
+    }
+  });
+
+  it.each([
+    ['open', 'task_metadata.json'], ['read', 'task_metadata.json'], ['read', 'ui_messages.json'],
+  ])('stops after a pending %s of %s when its label is disabled', async (stage, filename) => {
+    const home = await makeHome('cline-read-paused');
+    await installTask(home);
+    const entered = deferred();
+    const resume = deferred();
+    let enabled = true;
+    const touchedAfterDisable: string[] = [];
+    const statFile = vi.spyOn(PathGuard.prototype, 'statFile');
+    const close = vi.fn();
+    const openFn = async (path: string, flags: 'r'): Promise<FileHandle> => {
+      if (!enabled) touchedAfterDisable.push(path);
+      const handle = await open(path, flags);
+      if (!path.endsWith(filename)) return handle;
+      if (stage === 'open') {
+        entered.resolve();
+        await resume.promise;
+      }
+      return {
+        read: async (buffer: Buffer, offset: number, length: number, position: number | null) => {
+          if (!enabled) touchedAfterDisable.push(path);
+          const result = await handle.read(buffer, offset, length, position);
+          entered.resolve();
+          await resume.promise;
+          return result;
+        },
+        stat: (opts: { bigint: true }) => {
+          if (!enabled) touchedAfterDisable.push(path);
+          return handle.stat(opts);
+        },
+        close: () => { close(); return handle.close(); },
+      } as unknown as FileHandle;
+    };
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createClineAdapter({ ...optionsFor(home), chunkBytes: 8, openFn, isLabelEnabled: () => enabled });
+    try {
+      await adapter.connect(options);
+      const collecting = adapter.collect();
+      await entered.promise;
+      enabled = false;
+      statFile.mockClear();
+      resume.resolve();
+      expect(await collecting).toEqual([]);
+      expect(statFile).not.toHaveBeenCalled();
+      expect(touchedAfterDisable).toEqual([]);
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(await adapter.listSessions()).toEqual([]);
+    } finally {
+      resume.resolve();
+      statFile.mockRestore();
+    }
+  });
+
+  it('reconnects with current roots even when the old connection has discovery in flight', async () => {
+    const home = await makeHome('cline-reconnect-paused');
+    await installTaskNamed(home, CLINE_TASKS, 'task-cline');
+    await installTaskNamed(home, ROO_TASKS, 'task-roo');
+    const clineRoot = join(home, CLINE_TASKS);
+    const rooRoot = join(home, ROO_TASKS);
+    let enabled: ClineLabel = 'cline';
+    const adapter = new ClineAdapter({ id: 'cline', name: 'Cline', roots: [
+      { label: 'cline', path: clineRoot }, { label: 'roo', path: rooRoot },
+    ] }, { isLabelEnabled: (label) => label === enabled });
+    const { options, controller } = makeConnection({ startedAt: BOUNDARY });
+    const entered = deferred();
+    const resume = deferred();
+    const originalStat = PathGuard.prototype.statPath;
+    const stat = vi.spyOn(PathGuard.prototype, 'statPath').mockImplementation(async function (this: PathGuard, path, check) {
+      const result = await originalStat.call(this, path, check);
+      if (path === clineRoot) {
+        entered.resolve();
+        await resume.promise;
+      }
+      return result;
+    });
+    const list = vi.spyOn(PathGuard.prototype, 'listDirectory');
+    try {
+      const first = adapter.connect(options);
+      await entered.promise;
+      controller.abort();
+      enabled = 'roo';
+      stat.mockClear();
+      await adapter.connect(makeConnection({ startedAt: BOUNDARY, connectionId: 'reconnected' }).options);
+      resume.resolve();
+      await first;
+      const events = await adapter.collect();
+      expect(eventsOfType(events, 'agent.started').map((event) => event.source.sourceSessionId)).toEqual([taskHash('task-roo')]);
+      expect(stat.mock.calls.every(([path]) => path === rooRoot || path === join(rooRoot, 'task-roo'))).toBe(true);
+      expect(list.mock.calls.map(([path]) => path)).toEqual([rooRoot]);
+    } finally {
+      resume.resolve();
+      stat.mockRestore();
+      list.mockRestore();
+    }
+  });
+
+  it('reports overlapping mixed-enablement roots without probing either path', async () => {
+    const home = await makeHome('cline-overlap');
+    const roots = [{ label: 'cline', path: home }, { label: 'roo', path: join(home, 'nested') }] as const;
+    const stat = vi.spyOn(PathGuard.prototype, 'statPath');
+    const list = vi.spyOn(PathGuard.prototype, 'listDirectory');
+    let enabled: ClineLabel | null = 'cline';
+    const adapter = new ClineAdapter({ id: 'cline', name: 'Cline', roots }, { isLabelEnabled: (label) => label === enabled });
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    try {
+      await adapter.connect(options);
+      for (const label of ['cline', 'roo'] as const) {
+        enabled = label;
+        expect(await adapter.detect(options.signal)).toMatchObject({ detected: false });
+        expect(adapter.getHealth()).toMatchObject({ status: 'degraded', reason: 'root_denied' });
+        expect(eventsOfType(await adapter.collect(), 'adapter.health').map((event) => event.payload.reason)).toEqual(['root_denied']);
+      }
+      enabled = null;
+      expect(await adapter.collect()).toEqual([]);
+      expect(adapter.getHealth()).toMatchObject({ status: 'disconnected', reason: 'no_enabled_roots' });
+      expect(stat).not.toHaveBeenCalled();
+      expect(list).not.toHaveBeenCalled();
+    } finally {
+      stat.mockRestore();
+      list.mockRestore();
+    }
+  });
+
+  it('rechecks each queued event when the subscriber disables its label', async () => {
+    const home = await makeHome('cline-disable-in-subscriber');
+    await installTask(home);
+    let enabled = true;
+    const adapter = createClineAdapter({ ...optionsFor(home), isLabelEnabled: () => enabled });
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    let poll: Parameters<PollScheduler['start']>[0] | undefined;
+    const start = vi.spyOn(PollScheduler.prototype, 'start').mockImplementation((task) => {
+      poll = task;
+      return () => {};
+    });
+    try {
+      await adapter.connect(options);
+      const onEvent = vi.fn(() => { enabled = false; });
+      await adapter.subscribe(onEvent);
+      expect(await poll?.()).toBe('changed');
+      expect(onEvent).toHaveBeenCalledTimes(1);
+      expect(await adapter.listSessions()).toEqual([]);
+    } finally {
+      start.mockRestore();
+    }
   });
 });

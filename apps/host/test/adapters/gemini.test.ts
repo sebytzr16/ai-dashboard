@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { appendFile, mkdir, readFile, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { AdapterEvent } from '@aidash/contracts';
 import {
   GeminiAdapter, QwenAdapter, createGeminiAdapter, createQwenAdapter,
 } from '../../src/adapters/gemini/index.js';
 import { geminiRoots, qwenRoots } from '../../src/adapters/gemini/paths.js';
+import { PathDeniedError, PathGuard } from '../../src/adapters/shared/pathGuard.js';
 import {
   cleanupTempDirs, copyFixture, ensureFile, eventsOfType, FIXTURES, makeConnection, makeHome,
 } from './support.js';
@@ -77,6 +78,53 @@ function budgetJsonl(sessionId: string, messageId: string, sizeBytes: number): s
   const padding = sizeBytes - header.length - message.length - 1;
   if (padding < 0) throw new Error('budget fixture size is too small');
   return `${header}${message}${' '.repeat(padding)}\n`;
+}
+
+/** One padded legacy JSON session: the JSON body followed by whitespace up to `sizeBytes`. */
+function budgetJson(sessionId: string, messageId: string, sizeBytes: number): string {
+  const body = JSON.stringify({
+    sessionId,
+    startTime: '2026-11-28T09:30:00.000Z',
+    messages: [{
+      id: messageId,
+      timestamp: '2026-11-28T09:30:01.000Z',
+      type: 'gemini',
+      content: 'Synthetic budget answer.',
+      tokens: { input: 1, output: 1, cached: 0, thoughts: 0, tool: 0, total: 2 },
+    }],
+  });
+  const padding = sizeBytes - body.length - 1;
+  if (padding < 0) throw new Error('budget JSON fixture size is too small');
+  return `${body}${' '.repeat(padding)}\n`;
+}
+
+/** One valid JSONL message line padded through its content string to `sizeBytes`. */
+function budgetJsonlLine(messageId: string, sizeBytes: number): string {
+  const build = (content: string): string => JSON.stringify({
+    id: messageId,
+    timestamp: '2026-11-28T09:30:01.000Z',
+    type: 'gemini',
+    content,
+    tokens: { input: 1, output: 1, cached: 0, thoughts: 0, tool: 0, total: 2 },
+  });
+  const contentBytes = sizeBytes - build('').length - 1;
+  if (contentBytes <= 0) throw new Error('budget JSONL line is too small');
+  return `${build('x'.repeat(contentBytes))}\n`;
+}
+
+/** One small valid legacy JSON session with a single usage-bearing answer. */
+function smallSession(sessionId: string, messageId: string): string {
+  return JSON.stringify({
+    sessionId,
+    startTime: '2026-11-28T09:30:00.000Z',
+    messages: [{
+      id: messageId,
+      timestamp: '2026-11-28T09:30:01.000Z',
+      type: 'gemini',
+      content: 'Synthetic discovery answer.',
+      tokens: { input: 1, output: 1, cached: 0, thoughts: 0, tool: 0, total: 2 },
+    }],
+  });
 }
 
 function chatsPath(home: string, configDirectory: '.gemini' | '.qwen', projectHash: string, file: string): string {
@@ -537,5 +585,433 @@ describe('Gemini/Qwen transcript adapter', () => {
 
     const keys = new Set([...first, ...second].map((event) => event.payload.usageKey));
     expect(keys.size).toBe(3);
+  });
+
+  it('rotates the poll cursor so busy early files cannot starve later JSONL and legacy JSON files', async () => {
+    const home = await makeHome('gemini-rotation');
+    const chats = join(home, '.gemini', 'tmp', 'hash-rotation', 'chats');
+    await mkdir(chats, { recursive: true });
+    const busyA = join(chats, 'session-aa-busy.jsonl');
+    const busyB = join(chats, 'session-bb-busy.jsonl');
+    const later = join(chats, 'session-cc-later.jsonl');
+    const legacy = join(chats, 'session-dd-legacy.json');
+    for (const file of [busyA, busyB, later, legacy]) await ensureFile(file);
+
+    const chunkBytes = 8 * 1024 * 1024;
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0, chunkBytes });
+    await adapter.connect(options);
+
+    const busyBytes = 12 * 1024 * 1024;
+    await writeFile(busyA, budgetJsonl('gemini-busy-a', 'gr-a', busyBytes), 'utf8');
+    await writeFile(busyB, budgetJsonl('gemini-busy-b', 'gr-b', busyBytes), 'utf8');
+    await writeFile(later, budgetJsonl('gemini-later', 'gr-later', 512), 'utf8');
+    await writeFile(legacy, JSON.stringify({
+      sessionId: 'gemini-legacy-rotation',
+      startTime: '2026-11-28T09:10:00.000Z',
+      messages: [{
+        id: 'gr-legacy',
+        timestamp: '2026-11-28T09:10:05.000Z',
+        type: 'gemini',
+        content: 'Synthetic legacy rotation answer.',
+        tokens: { input: 1, output: 1, cached: 0, thoughts: 0, tool: 0, total: 2 },
+      }],
+    }), 'utf8');
+
+    const laterKey = usageKeyFor('gemini', 'gemini-later', 'gr-later');
+    const legacyKey = usageKeyFor('gemini', 'gemini-legacy-rotation', 'gr-legacy');
+
+    // Both 8 MiB chunks exhaust the shared 16 MiB budget before the later files.
+    const first = eventsOfType(await adapter.collect(), 'metric.usage');
+    expect(first.some((event) => event.payload.usageKey === laterKey)).toBe(false);
+    expect(first.some((event) => event.payload.usageKey === legacyKey)).toBe(false);
+
+    // The early files keep growing past a whole budget, as a busy session does;
+    // the cursor must still reach the later JSONL and the legacy JSON file.
+    const growth = `${' '.repeat(busyBytes)}\n`;
+    await appendFile(busyA, growth, 'utf8');
+    await appendFile(busyB, growth, 'utf8');
+
+    const second = eventsOfType(await adapter.collect(), 'metric.usage');
+    const keys = new Set([...first, ...second].map((event) => event.payload.usageKey));
+    expect(keys.has(laterKey)).toBe(true);
+    expect(keys.has(legacyKey)).toBe(true);
+  });
+
+  it('restarts the poll at a legacy JSON file that did not fit instead of starving it', async () => {
+    const home = await makeHome('gemini-cursor-defer');
+    const chats = join(home, '.gemini', 'tmp', 'hash-cursor-defer', 'chats');
+    await mkdir(chats, { recursive: true });
+    const first = join(chats, 'session-aa-first.json');
+    const middle = join(chats, 'session-ab-middle.jsonl');
+    const last = join(chats, 'session-ac-last.json');
+    for (const file of [first, middle, last]) await ensureFile(file);
+
+    const megabyte = 1024 * 1024;
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0, chunkBytes: 8 * megabyte });
+    await adapter.connect(options);
+
+    // Walk order is 8 MiB JSON, 1 MiB JSONL, 8 MiB JSON: the first two use up 9 of the
+    // 16 MiB, so the last 8 MiB JSON cannot fit until a poll starts at it.
+    await writeFile(first, budgetJson('gemini-defer-first', 'gd-first', 8 * megabyte), 'utf8');
+    await writeFile(middle, budgetJsonl('gemini-defer-middle', 'gd-middle', megabyte), 'utf8');
+    await writeFile(last, budgetJson('gemini-defer-last', 'gd-last', 8 * megabyte), 'utf8');
+
+    const keys = new Set<string | undefined>();
+    for (let poll = 0; poll < 3; poll++) {
+      for (const event of eventsOfType(await adapter.collect(), 'metric.usage')) keys.add(event.payload.usageKey);
+      // The early files keep changing like a busy session, so every poll spends the
+      // budget on them again unless the cursor resumes at the deferred file.
+      await writeFile(first, budgetJson('gemini-defer-first', `gd-first-${poll}`, 8 * megabyte - 64 * (poll + 1)), 'utf8');
+      await appendFile(middle, budgetJsonlLine(`gd-middle-${poll}`, megabyte), 'utf8');
+    }
+
+    expect(keys.has(usageKeyFor('gemini', 'gemini-defer-last', 'gd-last'))).toBe(true);
+  });
+
+  it('bounds each discovery pass and reaches projects beyond the first 200 raw rows', async () => {
+    const home = await makeHome('gemini-discovery-budget');
+    const projectsRoot = join(home, '.gemini', 'tmp');
+    const PROJECTS = 205;
+    for (let index = 0; index < PROJECTS; index++) {
+      const chats = join(projectsRoot, `hash-${String(index).padStart(3, '0')}`, 'chats');
+      await mkdir(chats, { recursive: true });
+      await writeFile(join(chats, 'session-wide-0001.json'), smallSession(`gemini-wide-${index}`, `gw-${index}`), 'utf8');
+    }
+
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    const list = vi.spyOn(PathGuard.prototype, 'listDirectory');
+    const openCursor = PathGuard.prototype.openDirectoryCursor;
+    let rootAllowance = 0;
+    const scan = vi.spyOn(PathGuard.prototype, 'openDirectoryCursor').mockImplementation(async function (
+      this: PathGuard, directory: string, cap: number,
+    ) {
+      const cursor = await openCursor.call(this, directory, cap);
+      if (directory !== projectsRoot) return cursor;
+      return { ...cursor, read: (limit) => {
+        rootAllowance += limit;
+        return cursor.read(limit);
+      } };
+    });
+    try {
+      await adapter.connect(options);
+      // One pass reaches only part of a wide projects directory (200 root entries + 500 each).
+      expect(adapter.getDiagnostics().files).toBeLessThan(PROJECTS);
+
+      const keys = new Set<string>();
+      for (let pass = 0; pass < 8; pass++) {
+        list.mockClear();
+        rootAllowance = 0;
+        for (const event of eventsOfType(await adapter.collect(), 'metric.usage')) {
+          const { usageKey } = event.payload;
+          if (usageKey) keys.add(usageKey);
+        }
+        const chatAllowance = list.mock.calls.reduce((sum, [, cap]) => sum + (cap ?? 0), 0);
+        expect(rootAllowance).toBeLessThanOrEqual(200);
+        expect(chatAllowance + rootAllowance).toBeLessThanOrEqual(16_384);
+      }
+      expect(adapter.getDiagnostics().files).toBe(PROJECTS);
+      expect(keys.size).toBe(PROJECTS);
+    } finally {
+      list.mockRestore();
+      scan.mockRestore();
+      await adapter.disconnect();
+    }
+  }, 120_000);
+
+  it('does not recount a rewritten legacy session after the shared usage cache turns over', async () => {
+    const home = await makeHome('gemini-usage-eviction');
+    const legacy = await copyFixture(
+      home, join('.gemini', 'tmp', 'hash-alpha', 'chats', 'session-legacy-0001.json'), LEGACY_FIXTURE,
+    );
+    const chats = join(home, '.gemini', 'tmp', 'hash-evict', 'chats');
+    const jsonl = join(chats, 'session-evict-0002.jsonl');
+    await ensureFile(jsonl);
+
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0, chunkBytes: 8 * 1024 * 1024 });
+    await adapter.connect(options);
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(2);
+
+    // More usage ids than the shared id caches hold, so every earlier id is evicted.
+    const lines: string[] = [];
+    for (let index = 0; index < 20_001; index++) {
+      lines.push(JSON.stringify({
+        id: `evict-${index}`,
+        timestamp: '2026-11-28T09:31:00.000Z',
+        type: 'gemini',
+        content: 'Synthetic flood answer.',
+        tokens: { input: 1, output: 1, cached: 0, thoughts: 0, tool: 0, total: 2 },
+      }));
+    }
+    await writeFile(jsonl, `${lines.join('\n')}\n`, 'utf8');
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(20_001);
+    const { countedUsage } = adapter as unknown as { countedUsage: ReadonlyMap<string, ReadonlySet<string>> };
+    expect(countedUsage.size).toBe(1);
+    expect(countedUsage.has(jsonl)).toBe(false);
+
+    // Rewriting the legacy file must not recount the two messages counted first.
+    await writeFile(legacy, `${await readFile(legacy, 'utf8')}\n`, 'utf8');
+    const rewritten = await adapter.collect();
+    expect(eventsOfType(rewritten, 'metric.usage')).toHaveLength(0);
+    expect(await adapter.getUsage(LEGACY_RUNTIME)).toMatchObject({ inputTokens: 14, outputTokens: 11 });
+  }, 60_000);
+
+  it('re-baselines a retired JSON file even after more paths retire than can be active', async () => {
+    const home = await makeHome('gemini-retired-ledger');
+    const first = chatsPath(home, '.gemini', 'hash-reopen', 'session-first.json');
+    const second = chatsPath(home, '.gemini', 'hash-reopen', 'session-second.json');
+    const original = smallSession('gemini-reopen', 'original');
+    await ensureFile(first);
+    await writeFile(first, original);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0, maxTailers: 1 });
+    await adapter.connect(options);
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(1);
+
+    await unlink(first);
+    await adapter.collect();
+    await writeFile(second, smallSession('gemini-other', 'other'));
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(1);
+    await unlink(second);
+    await adapter.collect();
+    (adapter as unknown as { seenEvents: { clear(): void } }).seenEvents.clear();
+
+    await writeFile(first, original);
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(0);
+    const document = JSON.parse(original);
+    document.messages.push({ ...document.messages[0], id: 'new' });
+    await writeFile(first, JSON.stringify(document));
+    const usage = eventsOfType(await adapter.collect(), 'metric.usage');
+    expect(usage.map((event) => event.payload.usageKey)).toEqual([usageKeyFor('gemini', 'gemini-reopen', 'new')]);
+  });
+
+  it('bounds the usage ledger for repeatedly rewritten JSON sessions', async () => {
+    const home = await makeHome('gemini-json-usage-cap');
+    const file = chatsPath(home, '.gemini', 'hash-usage-cap', 'session-cap.json');
+    await ensureFile(file);
+    const document = JSON.parse(smallSession('gemini-capped', 'initial'));
+    const template = document.messages[0];
+    document.messages = Array.from({ length: 10_000 }, (_, index) => ({ ...template, id: `usage-${index}` }));
+    await writeFile(file, JSON.stringify(document));
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(10_000);
+
+    document.messages = [{ ...template, id: 'overflow' }, template];
+    await writeFile(file, JSON.stringify(document));
+    const capped = await adapter.collect();
+    expect(eventsOfType(capped, 'metric.usage')).toHaveLength(0);
+    expect(eventsOfType(capped, 'adapter.health').map((event) => event.payload.reason)).toContain('tracking_capped');
+    const { countedUsage } = adapter as unknown as { countedUsage: ReadonlyMap<string, ReadonlySet<string>> };
+    expect(countedUsage.get(file)?.size).toBe(10_000);
+
+    await writeFile(file, JSON.stringify({ ...document, messages: [{ ...template, id: 'usage-0' }] }));
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(0);
+    expect(adapter.getHealth()).toMatchObject({ status: 'degraded', reason: 'tracking_capped' });
+  }, 60_000);
+
+  it.each([
+    ['.gemini', createGeminiAdapter],
+    ['.qwen', createQwenAdapter],
+  ] as const)('emits root_denied once per denial for %s', async (directory, createAdapter) => {
+    const home = await makeHome('transcript-root-recovery');
+    const root = join(home, directory, 'tmp');
+    await mkdir(root, { recursive: true });
+    const adapter = createAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const statPath = PathGuard.prototype.statPath;
+    let denied = true;
+    const stat = vi.spyOn(PathGuard.prototype, 'statPath').mockImplementation(function (this: PathGuard, path) {
+      if (path === root && denied) return Promise.reject(new PathDeniedError(path, 'denied in test'));
+      return statPath.call(this, path);
+    });
+    const rootDenials = async () => eventsOfType(await adapter.collect(), 'adapter.health')
+      .filter((event) => event.payload.reason === 'root_denied');
+
+    try {
+      await adapter.connect(options);
+      expect(adapter.getHealth()).toMatchObject({ status: 'degraded', reason: 'root_denied' });
+      const first = await rootDenials();
+      expect(first).toHaveLength(1);
+      expect(await rootDenials()).toHaveLength(0);
+      expect(adapter.getDiagnostics().readFailures).toBe(1);
+
+      denied = false;
+      expect(await rootDenials()).toHaveLength(0);
+      expect(adapter.getHealth().reason).not.toBe('root_denied');
+      denied = true;
+      const second = await rootDenials();
+      expect(second).toHaveLength(1);
+      expect(second[0]?.eventId).not.toBe(first[0]?.eventId);
+      expect(await rootDenials()).toHaveLength(0);
+      expect(adapter.getDiagnostics().readFailures).toBe(2);
+    } finally {
+      stat.mockRestore();
+      await adapter.disconnect();
+    }
+  });
+
+  it('skips a denied transcript root with a fixed root_denied reason and no path', async () => {
+    const home = await makeHome('gemini-root-link');
+    const outside = await makeHome('gemini-root-link-target');
+    const outsideChats = join(outside, 'hash-denied', 'chats');
+    await mkdir(outsideChats, { recursive: true });
+    await writeFile(join(outsideChats, 'session-denied-0001.json'), JSON.stringify({
+      sessionId: 'gemini-denied-1',
+      startTime: '2026-11-28T09:10:00.000Z',
+      messages: [{
+        id: 'denied-1',
+        timestamp: '2026-11-28T09:10:05.000Z',
+        type: 'gemini',
+        content: 'Synthetic denied root answer.',
+        tokens: { input: 1, output: 1, cached: 0, thoughts: 0, tool: 0, total: 2 },
+      }],
+    }), 'utf8');
+    const rootLink = join(home, '.gemini', 'tmp');
+    await mkdir(join(home, '.gemini'), { recursive: true });
+
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    try {
+      await symlink(outside, rootLink, process.platform === 'win32' ? 'junction' : 'dir');
+      await adapter.connect(options);
+      const events = await adapter.collect();
+
+      expect(eventsOfType(events, 'metric.usage')).toHaveLength(0);
+      await expect(adapter.listSessions()).resolves.toHaveLength(0);
+      const health = eventsOfType(events, 'adapter.health');
+      expect(health.some((event) => event.payload.reason === 'root_denied')).toBe(true);
+      for (const event of health) {
+        expect(event.payload.reason === 'root_denied' || event.payload.reason?.startsWith('No readable ')).toBe(true);
+        expect(JSON.stringify(event)).not.toContain('hash-denied');
+      }
+      expect(adapter.getHealth()).toMatchObject({ status: 'degraded', reason: 'root_denied' });
+    } finally {
+      await removeLink(rootLink);
+    }
+  });
+
+  it('stays healthy when a recovered root still has tracked files', async () => {
+    const home = await makeHome('gemini-root-recovery-files');
+    const file = chatsPath(home, '.gemini', 'hash-root-recovery', 'session-recovered.json');
+    await ensureFile(file);
+    await writeFile(file, smallSession('gemini-recovered', 'recovered-1'), 'utf8');
+    const root = join(home, '.gemini', 'tmp');
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    const statPath = PathGuard.prototype.statPath;
+    let denied = false;
+    const stat = vi.spyOn(PathGuard.prototype, 'statPath').mockImplementation(function (this: PathGuard, path) {
+      if (path === root && denied) return Promise.reject(new PathDeniedError(path, 'denied in test'));
+      return statPath.call(this, path);
+    });
+    try {
+      await adapter.connect(options);
+      expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(1);
+      expect(adapter.getDiagnostics().files).toBe(1);
+
+      denied = true;
+      const deniedEvents = await adapter.collect();
+      expect(eventsOfType(deniedEvents, 'adapter.health').some((event) => event.payload.reason === 'root_denied'))
+        .toBe(true);
+      expect(adapter.getHealth()).toMatchObject({ status: 'degraded', reason: 'root_denied' });
+
+      // The root comes back while the tracked file is still there: recovery must not
+      // claim that nothing was readable.
+      denied = false;
+      const recovered = await adapter.collect();
+      expect(adapter.getHealth()).toMatchObject({ status: 'healthy' });
+      expect(eventsOfType(recovered, 'adapter.health').map((event) => event.payload.reason))
+        .not.toContain('root_denied');
+    } finally {
+      stat.mockRestore();
+      await adapter.disconnect();
+    }
+  });
+
+  it('prunes retired file identities after a full pass and lifts tracking_capped', async () => {
+    const home = await makeHome('gemini-identity-prune');
+    const file = chatsPath(home, '.gemini', 'hash-prune', 'session-prune.json');
+    await ensureFile(file);
+    await writeFile(file, smallSession('gemini-prune', 'prune-1'), 'utf8');
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    const internals = adapter as unknown as {
+      trackedFileIds: Set<string>;
+      trackingCapped: boolean;
+      trackingCappedPending: boolean;
+      noteTrackingCapped(): void;
+    };
+    for (let index = 0; index < 16_384; index++) internals.trackedFileIds.add(`retired-${index}`);
+    internals.noteTrackingCapped();
+
+    const events = await adapter.collect();
+    // Only the live session file keeps an identity, so the cap no longer applies.
+    expect(internals.trackedFileIds.size).toBe(1);
+    expect(internals.trackingCapped).toBe(false);
+    expect(eventsOfType(events, 'adapter.health').some((event) => event.payload.reason === 'tracking_capped'))
+      .toBe(false);
+  });
+
+  it('emits tracking_capped once instead of on every poll', async () => {
+    const home = await makeHome('gemini-tracking-once');
+    const file = chatsPath(home, '.gemini', 'hash-tracking', 'session-tracking.json');
+    await ensureFile(file);
+    await writeFile(file, smallSession('gemini-tracking', 'tracking-1'), 'utf8');
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    const internals = adapter as unknown as {
+      countedUsageSize: number;
+      noteTrackingCapped(): void;
+    };
+    // A full usage ledger keeps the cap true, so the reason cannot lift this poll.
+    internals.countedUsageSize = 65_536;
+    internals.noteTrackingCapped();
+
+    const first = await adapter.collect();
+    expect(eventsOfType(first, 'adapter.health').filter((event) => event.payload.reason === 'tracking_capped'))
+      .toHaveLength(1);
+    const second = await adapter.collect();
+    expect(eventsOfType(second, 'adapter.health').some((event) => event.payload.reason === 'tracking_capped'))
+      .toBe(false);
+    expect(adapter.getHealth()).toMatchObject({ status: 'degraded', reason: 'tracking_capped' });
+  });
+
+  it('keeps distinct health identities for different reasons at the same failure count', async () => {
+    const home = await makeHome('gemini-health-identities');
+    const file = chatsPath(home, '.gemini', 'hash-health', 'session-health-1.json');
+    await ensureFile(file);
+    await writeFile(file, smallSession('gemini-health', 'health-1'), 'utf8');
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createGeminiAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(1);
+
+    const read = vi.spyOn(PathGuard.prototype, 'openReadOnly').mockRejectedValueOnce(new Error('synthetic read failure'));
+    try {
+      const document = JSON.parse(await readFile(file, 'utf8')) as { messages: Array<Record<string, unknown>> };
+      const firstMessage = document.messages[0] ?? {};
+      document.messages.push({ ...firstMessage, id: 'health-2', timestamp: '2026-11-28T09:31:02.000Z' });
+      await writeFile(file, JSON.stringify(document), 'utf8');
+      const failed = await adapter.collect();
+      expect(eventsOfType(failed, 'adapter.health').map((event) => event.payload.reason))
+        .toContain('A Gemini CLI session log could not be read');
+    } finally {
+      read.mockRestore();
+    }
+
+    // No file left and the same failure count: the "nothing readable" reason is a
+    // different reason, so it still gets its own event identity.
+    await unlink(file);
+    await adapter.collect();
+    const empty = await adapter.collect();
+    expect(eventsOfType(empty, 'adapter.health').map((event) => event.payload.reason))
+      .toContain('No readable Gemini CLI session logs found');
   });
 });

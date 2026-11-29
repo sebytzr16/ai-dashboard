@@ -476,6 +476,82 @@ describe('CopilotAdapter', () => {
     expect(eventsOfType(await seeded.collect(), 'metric.usage')).toHaveLength(0);
   });
 
+  it('never treats a resume time as the session start for shutdown usage', async () => {
+    const home = await makeHome('copilot-resume-boundary');
+    const file = await emptySessionFile(home, SESSION_ID);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCopilotAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    // Original start before the boundary but resumed after it: the lifetime
+    // totals still include pre-boundary usage, so they must not be admitted.
+    await appendFile(file, jsonLine({
+      type: 'session.resume',
+      data: { sessionId: SESSION_ID, resumeTime: '2026-11-28T10:05:00.000Z' },
+      id: 'evt-resume-1',
+      timestamp: '2026-11-28T10:05:00.000Z',
+      parentId: null,
+    }) + jsonLine({
+      type: 'session.shutdown',
+      data: {
+        sessionId: SESSION_ID,
+        sessionStartTime: '2026-11-28T08:30:00.000Z',
+        resumeTime: '2026-11-28T10:05:00.000Z',
+        modelMetrics: { 'model-a': { usage: { inputTokens: 100, outputTokens: 40 } } },
+      },
+      id: 'evt-shutdown-resumed',
+      timestamp: '2026-11-28T10:06:00.000Z',
+      parentId: null,
+    }), 'utf8');
+
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(0);
+    expect(await adapter.getUsage(RUNTIME_ID)).toBeNull();
+    // The reported start stays the original one; the resume time is never it.
+    expect((await adapter.listSessions())[0]?.startedAt).toBe('2026-11-28T08:30:00.000Z');
+
+    // A session known only through a resume time has no original start at all.
+    const resumeOnlyHome = await makeHome('copilot-resume-only');
+    const resumeOnlyFile = await emptySessionFile(resumeOnlyHome, SESSION_ID_2);
+    const resumeOnly = createCopilotAdapter({ homeDir: resumeOnlyHome, discoveryIntervalMs: 0 });
+    await resumeOnly.connect(makeConnection({ startedAt: BOUNDARY }).options);
+    await appendFile(resumeOnlyFile, jsonLine({
+      type: 'session.shutdown',
+      data: {
+        sessionId: SESSION_ID_2,
+        resumeTime: '2026-11-28T10:05:00.000Z',
+        modelMetrics: { 'model-a': { usage: { inputTokens: 100, outputTokens: 40 } } },
+      },
+      id: 'evt-shutdown-resume-only',
+      timestamp: '2026-11-28T10:06:00.000Z',
+      parentId: null,
+    }), 'utf8');
+    expect(eventsOfType(await resumeOnly.collect(), 'metric.usage')).toHaveLength(0);
+    expect(await resumeOnly.getUsage(RUNTIME_ID_2)).toBeNull();
+  });
+
+  it('skips a deny-guarded session-state root and reports a path-free root_denied reason', async () => {
+    const parent = await makeHome('copilot-root-denied');
+    // A denylisted segment makes the guard reject the root itself.
+    const home = join(parent, 'secrets', 'home');
+    await mkdir(join(home, '.copilot', 'session-state', SESSION_ID), { recursive: true });
+    const file = join(home, '.copilot', 'session-state', SESSION_ID, 'events.jsonl');
+    await writeFile(file, jsonLine(usageLine('evt-denied-1', 9, 4, '2026-11-28T10:00:00.000Z')), 'utf8');
+
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCopilotAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    expect(adapter.getHealth()).toMatchObject({ status: 'degraded', reason: 'root_denied' });
+
+    const events = await adapter.collect();
+    expect(eventsOfType(events, 'metric.usage')).toHaveLength(0);
+    expect(eventsOfType(events, 'adapter.health').map((event) => event.payload.reason)).toContain('root_denied');
+    // The refused path never reaches an event or a diagnostic.
+    const serialized = JSON.stringify(events) + JSON.stringify(adapter.getDiagnostics());
+    expect(serialized).not.toContain('secrets');
+    expect(serialized).not.toContain(home);
+    expect(adapter.getHealth().reason).toBe('root_denied');
+  });
+
   it('hashes session ids and directory names in every published id', async () => {
     const home = await makeHome('copilot-ids');
     const file = await emptySessionFile(home, SESSION_ID_3);
@@ -577,6 +653,22 @@ describe('CopilotAdapter', () => {
       reasoningTokens: null,
     });
   });
+
+  it('pages the session-state root so directories past one listing page are reached', async () => {
+    const home = await makeHome('copilot-root-paging');
+    const sessions = 502;
+    for (let index = 0; index < sessions; index++) {
+      await emptySessionFile(home, `paging-session-${String(index).padStart(4, '0')}`);
+    }
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCopilotAdapter({ homeDir: home, discoveryIntervalMs: 0, maxTailers: 600 });
+    await adapter.connect(options);
+    // One pass reaches only one page of the root, so later directories wait for the cursor.
+    expect(adapter.getDiagnostics().tailers).toBeLessThan(sessions);
+
+    for (let pass = 0; pass < 4 && adapter.getDiagnostics().tailers < sessions; pass++) await adapter.collect();
+    expect(adapter.getDiagnostics().tailers).toBe(sessions);
+  }, 120_000);
 });
 
 describe('isLinkedDirectory', () => {

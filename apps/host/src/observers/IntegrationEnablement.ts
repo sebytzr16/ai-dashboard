@@ -14,6 +14,16 @@ export const DEMO_INTEGRATIONS: ReadonlyMap<Id, Id> = new Map([
 ]);
 
 /**
+ * Integrations whose adapters stay stopped until the user explicitly enables
+ * them. Newly registered transcript adapters must not read anything on a fresh
+ * install; the long-standing default integrations keep their enabled-unless-
+ * disabled behaviour.
+ */
+export const OPT_IN_INTEGRATIONS: readonly Id[] = [
+  'gemini', 'qwen', 'copilot', 'lmstudio', 'cline', 'roo', 'kilo',
+];
+
+/**
  * Whether a registered adapter serves an integration label. Discovery reports the
  * Claude integration as `claude` while its passive adapter registers as
  * `claude-code`, so a dashed adapter suffix is treated as an alias of the label.
@@ -52,10 +62,24 @@ export class IntegrationEnablement {
     return false;
   }
 
+  /**
+   * Whether an adapter may start for the active WorkSession. Adapters serving an
+   * opt-in integration start only after an explicit enable of that integration;
+   * every other adapter keeps the default enabled-unless-disabled behaviour.
+   */
+  isEnabledForAdapter(adapterId: Id): boolean {
+    if (this.isDisabledForAdapter(adapterId)) return false;
+    const optInLabels = OPT_IN_INTEGRATIONS.filter((integrationId) => adapterServesIntegration(adapterId, integrationId));
+    if (optInLabels.length === 0) return true;
+    return optInLabels.some((integrationId) => this.states.get(integrationId)?.enabled === true);
+  }
+
   /** True while the integration label (or an adapter that serves it) is enabled. */
   acceptsIntegration(integrationId: Id): boolean {
     const label = DEMO_INTEGRATIONS.get(integrationId) ?? integrationId;
-    return !this.isDisabled(label) && !this.isDisabledForAdapter(label);
+    if (this.isDisabled(label) || this.isDisabledForAdapter(label)) return false;
+    // Defense in depth: opt-in integrations are accepted only after an explicit enable.
+    return this.isEnabledForAdapter(label);
   }
 
   acceptsEvent(event: AdapterEvent): boolean {
