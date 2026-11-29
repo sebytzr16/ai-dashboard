@@ -406,7 +406,7 @@ export function Timeline() {
         <div className="tl-center">
           <Panel
             title="Events"
-            subtitle={`${filtered ? 'Filtered' : 'All activity'} · ${split.visible.length} shown`}
+            subtitle={`${filtered ? 'Filtered' : 'All activity'} · ${split.visible.length} event${split.visible.length === 1 ? '' : 's'}`}
             className="tl-list-panel"
             actions={canLoadOlder ? (
               <button type="button" className="btn btn-quiet xs" onClick={() => setPageSize((size) => size + PAGE_SIZE)}>

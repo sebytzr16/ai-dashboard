@@ -222,6 +222,30 @@ describe('Timeline event rows and details', () => {
     expect(alertHtml).toContain('Context nearly full');
   });
 
+  it('renders the title and detail on one compact row line after a separator', () => {
+    const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), null, NOW);
+    const git = rows.find((row) => row.event.type === 'git.changed');
+    expect(git).toBeDefined();
+    if (!git) return;
+
+    const html = renderToStaticMarkup(
+      <EventRow row={git} selected={false} privacyMode={false} onSelect={() => undefined} />,
+    );
+    // Exactly one row line holds both the bold title and the muted detail.
+    const lineStart = html.indexOf('class="tl-text"');
+    const lineEnd = html.indexOf('class="tl-aside"', lineStart);
+    expect(lineStart).toBeGreaterThan(-1);
+    expect(lineEnd).toBeGreaterThan(lineStart);
+    const rowLine = html.slice(lineStart, lineEnd);
+    expect(rowLine).toContain('<span class="tl-title">Git change</span>');
+    expect(rowLine).toContain('<span class="tl-sep" aria-hidden="true"> · </span>');
+    expect(rowLine).toContain('<span class="tl-row-detail">12 files, +642 / −38</span>');
+    expect(html.match(/class="tl-text"/g) ?? []).toHaveLength(1);
+    expect(html).not.toContain('tl-meta-line');
+    expect(html).toContain('class="tl-state" data-dot="cyan"');
+    expect(html).toContain('Activity');
+  });
+
   it('renders the selected event details with metadata and relative age', () => {
     const events = sampleEvents();
     const alert = events.find((event) => event.type === 'alert.raised');
