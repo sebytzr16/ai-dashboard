@@ -1,5 +1,5 @@
 import type {
-  ApiError, ConnectIntegrationResponse, CurrentWorkSessionResponse, EndWorkSessionRequest,
+  ApiError, ConnectIntegrationRequest, ConnectIntegrationResponse, CurrentWorkSessionResponse, EndWorkSessionRequest,
   EndWorkSessionResponse, IntegrationsResponse, PairBeginResponse, PairDevicesResponse,
   PairRevokeResponse, SettingsResponse, UpdateSettingsRequest,
 } from '@aidash/contracts';
@@ -36,11 +36,8 @@ export function loadIntegrations(): Promise<IntegrationsResponse> {
 }
 
 export function connectIntegration(integrationId: string, enabled: boolean): Promise<ConnectIntegrationResponse> {
-  return postJson<ConnectIntegrationResponse>('/api/v1/integrations/connect', {
-    integrationId,
-    approved: true,
-    enabled,
-  });
+  const body: ConnectIntegrationRequest = { integrationId, approved: true, enabled };
+  return postJson<ConnectIntegrationResponse>('/api/v1/integrations/connect', body);
 }
 
 export function beginPairing(label?: string): Promise<PairBeginResponse> {

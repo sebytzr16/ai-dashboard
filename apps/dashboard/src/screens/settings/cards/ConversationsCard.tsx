@@ -1,16 +1,8 @@
 import { Panel, Tag, MeasuredValue } from '../../../components/ui';
 import type { DashboardSettings } from '@aidash/contracts';
+import { autoDeleteOptions, maxStorageOptions } from '../logic';
 import { useSettingsSave } from '../useSettingsSave';
 import { FieldRow, SavingStatus, SettingsError } from '../ui';
-
-const AUTO_DELETE_OPTIONS: readonly { value: string; label: string }[] = [
-  { value: 'session', label: 'When the WorkSession ends' },
-  { value: '1', label: 'After 1 hour' },
-  { value: '24', label: 'After 24 hours' },
-  { value: '168', label: 'After 7 days' },
-];
-
-const MAX_STORAGE_OPTIONS = [16, 64, 256, 1024] as const;
 
 export interface ConversationsCardProps {
   settings: DashboardSettings;
@@ -20,6 +12,8 @@ export interface ConversationsCardProps {
 export function ConversationsCard({ settings, onSaved }: ConversationsCardProps) {
   const { savingKey, error, save } = useSettingsSave(settings, onSaved);
   const autoDelete = settings.autoDeleteHours === null ? 'session' : String(settings.autoDeleteHours);
+  const autoDeleteChoices = autoDeleteOptions(settings.autoDeleteHours);
+  const storageChoices = maxStorageOptions(settings.maxContentMB);
 
   return (
     <Panel title="Temporary Conversations" subtitle="Bounded, session-scoped conversation storage">
@@ -51,7 +45,7 @@ export function ConversationsCard({ settings, onSaved }: ConversationsCardProps)
               void save('autoDeleteHours', { autoDeleteHours: value === 'session' ? null : Number(value) });
             }}
           >
-            {AUTO_DELETE_OPTIONS.map(({ value, label }) => (
+            {autoDeleteChoices.map(({ value, label }) => (
               <option key={value} value={value}>{label}</option>
             ))}
           </select>
@@ -65,8 +59,8 @@ export function ConversationsCard({ settings, onSaved }: ConversationsCardProps)
             disabled={savingKey !== null}
             onChange={(event) => { void save('maxContentMB', { maxContentMB: Number(event.target.value) }); }}
           >
-            {MAX_STORAGE_OPTIONS.map((size) => (
-              <option key={size} value={String(size)}>{size >= 1024 ? `${size / 1024} GB` : `${size} MB`}</option>
+            {storageChoices.map(({ value, label }) => (
+              <option key={value} value={value}>{label}</option>
             ))}
           </select>
         </FieldRow>

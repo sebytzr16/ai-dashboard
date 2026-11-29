@@ -1,11 +1,11 @@
-import { Loader2, QrCode, WifiOff } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { QrCode, WifiOff } from 'lucide-react';
+import { useEffect, useReducer, useState } from 'react';
 import type { DashboardSettings, PairedDeviceSummary } from '@aidash/contracts';
 import { ConfirmDialog, Panel, StatusChip, Tag, formatRelativeAge } from '../../../components/ui';
 import { beginPairing, loadPairedDevices, revokePairedDevice } from '../api';
 import {
-  CONNECTION_NOTICE, confirmRevoke, deviceCountLabel, errorText, formatCountdown, formatTimestamp,
-  isHostDevice, remainingSeconds, renderPairingQr,
+  CONNECTION_NOTICE, IDLE_REVOKE_FLOW, confirmRevoke, deviceCountLabel, errorText, formatCountdown,
+  formatTimestamp, isHostDevice, reduceRevokeFlow, remainingSeconds, renderPairingQr, requestRevoke,
 } from '../logic';
 import { useNow } from '../useNow';
 import { useSettingsSave } from '../useSettingsSave';
@@ -24,6 +24,28 @@ interface PairingInvite {
   qrSvg: string;
 }
 
+export interface PairedDeviceRowProps {
+  device: PairedDeviceSummary;
+  /** Opens the confirmation dialog; it must never revoke directly. */
+  onRevoke: (device: PairedDeviceSummary) => void;
+}
+
+export function PairedDeviceRow({ device, onRevoke }: PairedDeviceRowProps) {
+  return (
+    <li className="pairing-device">
+      <span className="pairing-device-text">
+        <span className="bold truncate">{device.name || 'Paired device'}</span>
+        <span className="xs muted">
+          {`Paired ${formatTimestamp(device.createdAt)} · Last seen ${device.lastSeen ? `${formatRelativeAge(device.lastSeen)} ago` : 'never'}`}
+        </span>
+      </span>
+      <button type="button" className="btn btn-quiet" onClick={() => onRevoke(device)}>
+        Revoke
+      </button>
+    </li>
+  );
+}
+
 export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
   const { savingKey, error, save } = useSettingsSave(settings, onSaved);
   const host = isHostDevice(hostname);
@@ -34,10 +56,7 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
-  const [revokeTarget, setRevokeTarget] = useState<PairedDeviceSummary | null>(null);
-  const [revoking, setRevoking] = useState(false);
-  const [revokeError, setRevokeError] = useState<string | null>(null);
-  const [revokeNotice, setRevokeNotice] = useState<string | null>(null);
+  const [revoke, dispatchRevoke] = useReducer(reduceRevokeFlow, IDLE_REVOKE_FLOW);
   const now = useNow(invite ? 1000 : null);
 
   useEffect(() => {
@@ -89,21 +108,17 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
   }
 
   async function handleRevoke(): Promise<void> {
-    if (!revokeTarget || revoking) return;
-    const target = revokeTarget;
-    setRevoking(true);
-    setRevokeError(null);
+    const target = revoke.target;
+    if (!target || revoke.revoking) return;
+    dispatchRevoke({ type: 'confirm' });
     try {
       await confirmRevoke(target, async (deviceId) => {
         await revokePairedDevice(deviceId);
       });
-      setRevokeTarget(null);
-      setRevokeNotice(`${target.name || 'The device'} was revoked.`);
+      dispatchRevoke({ type: 'success', device: target });
       setDevicesTick((tick) => tick + 1);
     } catch (caught) {
-      setRevokeError(errorText(caught, 'The device could not be revoked.'));
-    } finally {
-      setRevoking(false);
+      dispatchRevoke({ type: 'failure', message: errorText(caught, 'The device could not be revoked.') });
     }
   }
 
@@ -117,7 +132,7 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
       subtitle="Tablet and devices on your local network"
       badge={(
         <span className="settings-status-inline">
-          <StatusChip status={settings.lanEnabled ? 'active' : 'idle'} label={settings.lanEnabled ? 'Connected' : 'Loopback only'} />
+          <StatusChip status={settings.lanEnabled ? 'active' : 'idle'} label={settings.lanEnabled ? 'LAN enabled' : 'Loopback only'} />
           <span className="xs muted">{deviceCountLabel(deviceCount)}</span>
         </span>
       )}
@@ -231,29 +246,15 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
             ) : (
               <ul className="pairing-device-list" aria-label="Paired devices">
                 {devices.map((device) => (
-                  <li className="pairing-device" key={device.deviceId}>
-                    <span className="pairing-device-text">
-                      <span className="bold truncate">{device.name || 'Paired device'}</span>
-                      <span className="xs muted">
-                        {`Paired ${formatTimestamp(device.createdAt)} · Last seen ${device.lastSeen ? `${formatRelativeAge(device.lastSeen)} ago` : 'never'}`}
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-quiet"
-                      onClick={() => {
-                        setRevokeNotice(null);
-                        setRevokeError(null);
-                        setRevokeTarget(device);
-                      }}
-                    >
-                      Revoke
-                    </button>
-                  </li>
+                  <PairedDeviceRow
+                    key={device.deviceId}
+                    device={device}
+                    onRevoke={(target) => requestRevoke(dispatchRevoke, target)}
+                  />
                 ))}
               </ul>
             )}
-            {revokeNotice ? <p className="xs" role="status">{revokeNotice}</p> : null}
+            {revoke.notice ? <p className="xs" role="status">{revoke.notice}</p> : null}
           </div>
         ) : null}
 
@@ -261,21 +262,19 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
       </div>
 
       <ConfirmDialog
-        open={revokeTarget !== null}
+        open={revoke.target !== null}
         title="Revoke this device?"
         confirmLabel="Revoke device"
         destructive
-        busy={revoking}
-        error={revokeError}
+        busy={revoke.revoking}
+        error={revoke.error}
         onConfirm={() => void handleRevoke()}
         onClose={() => {
-          if (revoking) return;
-          setRevokeTarget(null);
-          setRevokeError(null);
+          dispatchRevoke({ type: 'close' });
         }}
       >
-        {revokeTarget
-          ? `${revokeTarget.name || 'This device'} loses access immediately and must pair again with a new code. Its already-received plaintext stays in that browser until it is closed.`
+        {revoke.target
+          ? `${revoke.target.name || 'This device'} loses access immediately and must pair again with a new code. Its already-received plaintext stays in that browser until it is closed.`
           : null}
       </ConfirmDialog>
     </Panel>

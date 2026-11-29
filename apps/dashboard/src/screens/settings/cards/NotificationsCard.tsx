@@ -51,6 +51,7 @@ export function NotificationsCard({ settings, onSaved }: NotificationsCardProps)
               label={label}
               {...(help === undefined ? {} : { help })}
               checked={settings.notifications[key]}
+              disabled={savingKey !== null}
               busy={savingKey === `notifications.${key}`}
               onChange={(next) => { void save(`notifications.${key}`, notificationPatch(settings, key, next)); }}
             />
@@ -68,7 +69,7 @@ export function NotificationsCard({ settings, onSaved }: NotificationsCardProps)
               step={1}
               inputMode="numeric"
               value={contextDraft}
-              disabled={savingKey === 'contextWarnPct'}
+              disabled={savingKey !== null}
               onChange={(event) => setContextDraft(event.target.value)}
               onBlur={commitContextWarn}
               onKeyDown={(event) => {

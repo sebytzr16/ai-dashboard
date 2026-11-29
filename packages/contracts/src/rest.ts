@@ -29,7 +29,14 @@ export interface IntegrationsResponse {
   health: Readonly<Record<Id, AdapterHealthPayload>>;
   discovery: IntegrationDiscoveryState;
 }
-export interface ConnectIntegrationRequest { integrationId: Id; label?: string; approved: true; setupReference?: string }
+export interface ConnectIntegrationRequest {
+  integrationId: Id;
+  label?: string;
+  approved: true;
+  /** False disables an integration without starting an adapter. Defaults to true. */
+  enabled?: boolean;
+  setupReference?: string;
+}
 export interface ConnectIntegrationResponse { connection: Connection }
 export interface ProjectsResponse { projects: readonly Project[] }
 export interface CurrentWorkSessionResponse { workSession: WorkSession | null }
