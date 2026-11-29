@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CAPABILITY_KEYS } from '@aidash/contracts';
 import type {
-  Alert, DashboardSnapshot, MetricSample, ServerMessage, WorkSession,
+  AdapterCapabilities, Alert, Connection, DashboardSnapshot, MetricSample, ServerMessage, ToolIntegration, WorkSession,
 } from '@aidash/contracts';
 import type { WebSocket } from 'ws';
 import { EventBus } from '../../src/events/EventBus.js';
@@ -268,6 +269,71 @@ describe('enablement-filtered realtime hub', () => {
         expect(batch.samples.map((sample) => sample.agentId)).toEqual(['agent-open']);
       }
       expect(messages.some((message) => message.type === 'alert')).toBe(false);
+    } finally {
+      hub.close();
+    }
+  });
+
+  it('filters queued snapshot connections and integrations for a disabled tool', async () => {
+    vi.useFakeTimers();
+    const enablement = new IntegrationEnablement();
+    await enablement.record('claude', true, null);
+    await enablement.record('opencode', true, null);
+    const capabilities = Object.fromEntries(
+      CAPABILITY_KEYS.map((key) => [key, false]),
+    ) as AdapterCapabilities;
+    const connection = (integrationId: string, label: string): Connection => ({
+      id: `conn:${integrationId}`,
+      integrationId,
+      label,
+      health: { status: 'healthy', lastEventAt: null },
+    });
+    const tool = (id: string, name: string): ToolIntegration => ({
+      id, name, supportedVersions: [], detectedVersion: null, capabilities,
+    });
+    const snapshot: DashboardSnapshot = {
+      schemaVersion: 1,
+      mode: 'live',
+      asOf: new Date().toISOString(),
+      throughHostSequence: 0,
+      workSession: WORK_SESSION,
+      integrations: [tool('claude', 'Claude'), tool('opencode', 'OpenCode')],
+      connections: [connection('claude', 'Claude'), connection('opencode', 'OpenCode')],
+      projects: [],
+      runtimeSessions: [],
+      agents: [],
+      groups: [],
+      panels: [],
+      tasks: [],
+      worktrees: [],
+      alerts: [],
+      notes: [],
+      rollups: [],
+      samples: [],
+      recentEvents: [],
+    };
+    const hub = new RealtimeHub(new EventStore(), () => snapshot, () => false);
+    try {
+      const socket = new TestSocket();
+      hub.attach(socket as unknown as WebSocket, { role: 'device', transport: 'lan-http', deviceId: 'tablet' });
+      socket.bufferedAmount = 2 * 1024 * 1024;
+      socket.emit('message', JSON.stringify({ type: 'hello', workSessionId: WORK_SESSION.id, lastHostSequence: null }), false);
+
+      await enablement.record('claude', false, null);
+      hub.filterQueuedEvents(
+        enablement.acceptsEvent.bind(enablement), undefined, undefined, undefined,
+        (integrationId) => enablement.acceptsIntegration(integrationId),
+      );
+      socket.bufferedAmount = 0;
+      vi.advanceTimersByTime(300);
+
+      const messages = socket.send.mock.calls.map(([data]) => JSON.parse(data) as ServerMessage);
+      const sent = messages.find((message) => message.type === 'snapshot');
+      expect(sent?.type).toBe('snapshot');
+      if (sent?.type === 'snapshot') {
+        expect(sent.snapshot.connections.map((entry) => entry.integrationId)).toEqual(['opencode']);
+        expect(sent.snapshot.integrations.map((entry) => entry.id)).toEqual(['opencode']);
+      }
     } finally {
       hub.close();
     }

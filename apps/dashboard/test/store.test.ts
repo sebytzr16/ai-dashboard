@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { CAPABILITY_KEYS } from '@aidash/contracts';
 import type {
   AgentGroup, AgentInstance, DashboardSnapshot, Measured, MetricRollup, MetricSample, NormalizedEvent, Quality,
+  ToolIntegration,
 } from '@aidash/contracts';
 import { useDashboard } from '../src/store';
 import { maskAgentName, maskPath, maskProjectName, maskWorktreeLabel, PRIVACY_PLACEHOLDER } from '../src/store/privacy';
@@ -85,6 +87,48 @@ function agentEvent(sequence: number, name = 'Claude'): NormalizedEvent<'agent.s
       name,
     },
     hostSequence: sequence,
+  };
+}
+
+function toolIntegration(id: string, name: string): ToolIntegration {
+  return {
+    id,
+    name,
+    supportedVersions: [],
+    detectedVersion: null,
+    capabilities: Object.fromEntries(CAPABILITY_KEYS.map((key) => [key, false])) as ToolIntegration['capabilities'],
+  };
+}
+
+function healthEvent(
+  sequence: number,
+  status: 'healthy' | 'degraded',
+  connectionId = 'connection:1',
+  integrationId = 'claude',
+): NormalizedEvent<'adapter.health'> {
+  const observedTimestamp = new Date(Date.UTC(2026, 10, 28, 10, 0, sequence)).toISOString();
+  return {
+    eventId: `event:${sequence}`,
+    schemaVersion: 1,
+    type: 'adapter.health',
+    source: {
+      integrationId,
+      sourceVersion: '1',
+      connectionId,
+      sourceSessionId: null,
+      method: 'hook',
+    },
+    observedTimestamp,
+    severity: 'info',
+    quality: 'exact',
+    containsSensitiveContent: false,
+    workSessionId: 'ws1',
+    hostSequence: sequence,
+    payload: {
+      status,
+      lastEventAt: observedTimestamp,
+      ...(status === 'degraded' ? { reason: 'source stalled' } : {}),
+    },
   };
 }
 
@@ -217,6 +261,38 @@ describe('dashboard state', () => {
     expect(snapshot?.agents[0]?.status).toBe('active');
     expect(snapshot?.agents[0]?.name).toBe('Renamed');
     expect(snapshot?.agents[1]).toBe(untouched);
+  });
+
+  it('adds a connection for tool traffic that arrives after the snapshot was taken', () => {
+    const store = useDashboard.getState();
+    store.applySnapshot(makeSnapshot({ integrations: [toolIntegration('claude', 'Claude Code')] }));
+
+    const traffic = agentEvent(11, 'Renamed');
+    store.applyEventBatch([{
+      ...traffic,
+      source: { ...traffic.source, integrationId: 'claude', connectionId: 'connection:1' },
+    }], { workSessionId: 'ws1', lastHostSequence: 11 });
+
+    let connections = useDashboard.getState().snapshot?.connections ?? [];
+    expect(connections).toEqual([{
+      id: 'connection:1',
+      integrationId: 'claude',
+      label: 'Claude Code',
+      health: { status: 'healthy', lastEventAt: traffic.observedTimestamp },
+    }]);
+
+    // Later traffic clears a health report that arrived after the snapshot.
+    store.applyEventBatch([healthEvent(12, 'degraded')], { workSessionId: 'ws1', lastHostSequence: 12 });
+    connections = useDashboard.getState().snapshot?.connections ?? [];
+    expect(connections[0]?.health).toMatchObject({ status: 'degraded', reason: 'source stalled' });
+
+    const burst = Array.from({ length: 70 }, (_, index) =>
+      healthEvent(13 + index, 'healthy', `conn:${index}`));
+    store.applyEventBatch(burst, { workSessionId: 'ws1', lastHostSequence: 82 });
+    connections = useDashboard.getState().snapshot?.connections ?? [];
+    expect(connections).toHaveLength(64);
+    expect(connections[0]?.id).toBe('conn:6');
+    expect(connections.at(-1)?.id).toBe('conn:69');
   });
 
   it('reset clears snapshot, events, series and the project filter', () => {

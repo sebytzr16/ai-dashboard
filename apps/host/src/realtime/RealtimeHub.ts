@@ -120,10 +120,12 @@ export class RealtimeHub {
     keepAgent?: (agentId: Id) => boolean,
     keepSample?: (sample: MetricSample) => boolean,
     keepAlert?: (alert: Alert) => boolean,
+    keepIntegration?: (integrationId: Id) => boolean,
   ): void {
     const acceptsAgent = keepAgent ?? this.acceptsAgent ?? (() => true);
     const acceptsSample = keepSample ?? this.acceptsSample ?? (() => true);
     const acceptsAlert = keepAlert ?? this.acceptsAlert ?? (() => true);
+    const acceptsIntegration = keepIntegration ?? (() => true);
     for (const peer of this.peers.values()) {
       peer.queue = peer.queue.flatMap((message): ServerMessage[] => {
         if (message.type === 'event.batch') {
@@ -148,6 +150,8 @@ export class RealtimeHub {
             snapshot: {
               ...snapshot,
               agents,
+              connections: snapshot.connections.filter((connection) => acceptsIntegration(connection.integrationId)),
+              integrations: snapshot.integrations.filter((integration) => acceptsIntegration(integration.id)),
               groups: snapshot.groups
                 .map((group) => ({ ...group, agentIds: group.agentIds.filter((id) => visible.has(id)) }))
                 .filter((group) => group.agentIds.length > 0),

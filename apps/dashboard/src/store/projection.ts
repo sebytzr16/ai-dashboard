@@ -1,11 +1,12 @@
 import type {
-  AgentInstance, Alert, DashboardSnapshot, Measured, NormalizedEvent, Task, Worktree,
+  AdapterHealthPayload, AgentInstance, Alert, Connection, DashboardSnapshot, Measured, NormalizedEvent, Task, Worktree,
 } from '@aidash/contracts';
 
 const MAX_AGENTS = 256;
 const MAX_TASKS = 512;
 const MAX_ALERTS = 256;
 const MAX_EVENTS = 256;
+const MAX_CONNECTIONS = 64;
 
 /** Client-side projection: fold streamed events into the snapshot without a host round trip. */
 export function applyEventsToSnapshot(
@@ -18,16 +19,46 @@ export function applyEventsToSnapshot(
   let tasks: Task[] | undefined;
   let alerts: Alert[] | undefined;
   let worktrees: Worktree[] | undefined;
+  let connections: Connection[] | undefined;
   let throughHostSequence = snapshot.throughHostSequence;
 
   const agentList = (): AgentInstance[] => (agents ??= [...snapshot.agents]);
   const taskList = (): Task[] => (tasks ??= [...snapshot.tasks]);
   const alertList = (): Alert[] => (alerts ??= [...snapshot.alerts]);
   const worktreeList = (): Worktree[] => (worktrees ??= [...snapshot.worktrees]);
+  const connectionList = (): Connection[] => (connections ??= [...snapshot.connections]);
 
   for (const event of events) {
     if (event.workSessionId !== sessionId || event.hostSequence <= snapshot.throughHostSequence) continue;
     throughHostSequence = Math.max(throughHostSequence, event.hostSequence);
+
+    // A client connected before a tool's first event has no connection for it in the
+    // snapshot, and the host does not re-push one. Health events and tool-owned traffic
+    // both identify the connection, so fold it in instead of leaving the card blank.
+    if (event.type === 'adapter.health' || event.agentId !== undefined || event.runtimeSessionId !== undefined) {
+      const { integrationId, connectionId } = event.source;
+      if (integrationId && connectionId) {
+        const list = connectionList();
+        const index = list.findIndex((connection) => connection.id === connectionId);
+        const existing = index >= 0 ? list[index] : undefined;
+        const integration = snapshot.integrations.find((candidate) =>
+          candidate.id === (existing?.integrationId ?? integrationId));
+        const health: AdapterHealthPayload = event.type === 'adapter.health'
+          ? event.payload
+          : { status: 'healthy', lastEventAt: event.observedTimestamp };
+        const projectId = existing?.projectId;
+        const next: Connection = {
+          id: connectionId,
+          integrationId: existing?.integrationId ?? integration?.id ?? integrationId,
+          label: existing?.label ?? integration?.name ?? integrationId,
+          health,
+          ...(projectId === undefined ? {} : { projectId }),
+        };
+        if (index >= 0) list.splice(index, 1);
+        list.push(next);
+        if (list.length > MAX_CONNECTIONS) list.splice(0, list.length - MAX_CONNECTIONS);
+      }
+    }
 
     switch (event.type) {
       case 'agent.started':
@@ -162,6 +193,7 @@ export function applyEventsToSnapshot(
     ...(tasks === undefined ? {} : { tasks }),
     ...(alerts === undefined ? {} : { alerts }),
     ...(worktrees === undefined ? {} : { worktrees }),
+    ...(connections === undefined ? {} : { connections }),
     recentEvents,
     throughHostSequence,
   };

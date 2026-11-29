@@ -110,10 +110,15 @@ export function registerIntegrationRoutes(
     return enablement.isDisabled(integrationId);
   }
 
+  /** Demo connections are synthetic telemetry, never a user connection until the tool is enabled. */
+  function countsAsConnection(connection: Connection): boolean {
+    return !connection.id.startsWith('mock:') || enablement.get(connection.integrationId)?.enabled === true;
+  }
+
   function snapshotConnection(integrationId: Id, view: DashboardSnapshot): Connection | null {
     for (let index = view.connections.length - 1; index >= 0; index -= 1) {
       const connection = view.connections[index];
-      if (connection?.integrationId === integrationId) return connection;
+      if (connection?.integrationId === integrationId && countsAsConnection(connection)) return connection;
     }
     return null;
   }
@@ -154,7 +159,7 @@ export function registerIntegrationRoutes(
   function visibleConnections(view: DashboardSnapshot, integrations: readonly ToolIntegration[]): Connection[] {
     const connections = new Map<Id, Connection>();
     for (const connection of view.connections) {
-      if (!isDisabled(connection.integrationId)) connections.set(connection.id, connection);
+      if (!isDisabled(connection.integrationId) && countsAsConnection(connection)) connections.set(connection.id, connection);
     }
     const ids = new Set([...integrations.map((tool) => tool.id), ...enablement.entries().map(([id]) => id)]);
     for (const integrationId of ids) {

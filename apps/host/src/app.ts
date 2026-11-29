@@ -4,17 +4,17 @@ import fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { STREAM_PATH } from '@aidash/contracts';
+import { CAPABILITY_KEYS, STREAM_PATH } from '@aidash/contracts';
 import type {
-  AdapterEvent, AdapterHealthPayload, Alert, Connection, DashboardSettings, Id, IntegrationDetectionView,
-  MetricSample, StartWorkSessionRequest, ToolIntegration,
+  AdapterCapabilities, AdapterEvent, AdapterHealthPayload, Alert, Connection, DashboardSettings, Id,
+  IntegrationDetectionView, MetricSample, StartWorkSessionRequest, ToolIntegration,
 } from '@aidash/contracts';
 import { AuthService, requireAuth } from './auth/AuthService.js';
 import { DEFAULT_PORT, resolveLanAddress, resolveMode } from './app/config.js';
 import type { AppConfig } from './app/config.js';
 import { createHostListeners } from './app/listen.js';
 import { AdapterRegistry, registerBuiltInAdapters } from './adapters/registry.js';
-import { DEMO_INTEGRATIONS, IntegrationEnablement, adapterServesIntegration } from './observers/IntegrationEnablement.js';
+import { DEMO_INTEGRATIONS, IntegrationEnablement, adapterServesIntegration, integrationLabelFor } from './observers/IntegrationEnablement.js';
 import { IntegrationSupervisor } from './observers/IntegrationSupervisor.js';
 import { DISCOVERY_INTEGRATION_NAMES, DiscoveryService } from './discovery/DiscoveryService.js';
 import { GitWatcher } from './git/GitWatcher.js';
@@ -23,6 +23,7 @@ import { SettingsService } from './settings/SettingsService.js';
 import { EventBus } from './events/EventBus.js';
 import { EventStore } from './events/EventStore.js';
 import { Projection } from './state/Projection.js';
+import type { IntegrationDescription } from './state/Projection.js';
 import { WorkSessionManager } from './privacy/WorkSessionManager.js';
 import { ContentStore } from './privacy/ContentStore.js';
 import { MetricAggregator } from './metrics/MetricAggregator.js';
@@ -46,6 +47,9 @@ const ALERT_SWEEP_MS = 15_000;
 const GIT_SYNC_MS = 5_000;
 /** Routes that must work before a device is paired. */
 const PUBLIC_API_PATHS = new Set(['/api/v1/health', '/api/v1/pair/complete']);
+const NO_CAPABILITIES: AdapterCapabilities = Object.freeze(
+  Object.fromEntries(CAPABILITY_KEYS.map((key) => [key, false])) as AdapterCapabilities,
+);
 
 export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance & { listenHost(): Promise<string> }> {
   const mode = config.mode ?? resolveMode();
@@ -82,7 +86,12 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     integrationEnablement.acceptsIntegration(integrationId);
   const acceptsIntegrationEvent = (event: AdapterEvent) => acceptsIntegrationSource(event.source.integrationId);
   const store = new EventStore(undefined, acceptsIntegrationEvent);
-  const projection = new Projection(config.stalenessMs, acceptsIntegrationSource);
+  let describeProjectionIntegration: (integrationId: Id) => IntegrationDescription | null = () => null;
+  const projection = new Projection(
+    config.stalenessMs,
+    acceptsIntegrationSource,
+    (integrationId) => describeProjectionIntegration(integrationId),
+  );
   projection.setMode(mode);
   const sessions = new WorkSessionManager();
   const metrics = new MetricAggregator(undefined, undefined, acceptsIntegrationSource);
@@ -126,11 +135,13 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   const integrationGenerations = new Map<string, number>();
   const unsubscribeEnablement = integrationEnablement.onChange((integrationId, enabled) => {
     integrationGenerations.set(integrationId, (integrationGenerations.get(integrationId) ?? 0) + 1);
+    // A re-enabled tool must not inherit the connection health recorded before it was off.
+    projection.forgetConnections((sourceId) => (integrationLabelFor(sourceId, mode) ?? sourceId) === integrationId);
     if (!enabled) {
       bus.discardPending(acceptsIntegrationEvent);
       bus.forgetUsage(acceptsIntegrationSource);
       metrics.rebaseline((sourceIntegrationId) => !acceptsIntegrationSource(sourceIntegrationId));
-      hub?.filterQueuedEvents(acceptsIntegrationEvent, acceptsAgent, acceptsSample, acceptsAlert);
+      hub?.filterQueuedEvents(acceptsIntegrationEvent, acceptsAgent, acceptsSample, acceptsAlert, acceptsIntegrationSource);
       // Demo alerts of a disabled tool must resolve too, not stay active forever.
       publishResolvedHealth(alerts.resolveAdapterHealth((_id, source) => !acceptsIntegrationSource(source)));
     }
@@ -397,6 +408,21 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
         : null,
     setEnabled: (integrationId: string, enabled: boolean, label?: string) =>
       integrationConnection(integrationId, label, enabled && sessions.current()?.status === 'active'),
+  };
+  // Snapshots describe integrations the same way the integrations route does; observed
+  // adapter ids and demo ids resolve to the catalog id so fixture connections match.
+  describeProjectionIntegration = (integrationId) => {
+    const catalogId = integrationLabelFor(integrationId, mode);
+    // An observed id that resolves to no catalog integration is not a known tool;
+    // the projection skips it rather than publishing a fabricated zero-capability entry.
+    if (catalogId === null) return null;
+    const described = integrationDeps.describeIntegration(catalogId);
+    return {
+      id: catalogId,
+      name: DISCOVERY_INTEGRATION_NAMES[catalogId] ?? catalogId,
+      supportedVersions: described?.supportedVersions ?? [],
+      capabilities: described?.capabilities ?? NO_CAPABILITIES,
+    };
   };
 
   try {

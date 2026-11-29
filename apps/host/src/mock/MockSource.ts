@@ -247,7 +247,7 @@ export class MockSource implements Adapter {
     return [...this.agents.values()].map((agent) => ({
       id: agent.runtimeSessionId,
       workSessionId: options.workSessionId,
-      connectionId: options.connectionId,
+      connectionId: this.connectionIdFor(options.connectionId, agent.spec.tool),
       sourceSessionId: agent.spec.key,
       agentIds: [agent.id],
       projectId: agent.projectId,
@@ -442,6 +442,11 @@ export class MockSource implements Adapter {
     return `demo:${this.scenario}:${kind}:${key}`;
   }
 
+  /** Each simulated tool is its own synthetic connection, never one shared pipe. */
+  private connectionIdFor(connectionId: string, tool: DemoToolId): string {
+    return `${connectionId}:${tool}`;
+  }
+
   private agentState(key: string): AgentState {
     const agent = this.agents.get(key);
     if (!agent) throw new Error(`Unknown demo agent ${key}`);
@@ -551,7 +556,7 @@ export class MockSource implements Adapter {
       source: {
         integrationId: `demo-${tool}`,
         sourceVersion: '1',
-        connectionId: options.connectionId,
+        connectionId: this.connectionIdFor(options.connectionId, tool),
         sourceSessionId: agent?.spec.key ?? null,
         method: 'synthetic',
       },

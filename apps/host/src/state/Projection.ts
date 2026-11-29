@@ -1,8 +1,9 @@
 import { SCHEMA_VERSION } from '@aidash/contracts';
 import type {
-  AgentGroup, AgentInstance, AgentPayload, Alert, DashboardSnapshot, EventPayloads, EventSource, Id,
-  Measured, MetricRollup, MetricSample, MetricScope, NormalizedEvent, Note, Project, Provenance, Quality,
-  Task, TaskReview, Timestamp, UsagePayload, WorkSession, Worktree,
+  AdapterCapabilities, AdapterHealthPayload, AgentGroup, AgentInstance, AgentPayload, Alert, Connection,
+  DashboardSnapshot, EventPayloads, EventSource, Id, Measured, MetricRollup, MetricSample, MetricScope,
+  NormalizedEvent, Note, Project, Provenance, Quality, Task, TaskReview, Timestamp, ToolIntegration, UsagePayload,
+  WorkSession, Worktree,
 } from '@aidash/contracts';
 import { orderTimeline } from './Timeline.js';
 
@@ -15,6 +16,28 @@ const MAX_ALERTS = 128;
 const MAX_NOTES = 256;
 const MAX_SAMPLES = 512;
 const MAX_USAGE_KEYS = 16;
+const MAX_CONNECTIONS = 64;
+
+/** What the host knows about an integration beyond the ids observed on events. */
+export interface IntegrationDescription {
+  /** Catalog id the observed integration id resolves to (for example `claude`). */
+  id: Id;
+  name: string;
+  supportedVersions: readonly string[];
+  capabilities: AdapterCapabilities;
+}
+
+interface TrackedConnection {
+  integrationId: Id;
+  health: AdapterHealthPayload;
+  sourceVersion: string | null;
+}
+
+/** The trailing, human-readable part of a connection id (for example `adapter:claude-code`). */
+function connectionSuffix(connectionId: Id): string {
+  const separator = connectionId.lastIndexOf(':');
+  return separator >= 0 && separator < connectionId.length - 1 ? connectionId.slice(separator + 1) : connectionId;
+}
 
 interface Tokens {
   input: number | null;
@@ -251,6 +274,8 @@ export class Projection {
   private readonly notes: Note[] = [];
   /** Integration label observed for each projected agent or runtime session id. */
   private readonly agentIntegrations = new Map<Id, Id>();
+  /** Connection metadata observed on events, bounded to MAX_CONNECTIONS. */
+  private readonly connections = new Map<Id, TrackedConnection>();
   private throughHostSequence = 0;
   private workSessionId: string | null = null;
   private mode: 'demo' | 'live' = 'demo';
@@ -258,6 +283,7 @@ export class Projection {
   constructor(
     private readonly stalenessMs = DEFAULT_STALENESS_MS,
     private readonly isIntegrationEnabled: (integrationId: Id) => boolean = () => true,
+    private readonly describeIntegration: (integrationId: Id) => IntegrationDescription | null = () => null,
   ) {}
 
   setMode(mode: 'demo' | 'live'): void {
@@ -268,6 +294,7 @@ export class Projection {
     if (event.workSessionId !== this.workSessionId || event.hostSequence <= this.throughHostSequence) return;
     this.throughHostSequence = event.hostSequence;
 
+    this.touchConnection(event);
     if (event.agentId) this.touchAgent(event);
     if (event.projectId && !this.projects.has(event.projectId)) {
       this.projects.set(event.projectId, {
@@ -329,7 +356,18 @@ export class Projection {
     this.alerts.clear();
     this.notes.length = 0;
     this.agentIntegrations.clear();
+    this.connections.clear();
     this.workSessionId = workSessionId;
+  }
+
+  /**
+   * Drops remembered connections whose integration changed enablement, so a tool that
+   * is disabled and enabled again starts from fresh health instead of the old report.
+   */
+  forgetConnections(matches: (integrationId: Id) => boolean): void {
+    for (const [id, tracked] of [...this.connections]) {
+      if (matches(tracked.integrationId)) this.connections.delete(id);
+    }
   }
 
   applyAlert(alert: Alert, integrationId = this.alerts.get(alert.id)?.integrationId): void {
@@ -435,14 +473,15 @@ export class Projection {
     const worktrees = closing ? [] : [...this.worktrees.values()];
     const projects = closing ? [] : [...this.projects.values()];
     const alerts = closing ? [] : [...this.alerts.values()].map(({ alert }) => alert).filter((alert) => this.acceptsAlert(alert));
+    const integrationViews = closing ? { connections: [], integrations: [] } : this.buildIntegrationViews();
     return {
       schemaVersion: SCHEMA_VERSION,
       mode: this.mode,
       asOf: new Date(nowMs).toISOString(),
       throughHostSequence: this.throughHostSequence,
       workSession,
-      integrations: [],
-      connections: [],
+      integrations: integrationViews.integrations,
+      connections: integrationViews.connections,
       projects,
       runtimeSessions: [],
       agents,
@@ -459,6 +498,71 @@ export class Projection {
       samples: mergedSamples,
       recentEvents: closing ? [] : orderTimeline(recentEvents),
     };
+  }
+
+  private touchConnection(event: NormalizedEvent): void {
+    // Health is reported per connection; any other event only identifies a tool
+    // connection when it belongs to an agent or runtime session. Host-owned streams
+    // such as local Git or hardware samplers are not tool integrations.
+    if (event.type !== 'adapter.health' && event.agentId === undefined && event.runtimeSessionId === undefined) return;
+    const integrationId = event.source.integrationId;
+    const connectionId = event.source.connectionId;
+    if (!integrationId || !connectionId) return;
+    const previous = this.connections.get(connectionId);
+    // Adapter health events are authoritative. Any other traffic proves the connection
+    // is delivering again, so a failure reported earlier must not stick forever.
+    const health: AdapterHealthPayload = event.type === 'adapter.health'
+      ? event.payload as AdapterHealthPayload
+      : { status: 'healthy', lastEventAt: event.observedTimestamp };
+    this.connections.delete(connectionId);
+    this.connections.set(connectionId, {
+      integrationId,
+      health,
+      sourceVersion: event.source.sourceVersion ?? previous?.sourceVersion ?? null,
+    });
+    while (this.connections.size > MAX_CONNECTIONS) {
+      const oldest = this.connections.keys().next().value;
+      if (oldest === undefined) break;
+      this.connections.delete(oldest);
+    }
+  }
+
+  private buildIntegrationViews(): { connections: Connection[]; integrations: ToolIntegration[] } {
+    const visible = [...this.connections.entries()]
+      .flatMap(([id, tracked]): { id: Id; tracked: TrackedConnection; described: IntegrationDescription }[] => {
+        if (!this.isIntegrationEnabled(tracked.integrationId)) return [];
+        const described = this.describeIntegration(tracked.integrationId);
+        // An id the host cannot resolve to a catalog integration would only publish a
+        // fabricated zero-capability entry; omit it until an adapter describes it.
+        if (described === null) return [];
+        return [{ id, tracked, described }];
+      });
+    const perIntegration = new Map<Id, number>();
+    for (const entry of visible) {
+      perIntegration.set(entry.described.id, (perIntegration.get(entry.described.id) ?? 0) + 1);
+    }
+    const integrations = new Map<Id, ToolIntegration>();
+    const connections: Connection[] = [];
+    for (const { id, tracked, described } of visible) {
+      const integrationId = described.id;
+      const name = described.name;
+      const shared = (perIntegration.get(integrationId) ?? 0) > 1;
+      connections.push({
+        id,
+        integrationId,
+        label: shared ? `${name} · ${connectionSuffix(id)}` : name,
+        health: tracked.health,
+      });
+      const previous = integrations.get(integrationId);
+      integrations.set(integrationId, {
+        id: integrationId,
+        name,
+        supportedVersions: described.supportedVersions,
+        detectedVersion: tracked.sourceVersion ?? previous?.detectedVersion ?? null,
+        capabilities: described.capabilities,
+      });
+    }
+    return { connections, integrations: [...integrations.values()] };
   }
 
   private touchAgent(event: NormalizedEvent): void {

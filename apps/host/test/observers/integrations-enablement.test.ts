@@ -218,6 +218,45 @@ describe('authoritative integration enablement', () => {
     await app.close();
   });
 
+  it('hides a demo mock connection until its tool is enabled', async () => {
+    const app = fastify({ logger: false });
+    const enablement = new IntegrationEnablement('demo');
+    const mockConnection: Connection = {
+      id: 'mock:demo:claude',
+      integrationId: 'claude',
+      label: 'Claude Code (demo)',
+      health: { status: 'healthy', lastEventAt: '2026-11-28T09:00:00.000Z' },
+    };
+    registerIntegrationRoutes(app, () => snapshotWith([mockConnection]), {
+      enablement,
+      detect: async () => [{ integrationId: 'claude', found: true, lastSeen: null }],
+      setEnabled: (integrationId, _enabled, label): Connection => ({
+        id: 'mock:demo:claude',
+        integrationId,
+        label: label ?? 'Claude Code (demo)',
+        health: { status: 'healthy', lastEventAt: null },
+      }),
+    });
+    try {
+      const before = await app.inject({ method: 'GET', url: '/api/v1/integrations' });
+      expect(before.json().connections).toEqual([]);
+
+      const enabled = await app.inject({
+        method: 'POST',
+        url: '/api/v1/integrations/connect',
+        payload: { integrationId: 'claude', approved: true, enabled: true },
+      });
+      expect(enabled.statusCode).toBe(200);
+
+      const after = await app.inject({ method: 'GET', url: '/api/v1/integrations' });
+      expect(after.json().connections).toEqual([
+        expect.objectContaining({ id: 'mock:demo:claude', integrationId: 'claude' }),
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('keeps other snapshot connections and can re-enable the disabled integration', async () => {
     const app = buildApp([opencodeConnection, codexConnection]);
     await app.inject({

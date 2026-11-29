@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type {
-  AgentGroup, AgentInstance, DashboardSnapshot, NormalizedEvent, Project, Task, Worktree,
+  AgentGroup, AgentInstance, Connection, DashboardSnapshot, NormalizedEvent, Project, Task, ToolIntegration, Worktree,
 } from '@aidash/contracts';
 import { AgentContext } from '../../src/screens/agent/AgentsSidebar';
 import { ChatTab } from '../../src/screens/agent/ChatTab';
@@ -133,6 +133,19 @@ describe('Agent drilldown', () => {
     };
     expect(contextPercentSeries(series, 'a1')).toEqual([{ t: 1000, v: 50 }, { t: 3000, v: 5 }]);
   });
+
+  it('renders the tool integration name, version, connection and health', () => {
+    holder.state = {
+      snapshot: snapshot({ connections: [CONNECTION], integrations: [INTEGRATION] }),
+      events: [],
+      privacyMode: false,
+    };
+    const html = renderToStaticMarkup(<ToolIntegrationCard agent={AGENT} />);
+    expect(html).toContain('Claude Code');
+    expect(html).toContain('2.1.0');
+    expect(html).toContain('degraded');
+    expect(html).toContain('Adapter note: source stalled');
+  });
 });
 
 describe('agent log rows', () => {
@@ -168,6 +181,14 @@ const WORKTREE = {
   insertions: { value: 10, quality: 'exact' },
   deletions: { value: 2, quality: 'exact' },
 } as unknown as Worktree;
+const CONNECTION = {
+  id: 'c1', integrationId: 'claude', label: 'Claude Code',
+  health: { status: 'degraded', lastEventAt: '2026-11-28T10:05:00.000Z', reason: 'source stalled' },
+} as unknown as Connection;
+const INTEGRATION = {
+  id: 'claude', name: 'Claude Code', supportedVersions: ['1'], detectedVersion: '2.1.0',
+  capabilities: { messageContents: true, toolCalls: true, fileChanges: false },
+} as unknown as ToolIntegration;
 
 function snapshot(overrides: Partial<Record<string, unknown>> = {}): DashboardSnapshot {
   return {
