@@ -5,7 +5,7 @@ import type {
 } from '@aidash/contracts';
 import type { FastifyInstance, onRequestHookHandler } from 'fastify';
 import { requireLoopback } from '../../auth/request.js';
-import { DISCOVERY_INTEGRATION_NAMES, DiscoveryService } from '../../discovery/DiscoveryService.js';
+import { DISCOVERY_INTEGRATION_NAMES, DiscoveryService, isDetectOnly } from '../../discovery/DiscoveryService.js';
 import { IntegrationEnablement } from '../../observers/IntegrationEnablement.js';
 
 export interface IntegrationRouteDeps {
@@ -169,11 +169,18 @@ export function registerIntegrationRoutes(
     const detection = await detectEntries();
     const view = snapshot();
     const catalog = new Map(view.integrations.map((tool) => [tool.id, tool]));
+    const foundIds = new Set(detection.entries.filter((entry) => entry.found).map((entry) => entry.integrationId));
     for (const [id, name] of Object.entries(DISCOVERY_INTEGRATION_NAMES)) {
       if (catalog.has(id)) continue;
+      const detectOnly = isDetectOnly(id);
+      // Detected-only tools are listed only when discovery actually found them,
+      // and they never advertise adapter capabilities.
+      if (detectOnly && !foundIds.has(id)) continue;
+      const described = detectOnly ? null : (deps.describeIntegration?.(id) ?? null);
       catalog.set(id, {
         id, name, detectedVersion: null,
-        ...(deps.describeIntegration?.(id) ?? { supportedVersions: [], capabilities: NO_CAPABILITIES }),
+        supportedVersions: described?.supportedVersions ?? [],
+        capabilities: described?.capabilities ?? NO_CAPABILITIES,
       });
     }
     const integrations = [...catalog.values()];
@@ -192,6 +199,10 @@ export function registerIntegrationRoutes(
   app.post('/api/v1/integrations/connect', { onRequest: deps.localOnly ?? requireLoopback }, async (request, reply) => {
     const parsed = parseConnectRequest(request.body);
     if (!parsed) return reply.code(400).send({ code: 'invalid_request', message: 'Integration request is invalid' });
+
+    if (isDetectOnly(parsed.integrationId)) {
+      return reply.code(409).send({ error: 'This tool is detected, but live telemetry is not supported yet.' });
+    }
 
     if (!parsed.enabled) {
       const view = snapshot();

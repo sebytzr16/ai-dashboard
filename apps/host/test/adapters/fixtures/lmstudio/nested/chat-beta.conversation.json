@@ -1,0 +1,46 @@
+{
+  "name": "Synthetic beta chat",
+  "pinned": false,
+  "createdAt": 1794201000000,
+  "preset": "synthetic",
+  "tokenCount": 900,
+  "userLastMessagedAt": 1794201100000,
+  "assistantLastMessagedAt": 1794201200000,
+  "systemPrompt": "Synthetic system prompt beta",
+  "messages": [
+    {
+      "currentlySelected": 0,
+      "versions": [
+        { "type": "singleStep", "role": "user", "content": "Synthetic beta prompt" }
+      ]
+    },
+    {
+      "currentlySelected": 0,
+      "versions": [
+        {
+          "type": "multiStep",
+          "role": "assistant",
+          "steps": [
+            {
+              "type": "contentBlock",
+              "stepIdentifier": "step-c0",
+              "content": "Synthetic beta answer",
+              "genInfo": {
+                "identifier": "synthetic/model-d",
+                "stats": {
+                  "tokensPerSecond": 20,
+                  "timeToFirstTokenSec": 0.1,
+                  "promptTokensCount": 60,
+                  "predictedTokensCount": 20,
+                  "totalTokensCount": 80,
+                  "stopReason": "eosFound"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "lastUsedModel": { "identifier": "synthetic/model-d", "indexedModelIdentifier": "synthetic/model-d" }
+}

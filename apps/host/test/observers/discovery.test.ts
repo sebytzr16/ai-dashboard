@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DiscoveryService } from '../../src/discovery/DiscoveryService.js';
+import { TOOL_CATALOG } from '../../src/discovery/catalog.js';
 
 function fixtureHome(): string {
   return mkdtempSync(join(tmpdir(), 'aidash-discovery-'));
@@ -79,5 +80,40 @@ describe('DiscoveryService', () => {
     expect(await service.detect(new AbortController().signal)).toMatchObject({ opencode: { detected: true } });
     expect(probed).toContain(database);
     expect(probed).not.toContain(join(home, '.local', 'share', 'opencode', 'opencode.db'));
+  });
+
+  it('finds a detect-only tool and probes only catalog paths, stopping at the first hit', async () => {
+    const home = fixtureHome();
+    const appData = null;
+    const localAppData = null;
+    const env = {};
+    const platform = 'linux' as const;
+    const cursorDirectory = join(home, '.cursor');
+    const probed: string[] = [];
+    const service = new DiscoveryService({ home, appData, localAppData, env, platform }, (path) => {
+      probed.push(path);
+      return path === cursorDirectory
+        ? { exists: true, lastModifiedAt: new Date(1_700_000_000_000).toISOString() }
+        : { exists: false, lastModifiedAt: null };
+    });
+
+    const result = await service.detect(new AbortController().signal);
+    expect(result.cursor?.detected).toBe(true);
+    expect(result.cursor?.reason).toBeUndefined();
+
+    const detailed = await service.detectDetailed(new AbortController().signal);
+    expect(detailed.find((entry) => entry.integrationId === 'cursor')).toMatchObject({
+      found: true, kind: 'directory', lastSeen: '2023-11-14T22:13:20.000Z',
+    });
+
+    const allowed = new Set(
+      TOOL_CATALOG.flatMap((entry) => entry.locations({ home, appData, localAppData, env, platform })
+        .map((location) => location.path)),
+    );
+    expect(probed.length).toBeGreaterThan(0);
+    for (const path of probed) expect(allowed.has(path)).toBe(true);
+    // The first cursor hit stops probing its remaining locations.
+    expect(probed).toContain(cursorDirectory);
+    expect(probed).not.toContain(join(home, '.config', 'Cursor'));
   });
 });

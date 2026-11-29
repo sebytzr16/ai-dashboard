@@ -1,0 +1,12 @@
+[
+  {"ts": 1795860000000, "type": "say", "say": "task", "text": "Synthetic prompt text alpha"},
+  {"ts": 1795860001000, "type": "say", "say": "api_req_started", "text": "{\"request\":\"SYNTHETIC REQUEST BODY alpha\",\"tokensIn\":120,\"tokensOut\":30,\"cacheWrites\":10,\"cacheReads\":5,\"cost\":0.0042}"},
+  {"ts": 1795860001500, "type": "say", "say": "command", "text": "SYNTHETIC TOOL OUTPUT gamma"},
+  {"ts": 1795860002000, "type": "say", "say": "text", "text": "Synthetic answer part one"},
+  {"ts": 1795860002500, "type": "say", "say": "api_req_started", "text": "{\"request\":\"SYNTHETIC REQUEST BODY beta\",\"tokensIn\":50,\"tokensOut\":20,\"cacheWrites\":1,\"cacheReads\":2,\"cost\":0.001}"},
+  {"ts": 1795860003000, "type": "say", "say": "error", "text": "SYNTHETIC ERROR DETAIL alpha"},
+  {"ts": 1795860004000, "type": "ask", "ask": "completion_result", "text": "Synthetic answer part two"},
+  {"ts": 1795860005000, "type": "say", "say": "api_req_started", "partial": true, "text": "{\"tokensIn\":999,\"tokensOut\":999}"},
+  {"ts": 1795860006000, "type": "say", "say": "api_req_failed", "text": "SYNTHETIC FAILURE DETAIL beta"},
+  {"ts": "1795860007000", "type": "say", "say": "text", "text": "SYNTHETIC GARBAGE text"}
+]

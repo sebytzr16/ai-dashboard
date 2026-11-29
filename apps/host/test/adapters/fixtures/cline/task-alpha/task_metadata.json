@@ -1,0 +1,8 @@
+{
+  "files_in_context": [
+    {"path": "/synthetic/secret-file-alpha.ts"}
+  ],
+  "model_usage": [
+    {"model_id": "synthetic-model-1", "model_provider_id": "synthetic-provider", "mode": "act"}
+  ]
+}

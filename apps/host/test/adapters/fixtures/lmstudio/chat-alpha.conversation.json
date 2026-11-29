@@ -1,0 +1,97 @@
+{
+  "name": "Synthetic alpha chat",
+  "pinned": false,
+  "createdAt": 1794200000000,
+  "preset": "synthetic",
+  "tokenCount": 4200,
+  "userLastMessagedAt": 1794200100000,
+  "assistantLastMessagedAt": 1794200300000,
+  "systemPrompt": "Synthetic system prompt alpha",
+  "messages": [
+    {
+      "currentlySelected": 0,
+      "versions": [
+        { "type": "singleStep", "role": "user", "content": "Synthetic LM Studio prompt" }
+      ]
+    },
+    {
+      "currentlySelected": 1,
+      "versions": [
+        {
+          "type": "multiStep",
+          "role": "assistant",
+          "steps": [{ "type": "status", "stepIdentifier": "step-a0", "statusState": {} }]
+        },
+        {
+          "type": "multiStep",
+          "role": "assistant",
+          "steps": [
+            {
+              "type": "contentBlock",
+              "stepIdentifier": "step-a1",
+              "content": "Synthetic LM Studio answer",
+              "genInfo": {
+                "identifier": "synthetic/model-b",
+                "indexedModelIdentifier": "synthetic/model-b",
+                "stats": {
+                  "tokensPerSecond": 12.5,
+                  "timeToFirstTokenSec": 0.25,
+                  "promptTokensCount": 100,
+                  "predictedTokensCount": 40,
+                  "totalTokensCount": 140,
+                  "stopReason": "eosFound"
+                }
+              }
+            },
+            { "type": "status", "stepIdentifier": "step-a2", "statusState": {} },
+            {
+              "type": "contentBlock",
+              "stepIdentifier": "step-a3",
+              "content": "Synthetic follow-up",
+              "genInfo": {
+                "identifier": "synthetic/model-b",
+                "stats": {
+                  "tokensPerSecond": 14,
+                  "timeToFirstTokenSec": 0.3,
+                  "promptTokensCount": 150,
+                  "predictedTokensCount": 60,
+                  "totalTokensCount": 210,
+                  "stopReason": "eosFound"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "currentlySelected": 0,
+      "versions": [
+        {
+          "type": "multiStep",
+          "role": "assistant",
+          "steps": [
+            {
+              "type": "contentBlock",
+              "stepIdentifier": "step-b0",
+              "content": "Synthetic second answer",
+              "genInfo": {
+                "identifier": "synthetic/model-c",
+                "indexedModelIdentifier": "synthetic/model-c",
+                "stats": {
+                  "tokensPerSecond": 10,
+                  "timeToFirstTokenSec": 0.4,
+                  "promptTokensCount": 220,
+                  "predictedTokensCount": 30,
+                  "totalTokensCount": 250,
+                  "stopReason": "eosFound"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "lastUsedModel": { "identifier": "synthetic/model-c", "indexedModelIdentifier": "synthetic/model-c" }
+}

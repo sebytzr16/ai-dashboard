@@ -1,11 +1,18 @@
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import type { AdapterDetection, Id, Timestamp } from '@aidash/contracts';
-import { openCodeDatabaseCandidates } from '../adapters/opencode/paths.js';
-import type { OpenCodePathOptions } from '../adapters/opencode/paths.js';
+import { TOOL_CATALOG } from './catalog.js';
+import type { CatalogContext, CatalogPlatform } from './catalog.js';
 
-export type DiscoveryPathOptions = Pick<OpenCodePathOptions, 'home' | 'appData' | 'env'>;
+export { isDetectOnly } from './catalog.js';
+
+export interface DiscoveryPathOptions {
+  home?: string;
+  appData?: string | null;
+  localAppData?: string | null;
+  env?: NodeJS.ProcessEnv;
+  platform?: CatalogPlatform;
+}
 
 export interface DiscoveryProbeResult {
   exists: boolean;
@@ -23,17 +30,19 @@ export interface DiscoveryEntry {
   reason?: string;
 }
 
-export const DISCOVERY_INTEGRATION_NAMES: Readonly<Record<Id, string>> = {
-  claude: 'Claude Code',
-  codex: 'Codex',
-  opencode: 'OpenCode',
-  dsh: 'DeepSeek Harness',
-};
+export const DISCOVERY_INTEGRATION_NAMES: Readonly<Record<Id, string>> = Object.freeze(
+  Object.fromEntries(TOOL_CATALOG.map((entry) => [entry.integrationId, entry.name] as const)),
+);
 
 interface KnownLocation {
   integrationId: Id;
   path: string;
   kind: 'directory' | 'database';
+}
+
+function normalizePlatform(platform: NodeJS.Platform): CatalogPlatform {
+  if (platform === 'win32' || platform === 'darwin') return platform;
+  return 'linux';
 }
 
 function defaultProbe(path: string, kind: DiscoveryEntry['kind']): DiscoveryProbeResult {
@@ -50,13 +59,17 @@ function defaultProbe(path: string, kind: DiscoveryEntry['kind']): DiscoveryProb
 export class DiscoveryService {
   private readonly home: string;
   private readonly appData: string | null;
+  private readonly localAppData: string | null;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly platform: CatalogPlatform;
   private readonly probe: DiscoveryProbe;
 
   constructor(options: DiscoveryPathOptions = {}, probe: DiscoveryProbe = defaultProbe) {
     this.home = options.home ?? homedir();
     this.appData = options.appData === undefined ? process.env.APPDATA ?? null : options.appData;
+    this.localAppData = options.localAppData === undefined ? process.env.LOCALAPPDATA ?? null : options.localAppData;
     this.env = options.env ?? process.env;
+    this.platform = options.platform ?? normalizePlatform(process.platform);
     this.probe = probe;
   }
 
@@ -105,14 +118,20 @@ export class DiscoveryService {
     return [...entries.values()];
   }
 
+  /** Expands the catalog with the injected host facts; no other path is ever probed. */
   private knownLocations(): readonly KnownLocation[] {
-    const locations: KnownLocation[] = [
-      { integrationId: 'claude', path: join(this.home, '.claude', 'projects'), kind: 'directory' },
-      { integrationId: 'codex', path: join(this.home, '.codex', 'sessions'), kind: 'directory' },
-      { integrationId: 'dsh', path: join(this.home, '.dsh', 'sessions'), kind: 'directory' },
-    ];
-    for (const candidate of openCodeDatabaseCandidates({ home: this.home, appData: this.appData, env: this.env })) {
-      locations.push({ integrationId: 'opencode', path: candidate, kind: 'database' });
+    const context: CatalogContext = {
+      home: this.home,
+      appData: this.appData,
+      localAppData: this.localAppData,
+      env: this.env,
+      platform: this.platform,
+    };
+    const locations: KnownLocation[] = [];
+    for (const entry of TOOL_CATALOG) {
+      for (const location of entry.locations(context)) {
+        locations.push({ integrationId: entry.integrationId, path: location.path, kind: location.kind });
+      }
     }
     return locations;
   }

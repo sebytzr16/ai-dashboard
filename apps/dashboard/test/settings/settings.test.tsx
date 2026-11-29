@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { DashboardSettings, PairedDeviceSummary } from '@aidash/contracts';
+import type { DashboardSettings, IntegrationsResponse, PairedDeviceSummary, ToolIntegration } from '@aidash/contracts';
 import { ApiRequestError } from '../../src/net/api';
 import { IntegrationsCard } from '../../src/screens/settings/cards/IntegrationsCard';
 import { NotificationsCard } from '../../src/screens/settings/cards/NotificationsCard';
@@ -13,7 +13,7 @@ import {
 } from '../../src/screens/settings/logic';
 import { rebaseSettingsPatch } from '../../src/screens/settings/useSettingsSave';
 import {
-  claudeTool, degradedFixture, detectedFixture, enabledFixture, settingsFixture,
+  capabilities, claudeTool, degradedFixture, detectedFixture, enabledFixture, settingsFixture,
 } from './fixtures';
 
 const noop = (): void => undefined;
@@ -92,6 +92,36 @@ describe('integrations card', () => {
       />,
     );
     expect(html).toContain('Integration discovery is unavailable.');
+  });
+
+  it('groups detect-only tools without an enable control', () => {
+    const noCapabilities = capabilities({
+      sessions: false, messageMetadata: false, tokenTotals: false, toolCalls: false, status: false,
+    });
+    const cursorTool: ToolIntegration = {
+      id: 'cursor',
+      name: 'Cursor',
+      supportedVersions: [],
+      detectedVersion: null,
+      capabilities: noCapabilities,
+    };
+    const data: IntegrationsResponse = {
+      ...detectedFixture,
+      integrations: [claudeTool, cursorTool],
+      detected: [
+        ...detectedFixture.detected,
+        { integrationId: 'cursor', found: true, lastSeen: '2026-11-28T02:00:00.000Z' },
+      ],
+    };
+    const html = renderToStaticMarkup(
+      <IntegrationsCard data={data} fallback={[]} loading={false} error={null} onRefresh={noop} />,
+    );
+    expect(html).toContain('Live telemetry');
+    expect(html).toContain('Detected (no live telemetry yet)');
+    expect(html).toContain('Detection only');
+    expect(html).toContain('aria-label="Enable Claude Code"');
+    expect(html).not.toContain('aria-label="Enable Cursor"');
+    expect(html).toContain('Last seen');
   });
 });
 

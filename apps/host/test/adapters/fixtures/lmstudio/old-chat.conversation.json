@@ -1,0 +1,44 @@
+{
+  "name": "Synthetic old chat",
+  "pinned": false,
+  "createdAt": 1577836800000,
+  "preset": "synthetic",
+  "tokenCount": 300,
+  "userLastMessagedAt": 1577836900000,
+  "assistantLastMessagedAt": 1577837000000,
+  "systemPrompt": "Synthetic system prompt old",
+  "messages": [
+    {
+      "currentlySelected": 0,
+      "versions": [
+        { "type": "singleStep", "role": "user", "content": "Synthetic old prompt" }
+      ]
+    },
+    {
+      "currentlySelected": 0,
+      "versions": [
+        {
+          "type": "multiStep",
+          "role": "assistant",
+          "steps": [
+            {
+              "type": "contentBlock",
+              "stepIdentifier": "step-old-0",
+              "content": "Synthetic old answer",
+              "genInfo": {
+                "identifier": "synthetic/model-old",
+                "stats": {
+                  "promptTokensCount": 11,
+                  "predictedTokensCount": 7,
+                  "totalTokensCount": 18,
+                  "stopReason": "eosFound"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "lastUsedModel": { "identifier": "synthetic/model-old", "indexedModelIdentifier": "synthetic/model-old" }
+}

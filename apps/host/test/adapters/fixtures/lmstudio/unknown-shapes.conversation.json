@@ -1,0 +1,38 @@
+{
+  "name": "Synthetic unknown shapes",
+  "pinned": false,
+  "createdAt": 1794202000000,
+  "userLastMessagedAt": 1794202100000,
+  "assistantLastMessagedAt": 1794202200000,
+  "systemPrompt": "Synthetic system prompt unknown",
+  "messages": [
+    {
+      "currentlySelected": 3,
+      "versions": [
+        { "type": "singleStep", "role": "user", "content": "Synthetic skipped prompt" }
+      ]
+    },
+    { "currentlySelected": 0 },
+    { "currentlySelected": 0, "versions": ["garbage"] },
+    {
+      "currentlySelected": 0,
+      "versions": [
+        {
+          "type": "multiStep",
+          "role": "assistant",
+          "steps": [
+            { "type": "contentBlock", "stepIdentifier": "step-x0", "content": "Synthetic unmeasured answer" },
+            { "type": "debugInfoBlock", "debugInfo": "Synthetic debug noise" }
+          ]
+        }
+      ]
+    },
+    {
+      "currentlySelected": 0,
+      "versions": [
+        { "type": "singleStep", "role": "user", "content": "Synthetic surviving prompt" }
+      ]
+    }
+  ],
+  "lastUsedModel": { "identifier": "synthetic/model-x", "indexedModelIdentifier": "synthetic/model-x" }
+}

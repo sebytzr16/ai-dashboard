@@ -1,0 +1,42 @@
+{
+  "sessionId": "gemini-session-1",
+  "projectHash": "hash-alpha",
+  "startTime": "2026-11-28T10:00:00.000Z",
+  "lastUpdated": "2026-11-28T10:00:30.000Z",
+  "messages": [
+    {
+      "id": "g-user-1",
+      "timestamp": "2026-11-28T10:00:00.000Z",
+      "type": "user",
+      "content": "Synthetic Gemini prompt for fixture."
+    },
+    {
+      "id": "g-gemini-1",
+      "timestamp": "2026-11-28T10:00:05.000Z",
+      "type": "gemini",
+      "content": "Synthetic Gemini answer part one.",
+      "model": "gemini-synthetic",
+      "thoughts": [
+        { "subject": "Synthetic thought", "description": "Synthetic reasoning detail." }
+      ],
+      "tokens": { "input": 10, "output": 5, "cached": 3, "thoughts": 2, "tool": 1, "total": 21 },
+      "toolCalls": [
+        { "id": "tool-g-1", "name": "read_file", "status": "success", "timestamp": "2026-11-28T10:00:04.000Z" }
+      ]
+    },
+    {
+      "id": "g-gemini-2",
+      "timestamp": "2026-11-28T10:00:20.000Z",
+      "type": "gemini",
+      "content": "Synthetic Gemini final answer.",
+      "model": "gemini-synthetic",
+      "tokens": { "input": 4, "output": 6, "cached": 0, "thoughts": 0, "tool": 0, "total": 10 }
+    },
+    {
+      "id": "g-error-1",
+      "timestamp": "2026-11-28T10:00:30.000Z",
+      "type": "error",
+      "content": "Sensitive synthetic error detail must not leak."
+    }
+  ]
+}
