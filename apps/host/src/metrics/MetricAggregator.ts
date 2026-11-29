@@ -24,7 +24,10 @@ const SESSION_KINDS: readonly { metric: string; unit: 'tokens' | 'tokens/s'; not
 
 interface Bucket {
   second: number;
+  /** Tokens observed in this bucket; the delta series. */
   tokens: number;
+  /** Running total through this bucket; the cumulative series the workflow card reads. */
+  cumulative: number;
   source: EventSource;
   quality: Quality;
 }
@@ -43,6 +46,8 @@ interface AgentSeries {
   agentId: string;
   buckets: Bucket[];
   current: Bucket | null;
+  /** Monotonic token total across every observed delta for this agent. */
+  cumulative: number;
   baselines: Map<string, number>;
   /** Cumulative counters per usage key, used only for the estimated demo cost. */
   totals: Map<string, UsageTotals>;
@@ -107,11 +112,15 @@ export class MetricAggregator {
       // count it from the implicit zero baseline so charts are not blank until a
       // second update arrives. Later updates contribute only their advance.
       delta = previous === undefined ? total : Math.max(0, total - previous);
+      // Delete then set so an actively reported key moves to the newest position and
+      // the cap evicts the least recently used baseline instead of a live one.
+      series.baselines.delete(baselineKey);
       series.baselines.set(baselineKey, Math.max(previous ?? 0, total));
     } else if (payload.usageMode === 'delta') {
       delta = Math.max(0, total);
     } else {
       delta = previous === undefined ? 0 : Math.max(0, total - previous);
+      series.baselines.delete(baselineKey);
       series.baselines.set(baselineKey, total);
     }
     if (series.baselines.size > 16) {
@@ -119,16 +128,25 @@ export class MetricAggregator {
       if (oldest !== undefined) series.baselines.delete(oldest);
     }
     this.trackTotals(series, baselineKey, payload);
-    if (delta <= 0) return;
+    if (delta <= 0) {
+      // Idle or unchanged usage still advances the window so stale buckets expire.
+      this.prune(series, second);
+      return;
+    }
 
     const quality = event.quality;
     if (series.current && series.current.second === second) {
       series.current.tokens += delta;
+      series.current.cumulative += delta;
       if (qualityRank(quality) >= qualityRank(series.current.quality)) series.current.quality = quality;
     } else {
       this.closeBucket(series);
-      series.current = { second, tokens: delta, source: event.source, quality };
+      const cumulative = series.cumulative + delta;
+      series.current = {
+        second, tokens: delta, cumulative, source: event.source, quality,
+      };
     }
+    series.cumulative += delta;
     this.prune(series, second);
   }
 
@@ -144,11 +162,18 @@ export class MetricAggregator {
 
     // Per-agent series first so every agent in a group gets a trend, then session rollups.
     for (const series of agents) {
-      const recent = perAgent > 0 ? series.buckets.slice(-perAgent) : [];
+      const latestSecond = series.current?.second ?? series.buckets[series.buckets.length - 1]?.second;
+      if (latestSecond !== undefined) this.prune(series, latestSecond);
+      // The pending bucket is published now instead of waiting for the next event, so the
+      // last second of usage is visible and an idle agent keeps no expired buckets.
+      const published = series.current ? [...series.buckets, series.current] : series.buckets;
+      const recent = perAgent > 0 ? published.slice(-perAgent) : [];
       for (const bucket of recent) {
         const periodStart = isoFromSecond(bucket.second);
         const periodEnd = isoFromSecond(bucket.second + 1);
         for (const kind of SESSION_KINDS) {
+          if (samples.length >= SAMPLE_BUDGET) break;
+          const cumulative = kind.metric === 'totalTokens';
           samples.push({
             workSessionId: series.workSessionId,
             agentId: series.agentId,
@@ -156,26 +181,28 @@ export class MetricAggregator {
             scope: { kind: 'agent', id: series.agentId },
             source: bucket.source,
             measurement: {
-              value: bucket.tokens,
+              // The workflow card treats totalTokens as a running total; keep the per-second
+              // delta in tokensPerSecond so the change indicator stays meaningful.
+              value: cumulative ? bucket.cumulative : bucket.tokens,
               quality: bucket.quality,
               asOf: periodEnd,
-              note: kind.metric === 'totalTokens'
-                ? 'delta tokens observed in one second bucket'
+              note: cumulative
+                ? 'cumulative tokens through this one-second bucket'
                 : 'derived: tokens per one-second bucket',
             },
             unit: kind.unit,
             periodStart,
             periodEnd,
-            mode: 'delta',
+            mode: cumulative ? 'cumulative' : 'delta',
           });
         }
       }
 
       // Fold the newest buckets into the WorkSession series; older ones can never be
       // published because the per-session limit is capped by `readLimit` too.
-      const sessionSource = series.buckets.length > this.readLimit
-        ? series.buckets.slice(-this.readLimit)
-        : series.buckets;
+      const sessionSource = published.length > this.readLimit
+        ? published.slice(-this.readLimit)
+        : published;
       for (const bucket of sessionSource) {
         const perSession = sessionBuckets.get(series.workSessionId) ?? new Map<number, Bucket>();
         const existing = perSession.get(bucket.second);
@@ -201,7 +228,11 @@ export class MetricAggregator {
     const remaining = Math.max(0, SAMPLE_BUDGET - samples.length);
     // Keep room for one WorkSession cost sample per session before the trend share.
     const sessionTrendBudget = Math.max(0, remaining - sessionCount);
-    const perSession = this.sessionBucketLimit(sessionTrendBudget, sessionCount);
+    // Keep the WorkSession trend at the per-agent bucket resolution. Otherwise one session
+    // with a small agent count can publish far more points than each agent's own trend.
+    const perSession = perAgent > 0
+      ? Math.min(this.sessionBucketLimit(sessionTrendBudget, sessionCount), perAgent)
+      : this.sessionBucketLimit(sessionTrendBudget, sessionCount);
     for (const [workSessionId, buckets] of sessionBuckets) {
       if (perSession <= 0) break;
       const source = agents.find((series) => series.workSessionId === workSessionId)?.source;
@@ -366,7 +397,7 @@ export class MetricAggregator {
       if (oldest !== undefined) this.agents.delete(oldest);
     }
     const created: AgentSeries = {
-      workSessionId, agentId, buckets: [], current: null, baselines: new Map(), totals: new Map(), source,
+      workSessionId, agentId, buckets: [], current: null, cumulative: 0, baselines: new Map(), totals: new Map(), source,
     };
     this.agents.set(key, created);
     return created;
@@ -387,5 +418,6 @@ export class MetricAggregator {
       series.buckets.shift();
     }
     while (series.buckets.length > this.bucketSeconds) series.buckets.shift();
+    if (series.current && series.current.second < cutoff) series.current = null;
   }
 }

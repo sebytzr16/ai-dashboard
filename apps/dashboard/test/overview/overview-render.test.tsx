@@ -205,4 +205,29 @@ describe('group panel', () => {
     expect(html).not.toContain('No samples');
     expect((html.match(/sparkline-line/g) ?? []).length).toBe(2);
   });
+
+  it('renders the group context as not available when a member does not report it', () => {
+    const groups: AgentGroup[] = [
+      { id: 'group:wrapper', name: 'Worker group team', agentIds: ['w1', 'w2'], runtimeSessionIds: [] },
+    ];
+    holder.state = {
+      snapshot: snapshot({
+        agents: [agent('w1', 'active', 'wrapper'), agent('w2', 'active', 'wrapper')],
+        groups,
+        rollups: [
+          agentRollup('w1', { tokens: 2000, rate: 5, context: { used: 100_000, max: 200_000 } }),
+          agentRollup('w2', { tokens: 1000, rate: 7 }),
+        ],
+      }),
+      events: [],
+      samples: [],
+      series: {},
+      connection: 'connected',
+      privacyMode: false,
+    };
+
+    const html = renderToStaticMarkup(<GroupPanel groupId="group:wrapper" />);
+    // One of two members reporting must not be presented as the whole group's average.
+    expect(html).toContain('Not available');
+  });
 });

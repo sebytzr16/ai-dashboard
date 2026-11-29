@@ -336,6 +336,21 @@ describe('panel resolution', () => {
     expect(panels[1]?.target).toEqual({ kind: 'agent', id: 'a2' });
     expect(panels[0]?.target).toBeNull();
   });
+
+  it('auto-fills only the slots whose configured target was invalidated', () => {
+    const snapshot = makeSnapshot({ agents: [agent('live', 'active'), agent('other', 'idle')] });
+    const panels = resolvePanels(snapshot, [
+      { id: 'panel:1', slot: 1, target: { kind: 'agent', id: 'live' } },
+      { id: 'panel:2', slot: 2, target: { kind: 'agent', id: 'gone' } },
+      { id: 'panel:3', slot: 3, target: null },
+    ]);
+    expect(panels[0]).toEqual({ slot: 1, panelId: 'panel:1', target: { kind: 'agent', id: 'live' } });
+    // The stale slot is filled with an agent the kept slot does not already show.
+    expect(panels[1]).toEqual({ slot: 2, panelId: 'auto-2', target: { kind: 'agent', id: 'other' } });
+    // A configured-but-empty slot was not invalidated, so it is left alone.
+    expect(panels[2]?.target).toBeNull();
+    expect(panels[3]?.target).toBeNull();
+  });
 });
 
 describe('group aggregates', () => {
@@ -386,12 +401,30 @@ describe('group aggregates', () => {
     expect(aggregate.tokensPerSecond).toEqual({ value: 14, quality: 'derived' });
   });
 
-  it('averages context over members with a known capacity and keeps the worst quality', () => {
-    const aggregate = selectGroupAggregate(storeWithMembers(), 'group:lead');
+  it('averages context only when every member reports used and capacity', () => {
+    const agents = [agent('w1', 'active', 'lead'), agent('w2', 'active', 'lead')];
+    const groups: AgentGroup[] = [
+      { id: 'group:lead', name: 'Lead team', agentIds: ['w1', 'w2'], runtimeSessionIds: [] },
+    ];
+    useDashboard.getState().applySnapshot(makeSnapshot({
+      agents,
+      groups,
+      rollups: [
+        agentRollup('w1', { tokens: 10, rate: 1, context: { used: 100_000, max: 200_000 } }),
+        agentRollup('w2', { tokens: 10, rate: 1, context: { used: 120_000, max: 200_000 } }),
+      ],
+    }));
+    const aggregate = selectGroupAggregate(useDashboard.getState(), 'group:lead');
     expect(aggregate.context?.used).toBe(110_000);
     expect(aggregate.context?.max).toBe(200_000);
     expect(aggregate.context?.percent).toBeCloseTo(55, 5);
     expect(aggregate.context?.quality).toBe('exact');
+  });
+
+  it('keeps group context unavailable when a member has no measured capacity', () => {
+    const aggregate = selectGroupAggregate(storeWithMembers(), 'group:lead');
+    // Two of three members reporting must not be published as the whole group.
+    expect(aggregate.context).toBeNull();
   });
 
   it('takes the worst member context quality instead of hard-coding derived', () => {
