@@ -1,6 +1,19 @@
 import { useEffect, useState } from 'react';
 
-export const ROUTES = ['/overview', '/performance', '/workflow', '/timeline', '/settings'] as const;
+export const ROUTES = ['/overview', '/performance', '/workflow', '/timeline', '/settings', '/pair'] as const;
+
+/** The pairing screen is reached from the host QR code and renders without the app shell. */
+export function isPairingPath(path: string): boolean {
+  return path === '/pair';
+}
+
+/**
+ * The boot module must not open the live stream before a device token exists:
+ * gate `startStream()` with this helper so `/pair` renders without a WebSocket.
+ */
+export function shouldStartStream(path: string): boolean {
+  return !isPairingPath(path);
+}
 
 export function readPath(): string {
   const path = window.location.pathname.replace(/\/+$/, '');

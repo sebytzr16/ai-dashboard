@@ -6,6 +6,7 @@ import type { MouseEvent, ReactNode } from 'react';
 import type { EndWorkSessionRequest, EndWorkSessionResponse, SettingsResponse } from '@aidash/contracts';
 import { Agent } from '../screens/agent';
 import { Overview } from '../screens/overview';
+import { Pair } from '../screens/pair';
 import { Performance } from '../screens/performance';
 import { DashboardSettingsScreen } from '../screens/settings';
 import { Timeline } from '../screens/timeline';
@@ -14,7 +15,7 @@ import { useDashboard } from '../store';
 import { maskProjectName } from '../store/privacy';
 import { postJson, getJson } from '../net/api';
 import { ConfirmDialog, EmptyState, IconButton } from '../components/ui';
-import { agentIdFromPath, navigate, useCurrentPath } from './router';
+import { agentIdFromPath, isPairingPath, navigate, useCurrentPath } from './router';
 
 export { navigate } from './router';
 
@@ -59,6 +60,7 @@ function DoneButton({ disabled, onClick }: { disabled: boolean; onClick: () => v
 function screen(path: string): ReactNode {
   switch (path) {
     case '/overview': return <Overview />;
+    case '/pair': return <Pair />;
     case '/performance': return <Performance />;
     case '/workflow': return <Workflow />;
     case '/timeline': return <Timeline />;
@@ -157,6 +159,9 @@ export function AppShell() {
       setEnding(false);
     }
   }
+
+  // The pairing route is standalone: it must not render shell chrome or snapshot panels.
+  if (isPairingPath(path)) return <Pair />;
 
   return (
     <div className="app-shell">
