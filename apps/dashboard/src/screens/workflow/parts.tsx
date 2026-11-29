@@ -48,21 +48,25 @@ export function WorkflowKpiRow({
   return (
     <section className="stat-grid" aria-label="Workflow summary">
       <StatTile
+        compact
         label="Active agents"
         value={configuredAgents === 0 ? '—' : `${activeAgents} / ${configuredAgents}`}
         meta={configuredAgents === 0 ? 'No agents configured' : `${configuredAgents} configured`}
       />
       <StatTile
+        compact
         label="Total tokens"
         value={<MeasuredValue value={totalTokens.value} format={formatCompact} unavailableReason="Token totals are not reported by this source" />}
         meta={qualityNote(totalTokens)}
       />
       <StatTile
+        compact
         label="Avg tokens/s"
         value={<MeasuredValue value={tokensPerSecond.value} format={formatCompact} unit="t/s" unavailableReason="Throughput needs measured generation intervals" />}
         meta={qualityNote(tokensPerSecond)}
       />
       <StatTile
+        compact
         label="Alerts"
         tone={activeAlerts > 0 ? 'danger' : 'neutral'}
         value={String(activeAlerts)}
@@ -108,9 +112,10 @@ export function WorkflowProgress({ counts, selected, onSelect, pill }: WorkflowP
             aria-label={`${stage.label}: ${counts[stage.key]} task${counts[stage.key] === 1 ? '' : 's'}`}
             onClick={() => onSelect(selected === stage.key ? null : stage.key)}
           >
-            <span className="wf-stage-count">{counts[stage.key]}</span>
-            <span className="wf-stage-label">{stage.label}</span>
-            <span className="wf-stage-unit">tasks</span>
+            <span className="wf-stage-head">
+              <span className="wf-stage-count">{counts[stage.key]}</span>
+              <span className="wf-stage-label">{stage.label}</span>
+            </span>
           </button>
         ))}
       </div>
@@ -336,7 +341,10 @@ function RelationshipNodeRow({
         <StatusChip status={node.agent.status} compact />
       </button>
       {node.children.length > 0 ? (
-        <ul className="wf-tree-children">
+        <ul
+          className="wf-tree-children"
+          data-columns={node.children.every((child) => child.children.length === 0) ? 'true' : undefined}
+        >
           {node.children.map((child) => (
             <RelationshipNodeRow
               key={child.agent.id}

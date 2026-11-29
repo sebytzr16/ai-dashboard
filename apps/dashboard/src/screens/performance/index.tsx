@@ -10,12 +10,13 @@ import { requestReconnect } from '../../net/stream';
 import { EmptyState, Panel, SkeletonPanel, Tag } from '../../components/ui';
 import {
   ContextOccupancyPanel, LatencyPanel, PerformanceFilterBar, PerformanceKpiRow, QuotaPanel,
-  ResourcesPanel, TokenBreakdownPanel,
+  ResourcesPanel, TokenBreakdownPanel, PERFORMANCE_WIDE_MIN_WIDTH, useWideViewport,
 } from './parts';
 import type { ChipOption, Period } from './parts';
 import { SpeedSeriesPanel } from './SpeedSeriesPanel';
 import {
-  EMPTY_FILTERS, RATE_LABEL, agentTokenShares, breakdownBy, contextRows, costSampleForScope, filterAgents,
+  EMPTY_FILTERS, RATE_LABEL, SPEED_GRID_COLUMNS_LANDSCAPE, SPEED_GRID_COLUMNS_PORTRAIT,
+  SPEED_GRID_ROWS, agentTokenShares, breakdownBy, contextRows, costSampleForScope, filterAgents,
   filterSummaryText, hasActiveFilters, historyRetentionOn, latestResources, performanceTotals, projectOption,
   projectScopedAgents, quotaRows, rateMeasurement, scopedSeriesRate, selectResourceEvents, speedSeries,
   timingValues, uniqueSorted,
@@ -74,6 +75,7 @@ export function Performance() {
   const connection = useDashboard((state) => state.connection);
   const globalProjectId = useDashboard((state) => state.projectId);
   const costSample = useDashboard(selectWorkSessionCostSample);
+  const wideLayout = useWideViewport(PERFORMANCE_WIDE_MIN_WIDTH);
 
   const [filters, setFilters] = useState<PerformanceFilters>(EMPTY_FILTERS);
   const [period, setPeriod] = useState<Period>('session');
@@ -99,9 +101,15 @@ export function Performance() {
     () => performanceTotals({ rollups, workSession }, agents, filters, globalProjectId),
     [rollups, workSession, agents, filters, globalProjectId],
   );
+  // The live speed card is a fixed grid: pick whole rows so the folded "Others"
+  // series never leaves an empty cell behind (4 columns landscape, 2 portrait).
+  const speedColumns = wideLayout ? SPEED_GRID_COLUMNS_LANDSCAPE : SPEED_GRID_COLUMNS_PORTRAIT;
   const speed = useMemo(
-    () => speedSeries(agents, seriesIndex, nameOf),
-    [agents, seriesIndex, nameOf],
+    () => speedSeries(agents, seriesIndex, nameOf, {
+      maxSeries: speedColumns * SPEED_GRID_ROWS,
+      columns: speedColumns,
+    }),
+    [agents, seriesIndex, nameOf, speedColumns],
   );
 
   const providerOptions = useMemo<ChipOption[]>(

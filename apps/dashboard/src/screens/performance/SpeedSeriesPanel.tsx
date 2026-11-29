@@ -25,7 +25,7 @@ export function SpeedSeriesPanel({ series, foldedCount }: SpeedSeriesPanelProps)
             <LineChart
               points={entry.points}
               label={`${entry.label} tokens per second, last 10 minutes`}
-              height={104}
+              height={110}
               tone={entry.tone}
               unit="t/s"
             />

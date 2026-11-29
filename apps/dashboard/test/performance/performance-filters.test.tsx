@@ -147,9 +147,18 @@ describe('collapsible filter card', () => {
     expect(container.querySelector('#perf-filter-detail')).toBeNull();
   });
 
-  it('starts expanded on a landscape wall viewport', () => {
+  it('starts collapsed on load at landscape wall width and opens on tap', () => {
     setViewport(1280);
     render(bar());
+    expect(filtersToggle().getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('#perf-filter-detail')).toBeNull();
+    expect(container.textContent).toContain(
+      'All providers · All models · All agents · All projects',
+    );
+
+    act(() => {
+      filtersToggle().click();
+    });
     expect(filtersToggle().getAttribute('aria-expanded')).toBe('true');
     expect(container.querySelector('#perf-filter-detail')).not.toBeNull();
   });
@@ -204,7 +213,7 @@ describe('compact KPI tiles', () => {
   it('lays the tiles out 3-up in portrait and 4-up in landscape', () => {
     expect(performanceCss).toMatch(/\.stat-grid\.perf-kpis\s*\{[^}]*grid-template-columns: repeat\(3,/);
     expect(performanceCss).toMatch(/@container page \(min-width: 900px\) \{[\s\S]*?\.stat-grid\.perf-kpis \{[^}]*grid-template-columns: repeat\(4,/);
-    expect(performanceCss).toMatch(/\.perf-kpis \.stat-tile\[data-compact="true"\] \{[^}]*min-height: 92px/);
+    expect(performanceCss).toMatch(/\.perf-kpis \.stat-tile\[data-compact="true"\] \{[^}]*min-height: 86px/);
     expect(performanceCss).toMatch(/\.perf-kpis \.stat-tile\[data-compact="true"\] \.stat-meta \{[^}]*flex-wrap: nowrap/);
   });
 

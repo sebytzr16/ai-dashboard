@@ -125,11 +125,11 @@ export function PeriodSelector({ workSession, period, onChange }: PeriodSelector
   );
 }
 
-/** Below this viewport width the filter card starts collapsed on the wall tablet. */
-export const FILTER_COLLAPSE_MAX_WIDTH = 1100;
+/** Page width at which the Performance screen switches to its two-column wall layout. */
+export const PERFORMANCE_WIDE_MIN_WIDTH = 900;
 
-/** Tracks the window width, so the collapsed-by-default choice survives rotation. */
-function useWideViewport(minWidth: number): boolean {
+/** Tracks the window width for layout choices that must match the page container queries. */
+export function useWideViewport(minWidth: number): boolean {
   const [wide, setWide] = useState(
     () => (typeof window === 'undefined' ? true : window.innerWidth >= minWidth),
   );
@@ -161,16 +161,15 @@ export interface PerformanceFilterBarProps {
 /**
  * Filters collapse into a single summary row on the wall tablet: the eleven agent
  * chips used to wrap into three rows and push the KPIs below the fold. The detail
- * section starts collapsed under 1100 px and opens on tap; the summary row stays
+ * section starts collapsed at every width and opens on tap; the summary row stays
  * visible either way so the active filters are never hidden.
  */
 export function PerformanceFilterBar({
   workSession, period, onPeriodChange, providerOptions, modelOptions, agentOptions,
   projectOptions, filters, onFiltersChange, summary, onClear, showClear,
 }: PerformanceFilterBarProps) {
-  const wide = useWideViewport(FILTER_COLLAPSE_MAX_WIDTH);
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const open = userOpen ?? wide;
+  // Collapsed on load; the open state is local, so a reload always starts collapsed.
+  const [open, setOpen] = useState(false);
   return (
     <section className="perf-toolbar" aria-label="Performance filters and period">
       <div className="perf-summary">
@@ -180,7 +179,7 @@ export function PerformanceFilterBar({
           className="btn btn-quiet xs perf-summary-toggle"
           aria-expanded={open}
           aria-controls="perf-filter-detail"
-          onClick={() => setUserOpen(!open)}
+          onClick={() => setOpen(!open)}
         >
           <Filter size={14} aria-hidden="true" />
           Filters
@@ -374,6 +373,11 @@ const SEGMENT_COLORS: Readonly<Record<TokenSegment['key'], string>> = {
   cacheWrite: CHART_COLORS.amber,
 };
 
+/** Same rotation the Donut paints its arcs with, so legend swatches stay in sync. */
+const SHARE_SWATCHES: readonly string[] = [
+  CHART_COLORS.iris, CHART_COLORS.cyan, CHART_COLORS.mint, CHART_COLORS.amber, CHART_COLORS.coral,
+];
+
 export interface TokenBreakdownPanelProps {
   totals: PerfTotals;
   byModel: readonly BreakdownRow[];
@@ -401,6 +405,10 @@ export function TokenBreakdownPanel({
     };
   });
   const totalKnown = totals.total.value;
+  const shareSegments = shares.map((share) => ({
+    label: nameOf(share.agent, share.index),
+    value: share.value,
+  }));
   return (
     <Panel
       className="perf-wide"
@@ -422,16 +430,31 @@ export function TokenBreakdownPanel({
         </div>
         <div className="perf-breakdown-col perf-share">
           <h3 className="perf-subhead">Agent share</h3>
-          <Donut
-            segments={shares.map((share) => ({
-              label: nameOf(share.agent, share.index),
-              value: share.value,
-            }))}
-            label="Share of total tokens by agent"
-            size={124}
-            {...(totalKnown === null ? {} : { centerValue: formatCompact(totalKnown) ?? '' })}
-            centerLabel="tokens"
-          />
+          <div className="perf-share-body">
+            <Donut
+              segments={shareSegments}
+              label="Share of total tokens by agent"
+              size={124}
+              showLegend={false}
+              {...(totalKnown === null ? {} : { centerValue: formatCompact(totalKnown) ?? '' })}
+              centerLabel="tokens"
+            />
+            {shareSegments.length > 0 ? (
+              <ul className="donut-legend perf-share-legend" aria-label="Token share by agent">
+                {shareSegments.map((segment, index) => (
+                  <li className="donut-legend-row" key={`${segment.label}-${index}`}>
+                    <span
+                      className="donut-legend-swatch"
+                      aria-hidden="true"
+                      style={{ background: SHARE_SWATCHES[index % SHARE_SWATCHES.length] }}
+                    />
+                    <span className="donut-legend-label" title={segment.label}>{segment.label}</span>
+                    <span className="donut-legend-value">{formatCompact(segment.value)}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
         </div>
       </div>
     </Panel>
@@ -443,23 +466,34 @@ export interface ContextOccupancyPanelProps {
   nameOf: (agent: AgentInstance, index: number) => string;
 }
 
+/** Agents lacking either context value are grouped, not given a two-line blank row each. */
+type ReportedContextRow = AgentContextRow & { context: NonNullable<AgentContextRow['context']> };
+
 export function ContextOccupancyPanel({ rows, nameOf }: ContextOccupancyPanelProps) {
+  const reported = rows.filter((row): row is ReportedContextRow => row.context !== null);
+  const missing = rows.filter((row) => row.context === null);
   return (
     <Panel title="Context occupancy" subtitle="Sorted by usage; ratios need both used and capacity">
       {rows.length === 0 ? (
         <p className="muted small">No agents match these filters.</p>
       ) : (
         <div className="perf-context-list">
-          {rows.map((row) => (
+          {reported.map((row) => (
             <ContextMeter
               key={row.agent.id}
-              used={row.context?.used}
-              max={row.context?.max}
+              used={row.context.used}
+              max={row.context.max}
               label={nameOf(row.agent, row.index)}
               segments={18}
-              {...(row.context === null ? {} : { quality: row.context.quality })}
+              quality={row.context.quality}
             />
           ))}
+          {missing.length > 0 ? (
+            <p className="perf-context-missing xs muted">
+              <span className="bold">Not reported:</span>{' '}
+              {missing.map((row) => nameOf(row.agent, row.index)).join(', ')}
+            </p>
+          ) : null}
         </div>
       )}
     </Panel>

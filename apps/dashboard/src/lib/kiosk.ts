@@ -11,6 +11,11 @@ export const KEEP_AWAKE_STORAGE_KEY = 'aidash.keepAwake';
 
 const storedFlagOverrides = new Map<string, boolean>();
 
+/** Test hook: drops the in-memory fallbacks so the next read goes back to `localStorage`. */
+export function resetStoredFlagOverridesForTests(): void {
+  storedFlagOverrides.clear();
+}
+
 export const WAKE_LOCK_HTTP_NOTE = 'Not available on plain HTTP — on the tablet enable Developer options › Stay awake, '
   + 'or open the dashboard over USB (localhost).';
 
@@ -110,7 +115,8 @@ export interface FullscreenControls {
 
 /**
  * Fullscreen state for the top bar. A stored '1' re-enters on the first pointerdown after a
- * reload, because browsers only grant fullscreen from a user gesture; the listener runs once.
+ * reload, because browsers only grant fullscreen from a user gesture. The gesture is one-shot and
+ * is also disarmed by the toggle tap and by any fullscreen exit, so Esc stays respected.
  */
 export function useFullscreen(): FullscreenControls {
   const [supported, setSupported] = useState(canEnterFullscreen);
@@ -118,24 +124,33 @@ export function useFullscreen(): FullscreenControls {
 
   useEffect(() => {
     setSupported(canEnterFullscreen());
+
+    let pendingGesture = readStoredFlag(FULLSCREEN_STORAGE_KEY, false) && !isFullscreenActive();
+
+    // The re-entry gesture is one-shot: it ends on its own trigger, on the toggle tap and on any
+    // fullscreen exit. Otherwise a later ordinary tap would silently re-enter and defeat Esc.
+    function disarmGesture(): void {
+      pendingGesture = false;
+      window.removeEventListener('pointerdown', onFirstPointer, true);
+    }
+
     const sync = (): void => {
       const fullscreen = isFullscreenActive();
       writeStoredFlag(FULLSCREEN_STORAGE_KEY, fullscreen);
       setActive(fullscreen);
+      if (!fullscreen) disarmGesture();
     };
     setActive(isFullscreenActive());
     document.addEventListener('fullscreenchange', sync);
 
-    let pendingGesture = readStoredFlag(FULLSCREEN_STORAGE_KEY, false) && !isFullscreenActive();
-    const onFirstPointer = (event: PointerEvent): void => {
+    function onFirstPointer(event: PointerEvent): void {
       if (!pendingGesture) return;
+      disarmGesture();
       if (event.target instanceof Element && event.target.closest('[data-fullscreen-toggle]')) return;
-      pendingGesture = false;
-      window.removeEventListener('pointerdown', onFirstPointer, true);
       void requestAppFullscreen().then((entered) => {
         if (entered) setActive(true);
       });
-    };
+    }
     if (pendingGesture) window.addEventListener('pointerdown', onFirstPointer, true);
 
     return () => {

@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { AgentInstance, DashboardSnapshot, Task } from '@aidash/contracts';
 import { Workflow } from '../../src/screens/workflow';
+import { RelationshipList } from '../../src/screens/workflow/parts';
+import { relationshipTree } from '../../src/screens/workflow/helpers';
 
 /**
  * Same fixed-store approach as workflow-render.test.tsx: zustand answers server
@@ -113,7 +115,7 @@ describe('tight workflow header', () => {
     expect(header).not.toContain('<div');
   });
 
-  it('keeps the fill root and measures the progress panel from the viewport', () => {
+  it('keeps the fill root and hugs the compact pipeline', () => {
     holder.state = storeState();
     const html = renderToStaticMarkup(<Workflow />);
 
@@ -122,8 +124,26 @@ describe('tight workflow header', () => {
     expect(workflowCss).toMatch(/\.workflow-page\s*\{[^}]*min-width: 0/);
     expect(workflowCss).toMatch(/\.workflow-page\s*\{[^}]*max-width: 100%/);
     expect(workflowCss).toMatch(/\.workflow-page\.wf-fill\s*\{[^}]*min-height:\s*var\(--wf-fill-height/);
-    expect(workflowCss).toMatch(/\.workflow-page\.wf-fill > \.wf-progress\s*\{[^}]*flex: 1 1 auto/);
-    expect(workflowCss).toMatch(/\.workflow-page\.wf-fill > \.wf-progress > \.panel-body\s*\{[^}]*flex: 1 1 auto/);
+    // The stage strip is no longer stretched into the leftover viewport height.
+    expect(workflowCss).toMatch(/\.workflow-page\.wf-fill > \.wf-progress\s*\{[^}]*flex: 0 0 auto/);
+    expect(workflowCss).toMatch(/\.workflow-page\.wf-fill > \.wf-progress > \.panel-body\s*\{[^}]*flex-direction: column/);
+    expect(workflowCss).toMatch(/\.workflow-page\.wf-fill > \.wf-progress \.wf-stages\s*\{[^}]*flex: 0 0 auto/);
+  });
+
+  it('renders compact KPI tiles, one-line stage labels and short rows', () => {
+    holder.state = storeState();
+    const html = renderToStaticMarkup(<Workflow />);
+
+    expect((html.match(/<article\b[^>]*data-compact="true"/g) ?? [])).toHaveLength(4);
+    expect(html).toContain('wf-stage-head');
+    expect(html).not.toContain('wf-stage-unit');
+    expect(html).toMatch(/wf-stage-count">\d+<\/span><span class="wf-stage-label">[A-Za-z]+</);
+
+    expect(workflowCss).toMatch(/\.workflow-page \.stat-tile\[data-compact="true"\] \{[^}]*min-height: 80px/);
+    expect(workflowCss).toMatch(/\.wf-task \{[^}]*min-height: 40px/);
+    expect(workflowCss).toMatch(/\.wf-event-summary \{[^}]*min-height: 40px/);
+    // Both cards in the agent row stretch to the same height.
+    expect(workflowCss).toMatch(/@container page \(min-width: 980px\) \{[^}]*align-items: stretch/);
   });
 
   it('uses the smaller spacing token steps for cards and stage tiles', () => {
@@ -150,5 +170,47 @@ describe('truncated agent and task names', () => {
     expect(html).not.toContain(LONG_TASK_TITLE);
     expect(html).toContain('title="Agent 1"');
     expect(html).toContain('title="Hidden"');
+  });
+});
+
+describe('compact agent relationships', () => {
+  function relationships(agents: AgentInstance[]) {
+    return renderToStaticMarkup(
+      <RelationshipList
+        nodes={relationshipTree(agents)}
+        privacyMode={false}
+        maskIndex={new Map<string, number>()}
+        selectedAgentId="worker-0"
+        reviewerAgentIds={new Set<string>()}
+        onSelectAgent={() => {}}
+      />,
+    );
+  }
+
+  it('flows eight leaf agents into a multi-column container', () => {
+    const group = agent({ id: 'group', name: 'Lead agent' });
+    const workers = Array.from({ length: 8 }, (_, index) => (
+      agent({ id: `worker-${index}`, name: `Worker ${index}`, parentAgentId: 'group' })
+    ));
+    const html = relationships([group, ...workers]);
+
+    expect(html).toContain('class="wf-tree-children" data-columns="true"');
+    expect((html.match(/class="wf-tree-row"/g) ?? [])).toHaveLength(9);
+    expect(html).toContain('aria-pressed="true"');
+    expect(workflowCss).toMatch(/\.wf-tree-row \{[^}]*min-height: 36px/);
+    expect(workflowCss).toMatch(/\.wf-tree-children\[data-columns="true"\] \{[^}]*display: grid/);
+    expect(workflowCss).toMatch(/\.wf-tree-children\[data-columns="true"\] \{[^}]*grid-template-columns: repeat\(auto-fill, minmax/);
+  });
+
+  it('keeps a group with sub-groups as a single indented column', () => {
+    const html = relationships([
+      agent({ id: 'root' }),
+      agent({ id: 'middle', parentAgentId: 'root' }),
+      agent({ id: 'worker-0', parentAgentId: 'middle' }),
+    ]);
+
+    const rootList = html.indexOf('class="wf-tree-children"');
+    expect(rootList).toBeGreaterThan(-1);
+    expect(html.slice(rootList, rootList + 60)).not.toContain('data-columns="true"');
   });
 });

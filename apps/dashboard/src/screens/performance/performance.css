@@ -91,7 +91,7 @@
 
 .perf-kpis .stat-tile[data-compact="true"] {
   gap: 2px;
-  min-height: 92px;
+  min-height: 86px;
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-md);
   box-shadow: none;
@@ -208,6 +208,7 @@
 .perf-panels {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  align-items: start;
   gap: var(--space-4);
   min-width: 0;
 }
@@ -222,13 +223,45 @@
   }
 }
 
+/* Compact empty states: a missing metric is a short placeholder, not a full card. */
+.perf-panels .empty-state {
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+}
+
+.perf-panels .empty-state-icon {
+  width: 32px;
+  height: 32px;
+}
+
+.perf-panels .empty-state-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.perf-panels .empty-state-title {
+  font-size: var(--text-sm);
+}
+
+.perf-panels .empty-state-description {
+  max-width: 36rem;
+  font-size: var(--text-xs);
+}
+
 /* ---------- live speed ---------- */
 
+/* A fixed cell count keeps every row complete; the data layer folds extras into Others. */
 .perf-series-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3) var(--space-4);
   min-width: 0;
+}
+
+@container page (min-width: 900px) {
+  .perf-series-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 .perf-series {
@@ -263,10 +296,17 @@
 
 .perf-breakdown {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4) var(--space-5);
   align-items: start;
   min-width: 0;
+}
+
+@container page (min-width: 900px) {
+  .perf-breakdown {
+    /* Three short bar columns; Agent share spans the full width below them. */
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .perf-breakdown-col {
@@ -274,10 +314,6 @@
   flex-direction: column;
   gap: var(--space-2);
   min-width: 0;
-}
-
-.perf-share {
-  align-items: center;
 }
 
 .perf-subhead {
@@ -288,6 +324,43 @@
   letter-spacing: .06em;
 }
 
+/* The eleven-row agent legend used to drive a ~700 px card on its own. */
+.perf-share {
+  grid-column: 1 / -1;
+}
+
+.perf-share-body {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-5);
+  min-width: 0;
+}
+
+.donut-legend.perf-share-legend {
+  flex: 1 1 24rem;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(12rem, 1fr));
+  gap: 2px var(--space-5);
+  align-content: start;
+  min-width: 0;
+}
+
+.perf-share-legend .donut-legend-row {
+  padding: 1px 0;
+}
+
+.perf-share-legend .donut-legend-label {
+  flex: 1 1 auto;
+}
+
+/* One column when the card is narrow even if the page itself is wide. */
+@container page (max-width: 899px) {
+  .donut-legend.perf-share-legend {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ---------- context occupancy ---------- */
 
 .perf-context-list {
@@ -295,6 +368,11 @@
   flex-direction: column;
   gap: var(--space-3);
   min-width: 0;
+}
+
+.perf-context-missing {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .perf-compactions {

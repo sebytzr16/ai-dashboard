@@ -5,7 +5,7 @@ import type {
 } from '@aidash/contracts';
 import { METRIC_NAMES, seriesKey } from '../../src/store/metrics';
 import type { MetricPoint } from '../../src/store/metrics';
-import { LatencyPanel, PerformanceKpiRow, QuotaPanel } from '../../src/screens/performance/parts';
+import { ContextOccupancyPanel, LatencyPanel, PerformanceKpiRow, QuotaPanel } from '../../src/screens/performance/parts';
 import { BarBreakdown } from '../../src/components/charts/BarBreakdown';
 import {
   EMPTY_FILTERS, OTHERS_SERIES_ID, RATE_LABEL, contextRows, costSampleForScope, filterAgents, historyRetentionOn,
@@ -227,6 +227,18 @@ describe('speed series', () => {
     expect(result.series[5]?.id).toBe(OTHERS_SERIES_ID);
     expect(result.series[5]?.label).toBe('Others (3)');
   });
+
+  it('folds a partial last row so a four-column grid stays complete', () => {
+    const five = Array.from({ length: 5 }, (_, index) => agent(`s${index}`, { provider: 'p' }));
+    const fiveSeries: Record<string, MetricPoint[]> = {};
+    five.forEach((entry, index) => {
+      fiveSeries[seriesKey('agent', entry.id, METRIC_NAMES.tokensPerSecond)] = [{ t: 1_000, v: index + 1 }];
+    });
+    const result = speedSeries(five, fiveSeries, (entry) => entry.name, { maxSeries: 8, columns: 4 });
+    expect(result.series).toHaveLength(4);
+    expect(result.series[3]?.id).toBe(OTHERS_SERIES_ID);
+    expect(result.series[3]?.label).toBe('Others (2)');
+  });
 });
 
 describe('scoped series rate', () => {
@@ -403,6 +415,21 @@ describe('context and quota panels data', () => {
     expect(rows[0]?.agent.id).toBe('a1');
     expect(rows[0]?.context?.percent).toBeCloseTo(68.75, 2);
     expect(rows[1]?.context).toBeNull();
+  });
+
+  it('keeps known context bars and groups every unreported agent on one line', () => {
+    const rows = contextRows(
+      [agent('a1'), agent('a2'), agent('a3'), agent('a4')],
+      [rollup('a1', { contextUsedTokens: measured(110_000), contextMaxTokens: measured(160_000) })],
+    );
+    const html = renderToStaticMarkup(
+      <ContextOccupancyPanel rows={rows} nameOf={(entry) => entry.name} />,
+    );
+    expect(html).toContain('Agent a1');
+    // Unknown agents no longer each take a two-line "Not available" row.
+    expect(html).not.toContain('Not available');
+    expect((html.match(/Not reported:/g) ?? [])).toHaveLength(1);
+    expect(html).toContain('Agent a2, Agent a3, Agent a4');
   });
 
   it('keeps source-reported quotas with their quality and timestamp', () => {

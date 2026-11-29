@@ -17,8 +17,13 @@ const UNKNOWN_PROJECT_ID = 'project:unknown';
 /** Narrow snapshot source: the totals only need rollups and the active WorkSession. */
 export type TotalsSource = Pick<DashboardSnapshot, 'rollups' | 'workSession'>;
 
-/** Upper bound of plotted speed series, matching the spec's "max 6 series". */
+/** Upper bound of plotted speed series when the caller does not choose a layout. */
 export const MAX_SPEED_SERIES = 6;
+
+/** Chart cells per row and rows for the live speed grid at each layout. */
+export const SPEED_GRID_COLUMNS_LANDSCAPE = 4;
+export const SPEED_GRID_COLUMNS_PORTRAIT = 2;
+export const SPEED_GRID_ROWS = 2;
 export const SPEED_WINDOW_MS = 10 * 60 * 1000;
 export const OTHERS_SERIES_ID = '__others__';
 
@@ -442,15 +447,24 @@ function foldPoints(lists: readonly (readonly MetricPoint[])[]): MetricPoint[] {
     .sort((left, right) => left.t - right.t);
 }
 
+export interface SpeedSeriesOptions {
+  /** Hard cap on chart cells, including the folded "Others" series. */
+  maxSeries?: number;
+  /** Chart columns; when set, the last row is always completely filled. */
+  columns?: number;
+}
+
 /**
  * One series per agent for the live speed chart. Series are capped at `maxSeries`;
  * the remainder is folded into a single "Others" series so nothing is silently lost.
+ * When `columns` is set the visible count is reduced to whole rows, so the grid never
+ * shows a half-empty last row (e.g. 5 agents in 4 columns become 3 + Others).
  */
 export function speedSeries(
   agents: readonly AgentInstance[],
   seriesIndex: Readonly<Record<string, readonly MetricPoint[]>>,
   nameOf: (agent: AgentInstance, index: number) => string,
-  maxSeries: number = MAX_SPEED_SERIES,
+  options: SpeedSeriesOptions = {},
 ): SpeedSeriesResult {
   const candidates = agents.flatMap((agent, index) => {
     const points = seriesIndex[seriesKey('agent', agent.id, METRIC_NAMES.tokensPerSecond)] ?? [];
@@ -481,7 +495,13 @@ export function speedSeries(
     return right.latest - left.latest || left.label.localeCompare(right.label);
   });
 
-  const limit = Math.max(1, maxSeries);
+  const cap = Math.max(1, options.maxSeries ?? MAX_SPEED_SERIES);
+  const columns = options.columns ?? 0;
+  let limit = Math.min(entries.length, cap);
+  if (columns > 1 && entries.length > columns) {
+    const wholeRows = Math.floor(limit / columns) * columns;
+    if (wholeRows >= columns) limit = wholeRows;
+  }
   let visible = entries;
   let foldedCount = 0;
   if (entries.length > limit) {

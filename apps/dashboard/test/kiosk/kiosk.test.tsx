@@ -7,7 +7,12 @@ import { act } from 'react-dom/test-utils';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { FullscreenButton } from '../../src/app/AppShell';
-import { readKeepAwakePreference, useWakeLock, writeKeepAwakePreference } from '../../src/lib/kiosk';
+import {
+  readKeepAwakePreference,
+  resetStoredFlagOverridesForTests,
+  useWakeLock,
+  writeKeepAwakePreference,
+} from '../../src/lib/kiosk';
 import { SessionCard } from '../../src/screens/settings/cards/SessionCard';
 import { settingsFixture } from '../settings/fixtures';
 
@@ -111,6 +116,8 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   window.localStorage.clear();
+  // The in-memory fallback map lives in the module, not in storage, so it needs its own reset.
+  resetStoredFlagOverridesForTests();
 });
 
 afterEach(() => {
@@ -118,6 +125,8 @@ afterEach(() => {
     root.unmount();
   });
   container.remove();
+  vi.restoreAllMocks();
+  resetStoredFlagOverridesForTests();
 });
 
 async function render(node: ReactElement): Promise<void> {
@@ -247,6 +256,44 @@ describe('fullscreen toggle', () => {
       document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
     });
     expect(fs.requests).toBe(0);
+  });
+
+  it('disarms the re-entry gesture when the toggle itself is tapped', async () => {
+    const fs = installFullscreen(true);
+    installMatchMedia();
+    window.localStorage.setItem('aidash.fullscreen', '1');
+    await render(<FullscreenButton />);
+
+    await act(async () => {
+      buttonByLabel('Enter full screen')?.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(fs.requests).toBe(0);
+  });
+
+  it('does not re-enter after the user leaves fullscreen with Esc', async () => {
+    const fs = installFullscreen(true);
+    installMatchMedia();
+    window.localStorage.setItem('aidash.fullscreen', '1');
+    await render(<FullscreenButton />);
+
+    await click(buttonByLabel('Enter full screen') as HTMLElement);
+    expect(fs.requests).toBe(1);
+    expect(window.localStorage.getItem('aidash.fullscreen')).toBe('1');
+
+    // Esc: the browser drops the element and emits fullscreenchange.
+    fs.element = null;
+    await act(async () => {
+      document.dispatchEvent(new Event('fullscreenchange'));
+    });
+    expect(window.localStorage.getItem('aidash.fullscreen')).toBe('0');
+
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(fs.requests).toBe(1);
   });
 });
 

@@ -12,7 +12,7 @@ export function AgentTrend({ points, label }: AgentTrendProps) {
     <LineChart
       points={points}
       label={label}
-      height={112}
+      height={140}
       tone="iris"
       unit="t/s"
     />
