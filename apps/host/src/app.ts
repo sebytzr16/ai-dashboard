@@ -6,7 +6,8 @@ import websocket from '@fastify/websocket';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { STREAM_PATH } from '@aidash/contracts';
 import type {
-  AdapterEvent, AdapterHealthPayload, Connection, DashboardSettings, IntegrationDetectionView, StartWorkSessionRequest,
+  AdapterEvent, AdapterHealthPayload, Alert, Connection, DashboardSettings, Id, IntegrationDetectionView,
+  MetricSample, StartWorkSessionRequest,
 } from '@aidash/contracts';
 import { AuthService, requireAuth } from './auth/AuthService.js';
 import { DEFAULT_PORT, resolveLanAddress, resolveMode } from './app/config.js';
@@ -72,11 +73,15 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   const localOnly = requireAuth(auth, true);
   const integrationEnablement = new IntegrationEnablement();
   const acceptsIntegrationEvent = (event: AdapterEvent) => integrationEnablement.acceptsEvent(event);
+  const acceptsIntegrationSource = (integrationId: Id) => integrationEnablement.acceptsIntegration(integrationId);
   const store = new EventStore(undefined, acceptsIntegrationEvent);
-  const projection = new Projection(config.stalenessMs);
+  const projection = new Projection(config.stalenessMs, acceptsIntegrationSource);
   projection.setMode(mode);
   const sessions = new WorkSessionManager();
-  const metrics = new MetricAggregator();
+  const metrics = new MetricAggregator(undefined, undefined, acceptsIntegrationSource);
+  const acceptsSample = (sample: MetricSample) => acceptsIntegrationSource(sample.source.integrationId);
+  const acceptsAgent = (agentId: Id) => projection.acceptsAgent(agentId);
+  const acceptsAlert = (alert: Alert) => projection.acceptsAgent(alert.agentId);
   const alerts = new AlertEngine(config.stallMs);
   const diagnostics = new DiagnosticsService();
   const aggregateHistory = new AggregateHistory({ enabled: config.aggregateHistory === true, ...(config.dbPath ? { path: config.dbPath } : {}) });
@@ -103,7 +108,9 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   const unsubscribeEnablement = integrationEnablement.onChange((integrationId, enabled, wasDisabled) => {
     if (!enabled) {
       bus.discardPending(acceptsIntegrationEvent);
-      hub?.filterQueuedEvents(acceptsIntegrationEvent);
+      bus.forgetUsage(acceptsIntegrationSource);
+      metrics.rebaseline((sourceIntegrationId) => !acceptsIntegrationSource(sourceIntegrationId));
+      hub?.filterQueuedEvents(acceptsIntegrationEvent, acceptsAgent, acceptsSample, acceptsAlert);
     }
     const startedAt = enabled && wasDisabled ? new Date().toISOString() : undefined;
     for (const adapterId of registry.ids()) {
@@ -121,6 +128,9 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     undefined,
     undefined,
     () => metrics.read().samples,
+    acceptsAgent,
+    acceptsSample,
+    acceptsAlert,
   );
 
   let sourceAbort: AbortController | undefined;
@@ -344,7 +354,9 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
       return adapter ? { supportedVersions: adapter.supportedVersions, capabilities: adapter.getCapabilities() } : null;
     },
     automaticConnection: (integrationId: string, label?: string) =>
-      sessions.current()?.status === 'active' && (adapterIdFor(integrationId) || (mode === 'demo' && demoTools.has(integrationId)))
+      sessions.current()?.status === 'active' &&
+      integrationEnablement.get(integrationId)?.enabled === true &&
+      (adapterIdFor(integrationId) || (mode === 'demo' && demoTools.has(integrationId)))
         ? integrationConnection(integrationId, label)
         : null,
     setEnabled: (integrationId: string, _enabled: boolean, label?: string) => integrationConnection(integrationId, label),
@@ -389,8 +401,8 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
       localOnly,
     });
     registerIntegrationRoutes(app, snapshot, { ...integrationDeps, localOnly, enablement: integrationEnablement });
-    registerConversationRoutes(app, content, sessions);
-    registerAgentConversationRoutes(app, { content, sessions, snapshot });
+    registerConversationRoutes(app, content, sessions, (runtimeSessionId) => projection.acceptsRuntimeSession(runtimeSessionId));
+    registerAgentConversationRoutes(app, { content, sessions, snapshot, acceptsAgent });
     registerSettingsRoutes(app, snapshot, { settings: settingsService, auth, startupNetworkSettings: startupSettings });
     registerPairingRoutes(app, { auth });
     registerStreamRoutes(app, hub, auth);

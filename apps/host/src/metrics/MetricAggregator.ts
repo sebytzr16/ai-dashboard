@@ -49,6 +49,8 @@ interface AgentSeries {
   /** Monotonic token total across every observed delta for this agent. */
   cumulative: number;
   baselines: Map<string, number>;
+  /** True after a disable: the first cumulative value of any key is an opening baseline. */
+  rebaseline: boolean;
   /** Cumulative counters per usage key, used only for the estimated demo cost. */
   totals: Map<string, UsageTotals>;
   source: EventSource;
@@ -87,6 +89,7 @@ export class MetricAggregator {
   constructor(
     private readonly bucketSeconds = DEFAULT_BUCKET_SECONDS,
     private readonly readLimit = DEFAULT_READ_LIMIT,
+    private readonly isIntegrationEnabled: (integrationId: string) => boolean = () => true,
   ) {}
 
   apply(event: NormalizedEvent): void {
@@ -110,8 +113,11 @@ export class MetricAggregator {
     if (payload.usageMode === 'cumulative') {
       // The first cumulative observation of a key is the session's opening value;
       // count it from the implicit zero baseline so charts are not blank until a
-      // second update arrives. Later updates contribute only their advance.
-      delta = previous === undefined ? total : Math.max(0, total - previous);
+      // second update arrives. After a disable the first value is only the new
+      // opening baseline: it covers the disabled interval and must not become a delta.
+      delta = previous === undefined
+        ? (series.rebaseline ? 0 : total)
+        : Math.max(0, total - previous);
       // Delete then set so an actively reported key moves to the newest position and
       // the cap evicts the least recently used baseline instead of a live one.
       series.baselines.delete(baselineKey);
@@ -155,7 +161,8 @@ export class MetricAggregator {
     const samples: MetricSample[] = [];
     const now = new Date().toISOString();
     const nowSecond = Math.floor(Date.now() / 1000);
-    const agents = [...this.agents.values()];
+    const agents = [...this.agents.values()]
+      .filter((series) => this.isIntegrationEnabled(series.source.integrationId));
     const sessionBuckets = new Map<string, Map<number, Bucket>>();
     const sessionCosts = new Map<string, { amount: number; source: EventSource }>();
     // Each agent keeps a fair share of buckets; nothing is trimmed by a global front slice.
@@ -381,6 +388,19 @@ export class MetricAggregator {
     }
   }
 
+  /**
+   * Drops the cumulative baselines of matching integrations so a re-enabled
+   * source's first absolute counter is a fresh opening value, not a delta over
+   * activity observed while the integration was disabled.
+   */
+  rebaseline(matches: (integrationId: string) => boolean): void {
+    for (const series of this.agents.values()) {
+      if (!matches(series.source.integrationId)) continue;
+      series.baselines.clear();
+      series.rebaseline = true;
+    }
+  }
+
   count(): number {
     let total = 0;
     for (const series of this.agents.values()) {
@@ -401,7 +421,8 @@ export class MetricAggregator {
       if (oldest !== undefined) this.agents.delete(oldest);
     }
     const created: AgentSeries = {
-      workSessionId, agentId, buckets: [], current: null, cumulative: 0, baselines: new Map(), totals: new Map(), source,
+      workSessionId, agentId, buckets: [], current: null, cumulative: 0, baselines: new Map(),
+      rebaseline: false, totals: new Map(), source,
     };
     this.agents.set(key, created);
     return created;

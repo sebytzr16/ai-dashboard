@@ -146,18 +146,33 @@ describe('pairing submission', () => {
     expect(storage.key(0)).toBe('aidash.token');
   });
 
-  it('ignores a token response for an invitation replaced by another QR', async () => {
+  it('keeps the redeemed token when the invitation is replaced after the request was sent', async () => {
     const storage = stubBrowser();
     const replaced = new AbortController();
+    const onRequestSent = vi.fn();
     vi.stubGlobal('fetch', vi.fn(async () => {
+      // A second QR arrives while the host request is in flight.
       replaced.abort();
       return jsonResponse({ deviceId: 'dev-1', deviceToken: 'previous-token' }, 200);
     }));
-    const result = submitPairing({
+    const result = await submitPairing({
       secret: 'fragment-secret', confirmationCode: '654321', deviceName: 'Tablet',
-    }, 0, replaced.signal);
-    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
-    expect(storage.getItem('aidash.token')).toBeNull();
+    }, 0, replaced.signal, onRequestSent);
+    expect(onRequestSent).toHaveBeenCalledTimes(1);
+    expect(result.deviceToken).toBe('previous-token');
+    expect(storage.getItem('aidash.token')).toBe('previous-token');
+  });
+
+  it('does not redeem the invitation when the form was cancelled before sending', async () => {
+    stubBrowser();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await expect(submitPairing({
+      secret: 'fragment-secret', confirmationCode: '654321', deviceName: 'Tablet',
+    }, 0, cancelled.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
@@ -208,6 +223,14 @@ describe('pairing route', () => {
     expect(html).toContain('pattern="\\d{6}"');
     expect(html).toContain('Pair');
     expect(html).not.toContain('fragment-secret');
+  });
+
+  it('disables a replacement form while another pairing request is in flight', () => {
+    const normal = renderToStaticMarkup(<PairForm secret="fragment-secret" onPaired={noop} />);
+    expect(normal).not.toMatch(/<button[^>]*type="submit"[^>]*disabled/);
+
+    const blocked = renderToStaticMarkup(<PairForm secret="fragment-secret" blocked onPaired={noop} />);
+    expect(blocked).toMatch(/<button[^>]*type="submit"[^>]*disabled/);
   });
 });
 

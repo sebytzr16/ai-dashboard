@@ -249,11 +249,16 @@ export class Projection {
   private readonly projects = new Map<Id, Project>();
   private readonly alerts = new Map<Id, Alert>();
   private readonly notes: Note[] = [];
+  /** Integration label observed for each projected agent or runtime session id. */
+  private readonly agentIntegrations = new Map<Id, Id>();
   private throughHostSequence = 0;
   private workSessionId: string | null = null;
   private mode: 'demo' | 'live' = 'demo';
 
-  constructor(private readonly stalenessMs = DEFAULT_STALENESS_MS) {}
+  constructor(
+    private readonly stalenessMs = DEFAULT_STALENESS_MS,
+    private readonly isIntegrationEnabled: (integrationId: Id) => boolean = () => true,
+  ) {}
 
   setMode(mode: 'demo' | 'live'): void {
     this.mode = mode;
@@ -323,6 +328,7 @@ export class Projection {
     this.projects.clear();
     this.alerts.clear();
     this.notes.length = 0;
+    this.agentIntegrations.clear();
     this.workSessionId = workSessionId;
   }
 
@@ -362,7 +368,40 @@ export class Projection {
   }
 
   agentList(): AgentInstance[] {
-    return [...this.agents.values()];
+    return [...this.agents.values()].filter((agent) => this.isAgentVisible(agent.id));
+  }
+
+  /** True when the agent is unknown or belongs to an enabled integration. */
+  acceptsAgent(agentId: Id | undefined): boolean {
+    return agentId === undefined || this.isAgentVisible(agentId);
+  }
+
+  /** True when the runtime session is unknown or belongs to an enabled agent. */
+  acceptsRuntimeSession(runtimeSessionId: Id): boolean {
+    for (const agent of this.agents.values()) {
+      if (agent.runtimeSessionIds.includes(runtimeSessionId)) return this.isAgentVisible(agent.id);
+    }
+    return true;
+  }
+
+  private rememberIntegration(id: Id, integrationId: Id): void {
+    if (this.agentIntegrations.get(id) === integrationId) return;
+    this.agentIntegrations.delete(id);
+    this.agentIntegrations.set(id, integrationId);
+    while (this.agentIntegrations.size > MAX_AGENTS * 2) {
+      const oldest = this.agentIntegrations.keys().next().value;
+      if (oldest === undefined) break;
+      this.agentIntegrations.delete(oldest);
+    }
+  }
+
+  private integrationOf(agentId: Id): Id | null {
+    return this.agentIntegrations.get(agentId) ?? this.metrics.get(agentId)?.source?.integrationId ?? null;
+  }
+
+  private isAgentVisible(agentId: Id): boolean {
+    const integrationId = this.integrationOf(agentId);
+    return integrationId === null || this.isIntegrationEnabled(integrationId);
   }
 
   isEmpty(): boolean {
@@ -388,7 +427,7 @@ export class Projection {
     const tasks = closing ? [] : [...this.tasks.values()];
     const worktrees = closing ? [] : [...this.worktrees.values()];
     const projects = closing ? [] : [...this.projects.values()];
-    const alerts = closing ? [] : [...this.alerts.values()];
+    const alerts = closing ? [] : [...this.alerts.values()].filter((alert) => this.acceptsAgent(alert.agentId));
     return {
       schemaVersion: SCHEMA_VERSION,
       mode: this.mode,
@@ -408,7 +447,7 @@ export class Projection {
       tasks,
       worktrees,
       alerts,
-      notes: closing ? [] : [...this.notes],
+      notes: closing ? [] : this.notes.filter((note) => this.acceptsAgent(note.agentId)),
       rollups,
       samples: mergedSamples,
       recentEvents: closing ? [] : orderTimeline(recentEvents),
@@ -418,6 +457,7 @@ export class Projection {
   private touchAgent(event: NormalizedEvent): void {
     const id = event.agentId;
     if (!id) return;
+    this.rememberIntegration(id, event.source.integrationId);
     const previous = this.agents.get(id);
     if (!previous && this.agents.size >= MAX_AGENTS) return;
     const runtimeSessionIds = new Set(previous?.runtimeSessionIds ?? []);
@@ -587,6 +627,7 @@ export class Projection {
     if (!id) return;
     const metrics = this.metricsFor(id, event.workSessionId);
     const key = payload.usageKey ?? `${event.source.integrationId}:${event.source.connectionId}:${payload.model ?? ''}`;
+    this.rememberIntegration(id, event.source.integrationId);
     const previous = metrics.usage.get(key) ?? null;
     const next = tokensFromUsage(payload, previous, event);
     metrics.usage.delete(key);
@@ -610,6 +651,7 @@ export class Projection {
   private applyContext(event: NormalizedEvent, payload: EventPayloads['metric.context']): void {
     const id = event.agentId ?? event.runtimeSessionId;
     if (!id) return;
+    this.rememberIntegration(id, event.source.integrationId);
     const metrics = this.metricsFor(id, event.workSessionId);
     metrics.contextUsed = measuredNumber(
       payload.usedTokens,
@@ -728,7 +770,7 @@ export class Projection {
   }
 
   private materializeAgents(nowMs: number): AgentInstance[] {
-    return [...this.agents.values()].map((agent) => {
+    return [...this.agents.values()].filter((agent) => this.isAgentVisible(agent.id)).map((agent) => {
       const lastMs = timestampMs(agent.lastObservedAt ?? undefined);
       const silentMinutes = lastMs === null ? null : Math.max(0, Math.round((nowMs - lastMs) / 60_000));
       const stale = lastMs !== null && nowMs - lastMs > this.stalenessMs;
@@ -763,6 +805,9 @@ export class Projection {
     const groups: AgentGroup[] = [];
     for (const [parentId, list] of children) {
       const parent = this.agents.get(parentId);
+      // A group whose parent belongs to a disabled integration is not a view of
+      // that integration; hide it rather than expose the disabled parent's name.
+      if (parent && !this.isAgentVisible(parent.id)) continue;
       const runtimeSessionIds = new Set<Id>();
       for (const child of list) for (const id of child.runtimeSessionIds) runtimeSessionIds.add(id);
       groups.push({
@@ -798,7 +843,7 @@ export class Projection {
 
   private buildRollups(nowMs: number): MetricRollup[] {
     const rollups: MetricRollup[] = [];
-    const agentIds = [...this.agents.keys()];
+    const agentIds = [...this.agents.keys()].filter((id) => this.isAgentVisible(id));
 
     for (const id of agentIds) {
       const metrics = this.metrics.get(id) ?? null;
@@ -812,6 +857,7 @@ export class Projection {
     const projects = new Map<Id, Id[]>();
     const connections = new Map<Id, Id[]>();
     for (const agent of this.agents.values()) {
+      if (!this.isAgentVisible(agent.id)) continue;
       const projectId = agent.projectId ?? 'project:unknown';
       const projectList = projects.get(projectId) ?? [];
       projectList.push(agent.id);
@@ -880,6 +926,7 @@ export class Projection {
     const samples: MetricSample[] = [];
     const asOf = new Date(nowMs).toISOString();
     for (const [agentId, metrics] of this.metrics) {
+      if (!this.isAgentVisible(agentId)) continue;
       const used = metrics.contextUsed;
       if (!used || used.value === null) continue;
       const max = metrics.contextMax;
@@ -909,8 +956,10 @@ export class Projection {
 
     const providerTotals = new Map<string, { totals: Tokens; source: EventSource | null }>();
     const modelTotals = new Map<string, { totals: Tokens; source: EventSource | null }>();
+    const visibleMetrics = new Set([...this.metrics.keys()].filter((id) => this.isAgentVisible(id)));
     for (const [agentId, metrics] of this.metrics) {
-      if (this.coveredWithin(agentId, new Set(this.metrics.keys()))) continue;
+      if (!visibleMetrics.has(agentId)) continue;
+      if (this.coveredWithin(agentId, visibleMetrics)) continue;
       for (const record of metrics.usage.values()) {
         const provider = record.provider ?? 'unknown';
         const model = record.model ?? 'unknown';

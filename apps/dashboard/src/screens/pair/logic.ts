@@ -112,18 +112,25 @@ export interface PairingSubmission {
  * Exchanges the fragment secret plus the on-screen confirmation code for a device
  * token. The token is written only to TOKEN_STORAGE_KEY and never logged. Storage
  * is probed first so an unwritable browser never redeems the invitation.
+ *
+ * Once the request has been sent the signal no longer cancels the outcome: the host
+ * has already redeemed the invitation, so discarding the response would leave an
+ * orphan device. `onRequestSent` lets the caller record that boundary.
  */
 export async function submitPairing(
   input: PairingSubmission,
   priorInvitationRejections = 0,
   signal?: AbortSignal,
+  onRequestSent?: () => void,
 ): Promise<PairCompleteResponse> {
   if (!canWriteDeviceTokenStorage()) throw new Error(TOKEN_STORAGE_FAILED_MESSAGE);
+  signal?.throwIfAborted();
   const request: PairCompleteRequest = {
     code: input.secret,
     confirmationCode: input.confirmationCode.trim(),
     deviceName: input.deviceName.trim(),
   };
+  onRequestSent?.();
   const result = await completePairing(request).catch((error: unknown) => {
     const message = pairErrorMessage(error);
     if (isInvitationRejection(error) && priorInvitationRejections + 1 >= MAX_INVITATION_REJECTIONS) {
@@ -134,7 +141,6 @@ export async function submitPairing(
     }
     throw new Error(message);
   });
-  signal?.throwIfAborted();
   try {
     saveDeviceToken(result.deviceToken);
   } catch {

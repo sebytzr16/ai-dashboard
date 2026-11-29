@@ -161,7 +161,9 @@ export function buildIntegrationRows(
       lastSeen: detection?.lastSeen ?? health?.lastEventAt ?? null,
       capabilities: tool.capabilities,
       enabled,
-      canToggle: enabled || detection?.found === true,
+      // A known host catalog tool may be enabled even when discovery is degraded,
+      // because the switch submits an explicit request the host validates itself.
+      canToggle: enabled || detection?.found === true || data?.discovery === 'degraded',
       state,
       label: chip.label,
       reason,
