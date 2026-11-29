@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type {
-  AgentInstance, Alert, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Task, Worktree,
+  AgentInstance, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Task, Worktree,
 } from '@aidash/contracts';
 import { useDashboard } from '../../src/store';
 import { PRIVACY_PLACEHOLDER } from '../../src/store/privacy';
@@ -70,21 +70,6 @@ function task(id: string, status: Task['status'], overrides: Partial<Task> = {})
     title: `Task ${id}`,
     status,
     ...overrides,
-  };
-}
-
-function alert(id: string, projectId?: string): Alert {
-  return {
-    id,
-    ruleId: 'rule:1',
-    title: `Alert ${id}`,
-    severity: 'warning',
-    state: 'active',
-    raisedAt: '2026-11-28T09:59:00.000Z',
-    acknowledged: false,
-    suppressed: false,
-    workSessionId: 'ws1',
-    ...(projectId === undefined ? {} : { projectId }),
   };
 }
 
@@ -472,21 +457,14 @@ describe('workflow project scope', () => {
     expect(inProjectScope('p2', 'p1')).toBe(false);
     expect(inProjectScope('p2', null)).toBe(true);
 
-    useDashboard.getState().reset();
-    useDashboard.getState().setPrivacyMode(false);
-    useDashboard.getState().applySnapshot(makeSnapshot({
-      agents: [agent('a1', 'active', { projectId: 'p1' })],
-      tasks: [
-        task('t1', 'active', { title: 'Unattributed task' }),
-        task('t2', 'active', { title: 'Other project task', projectId: 'p2' }),
-      ],
-      alerts: [alert('unattributed'), alert('other', 'p2')],
-    }));
-    useDashboard.getState().selectProject('p1');
-    const html = renderToStaticMarkup(<Workflow />);
-    expect(html).toContain('Unattributed task');
-    expect(html).not.toContain('Other project task');
-    expect(html).toContain('1 warning');
+    // The full-screen assertion for this case lives in workflow-render.test.tsx:
+    // zustand serves server renders from getInitialState(), so seeding the real store
+    // through applySnapshot cannot reach the screen.
+    const scopedTasks = [
+      task('t1', 'active', { title: 'Unattributed task' }),
+      task('t2', 'active', { title: 'Other project task', projectId: 'p2' }),
+    ].filter((candidate) => inProjectScope(candidate.projectId, 'p1'));
+    expect(scopedTasks.map((candidate) => candidate.id)).toEqual(['t1']);
   });
 
   it('caches block times per event batch and derives hints from them', () => {

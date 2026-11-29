@@ -3,10 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type {
   AgentInstance, DashboardSnapshot, Measured, MetricRollup, MetricSample, NormalizedEvent, Project,
 } from '@aidash/contracts';
-import { useDashboard } from '../../src/store';
 import { METRIC_NAMES, seriesKey } from '../../src/store/metrics';
 import type { MetricPoint } from '../../src/store/metrics';
-import { Performance } from '../../src/screens/performance';
 import { LatencyPanel, PerformanceKpiRow, QuotaPanel } from '../../src/screens/performance/parts';
 import { BarBreakdown } from '../../src/components/charts/BarBreakdown';
 import {
@@ -339,27 +337,9 @@ describe('performance scoping', () => {
     expect(totals.total.quality).toBe('unavailable');
   });
 
-  it('suppresses the WorkSession cost estimate once the view is project scoped', () => {
-    const scopedAgent = agent('a1', { projectId: 'p1' });
-    useDashboard.getState().reset();
-    useDashboard.getState().applySnapshot(makeSnapshot({
-      agents: [scopedAgent],
-      projects: [project],
-      rollups: [
-        rollup('a1', { totalTokens: measured(1000) }),
-        projectRollup({ totalTokens: measured(1000) }),
-      ],
-      samples: [costSample(1.5)],
-    }));
-
-    const unscoped = renderToStaticMarkup(<Performance />);
-    expect(unscoped).toContain('$1.50');
-
-    useDashboard.getState().selectProject('p1');
-    const scoped = renderToStaticMarkup(<Performance />);
-    expect(scoped).not.toContain('$1.50');
-  });
-
+  // The full-screen assertion for this case lives in performance-render.test.tsx:
+  // zustand serves server renders from getInitialState(), so seeding the real store
+  // through applySnapshot cannot reach the screen.
   it('does not borrow another project pseudonym for a missing project entry', () => {
     expect(projectOptionLabel('p1', [project], true)).toBe('Project 1');
     expect(projectOptionLabel('ghost', [project], true)).toBe('Hidden');
