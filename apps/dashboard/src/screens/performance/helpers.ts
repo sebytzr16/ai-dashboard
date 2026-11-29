@@ -570,7 +570,7 @@ export type RateMeasurement = 'streaming' | 'average' | 'series' | 'absent';
 /** Short badge text; the KPI tiles and the Live speed header are narrow. */
 export const RATE_LABEL: Readonly<Record<RateMeasurement, string>> = {
   streaming: 'Streaming measured',
-  average: 'Per completion',
+  average: 'Per req.',
   series: 'Session series',
   absent: 'Absent',
 };

@@ -12,6 +12,11 @@ import type { TimelineCategory } from './helpers';
 const EMPTY_AGENTS: readonly AgentInstance[] = [];
 /** The strip is a glance, not the timeline screen: the Overview caps the rows. */
 export const TIMELINE_STRIP_MAX_ROWS = 6;
+/**
+ * Tall portrait workstation monitors (1080x1920) give the strip ~32 % of the
+ * Overview height, so the measured row count must win over the tablet cap.
+ */
+const TALL_PORTRAIT_QUERY = '(orientation: portrait) and (min-height: 1700px)';
 
 const FILTERS: readonly { value: TimelineCategory | 'all'; label: string }[] = [
   { value: 'all', label: 'All events' },
@@ -53,7 +58,11 @@ export function TimelineStrip({ maxRows = TIMELINE_STRIP_MAX_ROWS }: TimelineStr
       const listStyles = window.getComputedStyle(body.querySelector('.timeline-list') ?? body);
       const gap = Number.parseFloat(listStyles.rowGap || listStyles.gap) || 0;
       const fit = Math.max(1, Math.floor((bodyHeight + gap) / (rowHeight + gap)));
-      setFitRows(landscape ? fit : Math.min(4, fit));
+      // Portrait keeps four rows on a tablet; a tall portrait monitor shows the
+      // measured count, matching its 32 % strip in overview.css.
+      const tallPortrait = typeof window.matchMedia === 'function'
+        && window.matchMedia(TALL_PORTRAIT_QUERY).matches;
+      setFitRows(landscape || tallPortrait ? fit : Math.min(4, fit));
     };
     measure();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);

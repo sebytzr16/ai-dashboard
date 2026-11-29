@@ -517,3 +517,25 @@
     max-width: 100%;
   }
 }
+
+/* ---------- wide workstation screens ---------- */
+
+/*
+ * WIDE-SCREEN: 1920/2560 monitors. The KPI tiles become one full-width row of
+ * eight instead of two rows of four, and the chart/breakdown cards keep two
+ * columns even if the page container query has not applied. The tablet
+ * (<=1280 px) never matches this block, so its 4-up tiles stay as measured.
+ */
+@media (min-width: 1600px) {
+  .performance-page .stat-grid.perf-kpis {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+
+  .performance-page .perf-panels {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .performance-page .perf-wide {
+    grid-column: 1 / -1;
+  }
+}

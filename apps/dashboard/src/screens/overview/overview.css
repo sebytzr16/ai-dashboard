@@ -412,3 +412,24 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+/* ---------- tall portrait workstation monitors ---------- */
+
+/*
+ * WIDE-SCREEN: a 1080x1920 portrait monitor stacks the 2x2 panels above the
+ * timeline, but the strip used to keep only ~185 px (about four rows). A 32 %
+ * row gives it back its share of the height while the panels keep the rest.
+ * The tablet portrait (800x1156) and every phone never match this block; the
+ * fourth-row cap is lifted in the same query so the measured rows can grow.
+ * `max-width: 1099px` keeps the landscape right-hand timeline column intact
+ * on any wider-than-1100px portrait window.
+ */
+@media (orientation: portrait) and (min-height: 1700px) and (max-width: 1099px) {
+  .page.overview-fit {
+    grid-template-rows: auto minmax(0, 1fr) minmax(0, 32%);
+  }
+
+  .page.overview-fit > .overview-timeline .timeline-row:nth-child(n + 5) {
+    display: grid;
+  }
+}

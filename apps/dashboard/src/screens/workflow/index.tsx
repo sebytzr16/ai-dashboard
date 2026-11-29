@@ -214,142 +214,146 @@ export function Workflow() {
 
           <BottleneckBanner hint={hint} />
 
-          <WorkflowTaskList
-            tasks={tasks}
-            agents={agents}
-            worktrees={worktrees}
-            privacyMode={privacyMode}
-            maskIndex={maskIndex}
-            selectedAgentId={selectedAgentId}
-            stage={stage}
-            onSelectAgent={setPickedAgentId}
-            onClearStage={() => setStage(null)}
-          />
-
-          <div className="wf-primary">
-            <Panel
-              className="wf-agent-card"
-              title={(
-                <span className="wf-agent-title">
-                  <span className="wf-avatar" aria-hidden="true"><Bot size={18} /></span>
-                  <span className="truncate" title={selectedName ?? 'No agent selected'}>{selectedName ?? 'No agent selected'}</span>
-                </span>
-              )}
-              subtitle={selectedAgent
-                ? selectedAgent.role ?? selectedAgent.model ?? selectedAgent.provider ?? 'Agent'
-                : 'Tap an agent to inspect it'}
-              badge={selectedAgent ? (
-                <StatusChip
-                  status={selectedAgent.status}
-                  {...(selectedAgent.activity ? { label: selectedAgent.activity } : {})}
-                />
-              ) : null}
-              actions={selectedAgent ? (
-                <button type="button" className="btn btn-quiet xs" onClick={() => openChat(selectedAgent.id)}>
-                  <MessageSquare size={14} aria-hidden="true" /> Open chat
-                </button>
-              ) : null}
-            >
-              {!selectedAgent ? (
-                <EmptyState
-                  title="No agent selected"
-                  description="Pick an agent from the task list or the relationship list to see its throughput, context and worktree."
-                  icon={<Users size={20} />}
-                />
-              ) : (
-                <div className="wf-agent-body">
-                  <div className="wf-agent-meta">
-                    <div className="wf-agent-meta-item">
-                      <span className="metric-label">Worktree</span>
-                      <span className="truncate">
-                        {git?.branch ? <Tag tone="iris" title={git.branch}>{git.branch}</Tag> : <span className="faint">—</span>}
-                      </span>
-                    </div>
-                    <div className="wf-agent-meta-item">
-                      <span className="metric-label">Current task</span>
-                      <span
-                        className="truncate"
-                        {...(privacyMode || currentTask === undefined ? {} : { title: currentTask.title })}
-                      >
-                        {currentTaskTitle ?? 'No task reported'}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="wf-agent-stats">
-                    <div className="metric-block">
-                      <span className="metric-label">Tokens/s</span>
-                      <span className="metric-value">
-                        <MeasuredValue
-                          value={rateDelta.current ?? selectedRollup?.tokensPerSecond.value ?? null}
-                          format={formatCompact}
-                          unit="t/s"
-                          unavailableReason="No throughput samples in this window"
-                        />
-                        {rateDelta.percent !== null ? (
-                          <span className="metric-delta" data-direction={deltaDirection(rateDelta.percent)}>
-                            {rateDelta.percent >= 0 ? '+' : ''}{formatPercent(rateDelta.percent)}
-                          </span>
-                        ) : null}
-                      </span>
-                    </div>
-                    <div className="metric-block">
-                      <span className="metric-label">Tokens total</span>
-                      <span className="metric-value">
-                        <MeasuredValue
-                          value={tokenChange.current ?? selectedRollup?.totalTokens.value ?? null}
-                          format={formatCompact}
-                          unavailableReason="Token totals are not reported for this agent"
-                        />
-                        {tokenChange.delta !== null ? (
-                          <span className="metric-delta" data-direction={deltaDirection(tokenChange.delta)}>
-                            {tokenChange.delta >= 0 ? '+' : ''}{formatCompact(tokenChange.delta)}
-                            {tokenChange.percent !== null ? ` (${formatPercent(tokenChange.percent)})` : ''}
-                          </span>
-                        ) : null}
-                        <QualityBadge
-                          quality={selectedRollup?.totalTokens.quality ?? 'unavailable'}
-                          {...(selectedRollup?.totalTokens.asOf === undefined ? {} : { asOf: selectedRollup.totalTokens.asOf })}
-                        />
-                      </span>
-                    </div>
-                  </div>
-
-                  <AgentContextSummary context={context} />
-
-                  <div className="wf-agent-chart">
-                    <div className="agent-chart-head">
-                      <span>Tokens/s · last 10 min</span>
-                      <span>
-                        Avg: <MeasuredValue value={rateDelta.average} format={formatCompact} unit="t/s" unavailableReason="No throughput samples in this window" />
-                      </span>
-                    </div>
-                    <AgentTrend
-                      points={recentRate}
-                      label={`${selectedName ?? 'Agent'} tokens per second, last 10 minutes`}
-                    />
-                  </div>
-                </div>
-              )}
-            </Panel>
-
-            <GitPanel data={git} />
-          </div>
-
-          <Panel
-            title="Agent relationships"
-            subtitle="Built from reported parent/child links; flat agents stay flat"
-            collapsible={{ storageKey: 'workflow.relationships', total: relationshipCount }}
-          >
-            <RelationshipList
-              nodes={nodes}
+          {/* Pairing wrapper: `display: contents` below 1600px, a 2-column grid above. */}
+          <div className="wf-grid">
+            <WorkflowTaskList
+              tasks={tasks}
+              agents={agents}
+              worktrees={worktrees}
               privacyMode={privacyMode}
               maskIndex={maskIndex}
               selectedAgentId={selectedAgentId}
-              reviewerAgentIds={reviewers}
+              stage={stage}
               onSelectAgent={setPickedAgentId}
+              onClearStage={() => setStage(null)}
             />
-          </Panel>
+
+            <div className="wf-primary">
+              <Panel
+                className="wf-agent-card"
+                title={(
+                  <span className="wf-agent-title">
+                    <span className="wf-avatar" aria-hidden="true"><Bot size={18} /></span>
+                    <span className="truncate" title={selectedName ?? 'No agent selected'}>{selectedName ?? 'No agent selected'}</span>
+                  </span>
+                )}
+                subtitle={selectedAgent
+                  ? selectedAgent.role ?? selectedAgent.model ?? selectedAgent.provider ?? 'Agent'
+                  : 'Tap an agent to inspect it'}
+                badge={selectedAgent ? (
+                  <StatusChip
+                    status={selectedAgent.status}
+                    {...(selectedAgent.activity ? { label: selectedAgent.activity } : {})}
+                  />
+                ) : null}
+                actions={selectedAgent ? (
+                  <button type="button" className="btn btn-quiet xs" onClick={() => openChat(selectedAgent.id)}>
+                    <MessageSquare size={14} aria-hidden="true" /> Open chat
+                  </button>
+                ) : null}
+              >
+                {!selectedAgent ? (
+                  <EmptyState
+                    title="No agent selected"
+                    description="Pick an agent from the task list or the relationship list to see its throughput, context and worktree."
+                    icon={<Users size={20} />}
+                  />
+                ) : (
+                  <div className="wf-agent-body">
+                    <div className="wf-agent-meta">
+                      <div className="wf-agent-meta-item">
+                        <span className="metric-label">Worktree</span>
+                        <span className="truncate">
+                          {git?.branch ? <Tag tone="iris" title={git.branch}>{git.branch}</Tag> : <span className="faint">—</span>}
+                        </span>
+                      </div>
+                      <div className="wf-agent-meta-item">
+                        <span className="metric-label">Current task</span>
+                        <span
+                          className="truncate"
+                          {...(privacyMode || currentTask === undefined ? {} : { title: currentTask.title })}
+                        >
+                          {currentTaskTitle ?? 'No task reported'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="wf-agent-stats">
+                      <div className="metric-block">
+                        <span className="metric-label">Tokens/s</span>
+                        <span className="metric-value">
+                          <MeasuredValue
+                            value={rateDelta.current ?? selectedRollup?.tokensPerSecond.value ?? null}
+                            format={formatCompact}
+                            unit="t/s"
+                            unavailableReason="No throughput samples in this window"
+                          />
+                          {rateDelta.percent !== null ? (
+                            <span className="metric-delta" data-direction={deltaDirection(rateDelta.percent)}>
+                              {rateDelta.percent >= 0 ? '+' : ''}{formatPercent(rateDelta.percent)}
+                            </span>
+                          ) : null}
+                        </span>
+                      </div>
+                      <div className="metric-block">
+                        <span className="metric-label">Tokens total</span>
+                        <span className="metric-value">
+                          <MeasuredValue
+                            value={tokenChange.current ?? selectedRollup?.totalTokens.value ?? null}
+                            format={formatCompact}
+                            unavailableReason="Token totals are not reported for this agent"
+                          />
+                          {tokenChange.delta !== null ? (
+                            <span className="metric-delta" data-direction={deltaDirection(tokenChange.delta)}>
+                              {tokenChange.delta >= 0 ? '+' : ''}{formatCompact(tokenChange.delta)}
+                              {tokenChange.percent !== null ? ` (${formatPercent(tokenChange.percent)})` : ''}
+                            </span>
+                          ) : null}
+                          <QualityBadge
+                            quality={selectedRollup?.totalTokens.quality ?? 'unavailable'}
+                            {...(selectedRollup?.totalTokens.asOf === undefined ? {} : { asOf: selectedRollup.totalTokens.asOf })}
+                          />
+                        </span>
+                      </div>
+                    </div>
+
+                    <AgentContextSummary context={context} />
+
+                    <div className="wf-agent-chart">
+                      <div className="agent-chart-head">
+                        <span>Tokens/s · last 10 min</span>
+                        <span>
+                          Avg: <MeasuredValue value={rateDelta.average} format={formatCompact} unit="t/s" unavailableReason="No throughput samples in this window" />
+                        </span>
+                      </div>
+                      <AgentTrend
+                        points={recentRate}
+                        label={`${selectedName ?? 'Agent'} tokens per second, last 10 minutes`}
+                      />
+                    </div>
+                  </div>
+                )}
+              </Panel>
+
+              <GitPanel data={git} />
+            </div>
+
+            <Panel
+              className="wf-relationships"
+              title="Agent relationships"
+              subtitle="Built from reported parent/child links; flat agents stay flat"
+              collapsible={{ storageKey: 'workflow.relationships', total: relationshipCount }}
+            >
+              <RelationshipList
+                nodes={nodes}
+                privacyMode={privacyMode}
+                maskIndex={maskIndex}
+                selectedAgentId={selectedAgentId}
+                reviewerAgentIds={reviewers}
+                onSelectAgent={setPickedAgentId}
+              />
+            </Panel>
+          </div>
 
           {selectedAgentId ? (
             <AgentEventsSection
