@@ -63,7 +63,7 @@ export function registerPairingRoutes(app: FastifyInstance, { auth }: PairingRou
   app.post('/api/v1/pair/complete', { bodyLimit: 2_048 }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     // Not paired yet: validate Host/Origin only (CSRF and rebinding defense),
-    // then rate-limit by source address inside the service.
+    // then apply the per-address and global limits inside the service.
     if (!auth.checkRequestOrigin(request)) {
       return reply.code(403).send({ code: 'forbidden', message: 'Request not authorized' });
     }
@@ -80,7 +80,7 @@ export function registerPairingRoutes(app: FastifyInstance, { auth }: PairingRou
           typeof body.deviceName !== 'string') throw new BadRequest();
       completeRequest = { code, confirmationCode: body.confirmationCode, deviceName: body.deviceName };
     } catch (error) {
-      // Malformed pairing attempts still count toward the per-address limit.
+      // Invalid pairing payloads count toward both limits.
       if (error instanceof AuthError) {
         if (!auth.consumePairingAttempt(address)) {
           return reply.code(429).send({ code: 'rate_limited', message: 'Too many pairing attempts; try again later' });

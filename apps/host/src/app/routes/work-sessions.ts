@@ -2,7 +2,6 @@ import type {
   CurrentWorkSessionResponse, EndWorkSessionRequest, StartWorkSessionRequest, StartWorkSessionResponse,
 } from '@aidash/contracts';
 import type { FastifyInstance, onRequestHookHandler } from 'fastify';
-import { requireLoopback } from '../../auth/request.js';
 import type { WorkSessionManager } from '../../privacy/WorkSessionManager.js';
 
 interface StartBody {
@@ -17,7 +16,7 @@ interface EndBody {
 
 export interface WorkSessionRouteOptions {
   aggregateHistoryEnabled?: boolean;
-  localOnly?: onRequestHookHandler;
+  localOnly: onRequestHookHandler;
 }
 
 function isOptionalBoolean(value: unknown): value is boolean | undefined {
@@ -29,11 +28,12 @@ export function registerWorkSessionRoutes(
   sessions: WorkSessionManager,
   startDemo: (options: StartWorkSessionRequest) => Promise<void>,
   publishBoundary: (closed?: { id: string; at: string }) => void,
-  options: WorkSessionRouteOptions = {},
+  options: WorkSessionRouteOptions,
 ): void {
+  if (!options?.localOnly) throw new Error('WorkSession routes require a local authorization hook');
   app.get('/api/v1/work-sessions/current', (): CurrentWorkSessionResponse => ({ workSession: sessions.current() }));
 
-  app.post<{ Body: StartBody }>('/api/v1/work-sessions/start', { onRequest: options.localOnly ?? requireLoopback }, async (request, reply) => {
+  app.post<{ Body: StartBody }>('/api/v1/work-sessions/start', { onRequest: options.localOnly }, async (request, reply) => {
     if (sessions.current()) return reply.code(409).send({ code: 'session_exists', message: 'A WorkSession already exists' });
     const body = request.body ?? {};
     if (!isOptionalBoolean(body.captureContent) || !isOptionalBoolean(body.retainAnonymousAggregates)) {

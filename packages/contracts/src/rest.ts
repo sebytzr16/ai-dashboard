@@ -98,7 +98,10 @@ export interface DashboardSettings {
   alertSound: boolean;
   suppressedAlertRules: readonly Id[];
 }
-export type SettingsResponse = DashboardSettings;
+export type SettingsResponse = DashboardSettings & {
+  /** Saved listener settings differ from the settings loaded at host startup. */
+  restartRequired?: boolean;
+};
 export type UpdateSettingsRequest = Partial<DashboardSettings>;
 export interface PairBeginRequest { label?: string }
 /** The host displays the six-digit code separately from the pairing URL. */

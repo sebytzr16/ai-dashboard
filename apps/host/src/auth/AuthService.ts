@@ -53,7 +53,8 @@ export type Admission =
 interface Invitation {
   confirmationCode: string;
   expiresAtMs: number;
-  state: 'pending' | 'reserved' | 'used';
+  failedCodes: number;
+  state: 'pending' | 'reserved';
 }
 
 interface StoredDevice {
@@ -74,6 +75,8 @@ const DEFAULT_MAX_INVITATIONS = 32;
 const DEFAULT_MAX_DEVICES = 32;
 const PAIRING_LIMIT = 5;
 const PAIRING_WINDOW_MS = 60_000;
+const GLOBAL_PAIRING_LIMIT = 30;
+const MAX_INVITATION_FAILURES = 3;
 const AUTH_FAILURE_LIMIT = 10;
 const AUTH_FAILURE_WINDOW_MS = 60_000;
 const LAST_SEEN_PERSIST_MS = 5_000;
@@ -115,6 +118,8 @@ export class AuthService {
   private readonly maxDevices: number;
   private readonly now: () => number;
   private readonly pairingLimiter: SlidingWindowLimiter;
+  private pairingWindowEndsAt = Number.NEGATIVE_INFINITY;
+  private pairingAttempts = 0;
   private readonly failureLimiter: SlidingWindowLimiter;
   private readonly invitations = new Map<string, Invitation>();
   private devices = new Map<string, StoredDevice>();
@@ -170,6 +175,7 @@ export class AuthService {
     const invitation: Invitation = {
       confirmationCode: randomInt(0, 1_000_000).toString().padStart(6, '0'),
       expiresAtMs,
+      failedCodes: 0,
       state: 'pending',
     };
     this.invitations.set(digestHex, invitation);
@@ -187,16 +193,14 @@ export class AuthService {
    * digest. A reservation excludes concurrent replays during persistence.
    */
   async complete(request: CompletePairingInput, remoteAddress: string): Promise<PairCompleteResponse> {
-    const address = normalizeRemoteAddress(remoteAddress);
-    if (!this.pairingLimiter.consume(address)) {
+    if (!this.consumePairingAttempt(remoteAddress)) {
       throw new AuthError('rate_limited', 429, 'Too many pairing attempts; try again later');
     }
     const code = 'code' in request ? request.code : request.secret;
     if (typeof code !== 'string' || !SECRET_PATTERN.test(code)) {
       throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
     }
-    if (!validText(request.deviceName, 64) || typeof request.confirmationCode !== 'string' ||
-        !/^\d{6}$/.test(request.confirmationCode)) {
+    if (!validText(request.deviceName, 64) || typeof request.confirmationCode !== 'string') {
       throw new AuthError('invalid_request', 400, 'Pairing request is invalid');
     }
     const deviceName = request.deviceName.trim();
@@ -205,16 +209,13 @@ export class AuthService {
     // or retained; the lookup is a hash-table hit, not a byte comparison oracle.
     const invitation = this.invitations.get(digestHex);
     const now = this.now();
-    if (invitation === undefined) {
+    if (invitation === undefined || invitation.state !== 'pending' || now >= invitation.expiresAtMs) {
       throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
     }
-    if (invitation.state === 'used') throw new AuthError('invitation_used', 409, 'Pairing invitation is invalid');
-    if (invitation.state === 'reserved') throw new AuthError('invitation_pending', 409, 'Pairing is in progress');
-    if (now >= invitation.expiresAtMs) {
-      this.invitations.delete(digestHex);
-      throw new AuthError('invitation_expired', 410, 'Pairing invitation has expired');
-    }
-    if (!timingSafeEqual(Buffer.from(request.confirmationCode), Buffer.from(invitation.confirmationCode))) {
+    if (!/^\d{6}$/.test(request.confirmationCode) ||
+        !timingSafeEqual(Buffer.from(request.confirmationCode), Buffer.from(invitation.confirmationCode))) {
+      invitation.failedCodes += 1;
+      if (invitation.failedCodes >= MAX_INVITATION_FAILURES) this.invitations.delete(digestHex);
       throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
     }
     const deviceToken = randomBytes(32).toString('base64url');
@@ -235,7 +236,7 @@ export class AuthService {
         next.set(device.deviceId, device);
         await this.writeDevices(next);
         this.devices = next;
-        invitation.state = 'used';
+        this.invitations.delete(digestHex);
         return { deviceId: device.deviceId, deviceToken };
       });
     } catch (error) {
@@ -244,9 +245,17 @@ export class AuthService {
     }
   }
 
-  /** Consume one pairing attempt (malformed requests count too). False means rate limited. */
+  /** Apply both pairing budgets, including payloads rejected by the pairing handler. */
   consumePairingAttempt(remoteAddress: string): boolean {
-    return this.pairingLimiter.consume(normalizeRemoteAddress(remoteAddress));
+    const now = this.now();
+    if (now >= this.pairingWindowEndsAt) {
+      this.pairingWindowEndsAt = now + PAIRING_WINDOW_MS;
+      this.pairingAttempts = 0;
+    }
+    if (this.pairingAttempts >= GLOBAL_PAIRING_LIMIT ||
+        !this.pairingLimiter.consume(normalizeRemoteAddress(remoteAddress))) return false;
+    this.pairingAttempts += 1;
+    return true;
   }
 
   /** Revoke a device; deleting an absent device is a successful no-op. */

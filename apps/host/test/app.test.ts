@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -161,6 +161,11 @@ describe('loopback demo', () => {
     expect(patch.statusCode).toBe(200);
     try {
       expect((await app.inject('/api/v1/snapshot')).statusCode).toBe(401);
+      const privateRoute = await app.inject('/api/v1/conversations/runtime-1?limit=1');
+      expect(privateRoute.statusCode).toBe(401);
+      expect(privateRoute.headers['cache-control']).toBe('no-store');
+      expect((await app.inject('/api/v1/health?probe=1')).statusCode).toBe(200);
+      expect((await app.inject({ method: 'POST', url: '/api/v1/work-sessions/start', payload: {} })).statusCode).toBe(401);
       const paired = await completePairing(invitation);
       const response = await app.inject({
         url: '/api/v1/snapshot', remoteAddress: LAN_CLIENT,
@@ -186,6 +191,17 @@ describe('loopback demo', () => {
       expect(updated.json()).toMatchObject({ resourceSampling: !original });
     } finally {
       await settings.update({ resourceSampling: original });
+    }
+  });
+
+  it('reports a pending restart when turning LAN off while it is active', async () => {
+    try {
+      const patch = await app.inject({ method: 'PATCH', url: '/api/v1/settings', payload: { lanEnabled: false } });
+      expect(patch.statusCode).toBe(200);
+      expect(patch.json()).toMatchObject({ lanEnabled: false, restartRequired: true });
+      expect((await app.inject('/api/v1/capabilities')).json()).toMatchObject({ lan: true });
+    } finally {
+      await settings.update({ lanEnabled: true });
     }
   });
 
@@ -262,6 +278,38 @@ describe('loopback demo', () => {
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ code: 'invalid_request', message: 'Request is invalid' });
   });
+});
+
+it('blocks framing of the dashboard, SPA fallback and static assets', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aidash-static-'));
+  const staticRoot = join(directory, 'dashboard');
+  mkdirSync(staticRoot);
+  const index = join(staticRoot, 'index.html');
+  const script = join(staticRoot, 'app.js');
+  writeFileSync(index, '<!doctype html><title>Dashboard</title>');
+  writeFileSync(script, 'void 0;');
+  let host: Awaited<ReturnType<typeof buildApp>> | undefined;
+  try {
+    host = await buildApp({ mode: 'demo', dataDir: directory, staticRoot });
+    for (const url of ['/', '/settings', '/app.js']) {
+      const response = await host.inject(url);
+      expect(response.statusCode).toBe(200);
+      expect(response.headers).toMatchObject({
+        'x-frame-options': 'DENY',
+        'content-security-policy': "frame-ancestors 'none'",
+        'x-content-type-options': 'nosniff',
+      });
+    }
+    const api = await host.inject('/api/v1/health');
+    expect(api.statusCode).toBe(200);
+    expect(api.headers['x-frame-options']).toBeUndefined();
+  } finally {
+    await host?.close();
+    rmSync(index, { force: true });
+    rmSync(script, { force: true });
+    rmdirSync(staticRoot);
+    removeDataDir(directory);
+  }
 });
 
 it('closes an active stream and a stalled HTTP connection during host shutdown', async () => {

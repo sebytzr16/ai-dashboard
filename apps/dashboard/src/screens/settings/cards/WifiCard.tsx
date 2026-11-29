@@ -1,6 +1,6 @@
 import { QrCode, WifiOff } from 'lucide-react';
 import { useEffect, useReducer, useState } from 'react';
-import type { DashboardSettings, PairedDeviceSummary } from '@aidash/contracts';
+import type { DashboardSettings, PairedDeviceSummary, SettingsResponse } from '@aidash/contracts';
 import { ConfirmDialog, Panel, StatusChip, Tag, formatRelativeAge } from '../../../components/ui';
 import { beginPairing, loadPairedDevices, revokePairedDevice } from '../api';
 import {
@@ -12,7 +12,7 @@ import { useSettingsSave } from '../useSettingsSave';
 import { FieldRow, InlineSpinner, SavingStatus, SettingToggle, SettingsError } from '../ui';
 
 export interface WifiCardProps {
-  settings: DashboardSettings;
+  settings: SettingsResponse;
   hostname: string;
   onSaved: (settings: DashboardSettings) => void;
 }
@@ -132,7 +132,9 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
       subtitle="Tablet and devices on your local network"
       badge={(
         <span className="settings-status-inline">
-          <StatusChip status={settings.lanEnabled ? 'active' : 'idle'} label={settings.lanEnabled ? 'LAN enabled' : 'Loopback only'} />
+          {settings.restartRequired
+            ? <StatusChip status="idle" label="Restart the host to apply" />
+            : <StatusChip status={settings.lanEnabled ? 'active' : 'idle'} label={settings.lanEnabled ? 'LAN enabled' : 'Loopback only'} />}
           <span className="xs muted">{deviceCountLabel(deviceCount)}</span>
         </span>
       )}
@@ -142,7 +144,7 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
       <div className="settings-stack">
         <SettingToggle
           title="Local network (LAN)"
-          help="The host stays on 127.0.0.1 until you enable LAN access. Only this dashboard is exposed, never the coding tools."
+          help="Restart the host after enabling or disabling LAN access. LAN access exposes only this dashboard."
           checked={settings.lanEnabled}
           busy={savingKey === 'lanEnabled'}
           onChange={(next) => { void save('lanEnabled', { lanEnabled: next }); }}
@@ -150,7 +152,7 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
         <FieldRow
           label="Network interface"
           htmlFor="settings-lan-interface"
-          help="The host binds the saved interface. Automatic uses the primary local address."
+          help="The host uses the saved interface after restart."
         >
           <select
             id="settings-lan-interface"

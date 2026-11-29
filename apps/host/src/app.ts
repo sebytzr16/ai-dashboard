@@ -50,7 +50,8 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   const mode = config.mode ?? resolveMode();
   const app = fastify({ logger: false, bodyLimit: 16_384 });
   const settingsService = config.settings ?? new SettingsService(config.dataDir !== undefined ? { dataDir: config.dataDir } : {});
-  let currentSettings: DashboardSettings = settingsService.read();
+  const startupSettings = settingsService.read();
+  let currentSettings: DashboardSettings = startupSettings;
   const port = config.port ?? currentSettings.port ?? DEFAULT_PORT;
   const lanAddress = resolveLanAddress(currentSettings, config.bindAddress);
   const listeners = createHostListeners(app, lanAddress);
@@ -266,10 +267,11 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     metrics.count() === 0 && alerts.count() === 0);
 
   async function authorizeRequest(request: FastifyRequest, reply: FastifyReply) {
-    const path = request.url.split('?')[0] ?? request.url;
-    const isApi = path.startsWith('/api/');
+    const path = request.routeOptions.url;
+    // Keep authentication on unknown API URLs that fall through to static or 404 handling.
+    const isApi = path?.startsWith('/api/') || request.url.startsWith('/api/');
     if (isApi) reply.header('Cache-Control', 'no-store');
-    if (!isApi || PUBLIC_API_PATHS.has(path)) {
+    if (!isApi || (path !== undefined && PUBLIC_API_PATHS.has(path))) {
       if (!auth.checkRequestOrigin(request)) {
         return reply.code(403).send({ code: 'forbidden', message: 'Request not authorized' });
       }
@@ -341,6 +343,14 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     });
     // Let the plugin identify upgrades before auth can send an HTTP rejection.
     app.addHook('onRequest', authorizeRequest);
+    app.addHook('onSend', async (request, reply, payload) => {
+      if (!request.routeOptions.url?.startsWith('/api/')) {
+        reply.header('X-Frame-Options', 'DENY');
+        reply.header('Content-Security-Policy', "frame-ancestors 'none'");
+        reply.header('X-Content-Type-Options', 'nosniff');
+      }
+      return payload;
+    });
     registerHealthRoutes(app, diagnostics, {
       mode,
       lan: lanAddress !== null,
@@ -356,7 +366,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     registerIntegrationRoutes(app, snapshot, { ...liveDeps, localOnly, enablement: integrationEnablement });
     registerConversationRoutes(app, content, sessions);
     registerAgentConversationRoutes(app, { content, sessions, snapshot });
-    registerSettingsRoutes(app, snapshot, { settings: settingsService, auth });
+    registerSettingsRoutes(app, snapshot, { settings: settingsService, auth, startupNetworkSettings: startupSettings });
     registerPairingRoutes(app, { auth });
     registerStreamRoutes(app, hub, auth);
 

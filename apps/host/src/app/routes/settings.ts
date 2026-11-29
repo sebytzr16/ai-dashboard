@@ -1,4 +1,4 @@
-import type { DashboardSnapshot } from '@aidash/contracts';
+import type { DashboardSettings, DashboardSnapshot, SettingsResponse } from '@aidash/contracts';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { requireAuth } from '../../auth/AuthService.js';
 import type { AuthService } from '../../auth/AuthService.js';
@@ -9,20 +9,28 @@ export interface SettingsRouteOptions {
   /** Shared instances so pairing/auth and settings agree on the data directory. */
   settings: SettingsService;
   auth: AuthService;
+  startupNetworkSettings?: Pick<DashboardSettings, 'lanEnabled' | 'lanInterface' | 'port'>;
 }
 
 const DEVICE_PREFERENCES = new Set([
-  'theme', 'reducedMotion', 'notifications', 'thresholds', 'panels', 'alertSound', 'suppressedAlertRules',
+  'theme', 'reducedMotion', 'notifications', 'panels', 'alertSound',
 ]);
 
 export function registerSettingsRoutes(
   app: FastifyInstance,
   snapshot: () => DashboardSnapshot,
-  { settings, auth }: SettingsRouteOptions,
+  { settings, auth, startupNetworkSettings = settings.read() }: SettingsRouteOptions,
 ): void {
   // The snapshot provider stays in the signature for W1 composition; the
   // persisted settings document is the source of truth for the panels list.
   void snapshot;
+  function response(current: DashboardSettings): SettingsResponse {
+    return {
+      ...current,
+      restartRequired: current.lanEnabled !== startupNetworkSettings.lanEnabled ||
+        current.lanInterface !== startupNetworkSettings.lanInterface || current.port !== startupNetworkSettings.port,
+    };
+  }
   const preHandler = requireAuth(auth);
   const writeGuard = requireAuth(auth, ({ body }) => typeof body === 'object' && body !== null &&
     Object.keys(body).some((key) => !DEVICE_PREFERENCES.has(key)));
@@ -36,7 +44,7 @@ export function registerSettingsRoutes(
 
   app.get('/api/v1/settings', { preHandler }, async (_request, reply) => {
     reply.header('Cache-Control', 'no-store');
-    return settings.read();
+    return response(settings.read());
   });
 
   app.patch('/api/v1/settings', { preHandler: writeGuard, bodyLimit: 16_384 }, async (request, reply) => {
@@ -45,7 +53,7 @@ export function registerSettingsRoutes(
       const body = request.body;
       if (body === undefined) throw new SettingsValidationError('body', 'Settings body must be a JSON object');
       const updated = await settings.update(body as SettingsPatch);
-      return reply.send(updated);
+      return reply.send(response(updated));
     } catch (error) {
       return reject(reply, error);
     }

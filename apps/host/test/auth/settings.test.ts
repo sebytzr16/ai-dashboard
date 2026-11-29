@@ -109,6 +109,56 @@ describe('settings routes', () => {
     expect(settings.read()).toMatchObject({ lanEnabled: false, captureContent: false, maxContentMB: 64 });
   });
 
+  it('requires the local role to change host alert rules and thresholds', async () => {
+    const { app, auth, settings, settingsFile } = await makeApp();
+    const token = await pairToken(auth);
+    const original = settings.read();
+    const thresholds = { stallMinutes: 10, contextWarnPct: 90 };
+    const suppressedAlertRules = ['adapter_health'];
+    for (const payload of [{ suppressedAlertRules }, { thresholds, theme: 'dark' }]) {
+      for (const [remoteAddress, host] of [[FAKE_LAN, LAN_HOST], ['127.0.0.1', LOOPBACK_HOST]] as const) {
+        const denied = await app.inject({
+          method: 'PATCH', url: '/api/v1/settings', remoteAddress,
+          headers: { host, authorization: `Bearer ${token}` }, payload,
+        });
+        expect(denied.statusCode).toBe(403);
+      }
+    }
+    expect(settings.read()).toEqual(original);
+    expect(existsSync(settingsFile)).toBe(false);
+    const local = await app.inject({
+      method: 'PATCH', url: '/api/v1/settings', headers: { host: LOOPBACK_HOST },
+      payload: { suppressedAlertRules, thresholds },
+    });
+    expect(local.statusCode).toBe(200);
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject({ suppressedAlertRules, thresholds });
+  });
+
+  it.each([
+    ['LAN toggle', { lanEnabled: true }],
+    ['LAN interface', { lanInterface: FAKE_LAN }],
+    ['port', { port: 44317 }],
+  ] as const)('reports a pending restart for the %s until startup or a revert', async (_label, payload) => {
+    const { app, settings, auth, settingsFile } = await makeApp();
+    const original = settings.read();
+    const patch = (changes: object) => app.inject({ method: 'PATCH', url: '/api/v1/settings', payload: changes });
+    expect((await app.inject('/api/v1/settings')).json()).toMatchObject({ restartRequired: false });
+    expect((await patch(payload)).json()).toMatchObject({ ...payload, restartRequired: true });
+    expect((await patch({ reducedMotion: 'reduce' })).json()).toMatchObject({ restartRequired: true });
+    expect((await app.inject('/api/v1/settings')).json()).toMatchObject({ restartRequired: true });
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).not.toHaveProperty('restartRequired');
+
+    const restarted = fastify();
+    try {
+      registerSettingsRoutes(restarted, () => ({} as DashboardSnapshot), { settings, auth });
+      expect((await restarted.inject('/api/v1/settings')).json()).toMatchObject({ ...payload, restartRequired: false });
+    } finally {
+      await restarted.close();
+    }
+    const { lanEnabled, lanInterface, port } = original;
+    expect((await patch({ lanEnabled, lanInterface, port })).json()).toMatchObject({ restartRequired: false });
+  });
+
   it('rejects unknown keys, bad types and unnamed bodies without writing', async () => {
     const { app, settingsFile } = await makeApp();
     for (const payload of [
