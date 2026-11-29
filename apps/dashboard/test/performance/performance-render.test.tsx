@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type {
   AgentInstance, DashboardSnapshot, Measured, MetricRollup, MetricSample, Project,
 } from '@aidash/contracts';
-import { METRIC_NAMES } from '../../src/store/metrics';
+import { METRIC_NAMES, seriesKey } from '../../src/store/metrics';
 import { Performance } from '../../src/screens/performance';
 
 /**
@@ -154,5 +154,28 @@ describe('performance scoping render', () => {
     expect(scoped).not.toContain('Loading performance');
     expect(scoped).toContain('Token usage, throughput and context for the current WorkSession.');
     expect(scoped).not.toContain('$1.50');
+  });
+
+  it('derives the Avg tokens/s tile from the WorkSession series when the rollup is unknown', () => {
+    holder.state = {
+      ...storeState(null),
+      series: {
+        [seriesKey('workSession', 'ws1', METRIC_NAMES.tokensPerSecond)]: [
+          { t: Date.now() - 2_000, v: 410 },
+          { t: Date.now() - 1_000, v: 499 },
+        ],
+      },
+    };
+
+    const html = renderToStaticMarkup(<Performance />);
+    expect(html).toContain('499');
+    expect(html).not.toContain('Absent');
+  });
+
+  it('shows the project display name with the raw id only in the chip title', () => {
+    holder.state = storeState(null);
+    const html = renderToStaticMarkup(<Performance />);
+    expect(html).toContain('>Alpha<');
+    expect(html).toContain('title="p1"');
   });
 });

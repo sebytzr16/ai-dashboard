@@ -4,8 +4,7 @@ import type {
 import type { MetricPoint } from '../../store/metrics';
 import { METRIC_NAMES, seriesKey } from '../../store/metrics';
 import type { ContextUsage } from '../../store/selectors';
-import { contextFromRollup } from '../../store/selectors';
-import { PRIVACY_PLACEHOLDER, maskProjectName } from '../../store/privacy';
+import { contextFromRollup, projectDisplayName } from '../../store/selectors';
 import type { ChartTone } from '../../components/charts/palette';
 
 const QUALITY_RANK: Readonly<Record<Quality, number>> = {
@@ -261,18 +260,34 @@ export function costSampleForScope<T>(scoped: boolean, sample: T | null): T | nu
 }
 
 /**
- * Project chip label. Pseudonym index is the project's position in
- * `snapshot.projects`; a project missing from that list is shown by id (or hidden)
- * rather than being assigned another project's pseudonym.
+ * Project chip label. The shared selector keeps the same display name as the top-bar
+ * project switcher and only falls back to the id for a project missing from the list.
  */
 export function projectOptionLabel(
   projectId: string,
   projects: readonly Project[],
   privacyMode: boolean,
 ): string {
-  const index = projects.findIndex((project) => project.id === projectId);
-  if (index < 0) return privacyMode ? PRIVACY_PLACEHOLDER : projectId;
-  return maskProjectName(projects[index]?.name ?? projectId, index, privacyMode);
+  return projectDisplayName(projectId, projects, privacyMode);
+}
+
+export interface ProjectOption {
+  value: string;
+  label: string;
+  /** Raw project id, shown only as the chip tooltip/title outside privacy mode. */
+  title?: string;
+}
+
+export function projectOption(
+  projectId: string,
+  projects: readonly Project[],
+  privacyMode: boolean,
+): ProjectOption {
+  return {
+    value: projectId,
+    label: projectOptionLabel(projectId, projects, privacyMode),
+    ...(privacyMode ? {} : { title: projectId }),
+  };
 }
 
 export interface BreakdownRow {

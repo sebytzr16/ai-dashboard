@@ -11,6 +11,8 @@ export interface ContextMeterProps {
   label?: string;
   segments?: number;
   compact?: boolean;
+  /** Set false when the surrounding tile already shows the percent and totals. */
+  showValue?: boolean;
 }
 
 function level(percent: number): 'ok' | 'warn' | 'danger' {
@@ -24,7 +26,7 @@ function level(percent: number): 'ok' | 'warn' | 'danger' {
  * and an empty track; a ratio is never claimed without both measured values.
  */
 export function ContextMeter({
-  used, max, quality, asOf, label = 'Context', segments = 20, compact,
+  used, max, quality, asOf, label = 'Context', segments = 20, compact, showValue = true,
 }: ContextMeterProps) {
   const known = isKnownNumber(used) && isKnownNumber(max) && max > 0 && used >= 0;
   if (!known || !isKnownNumber(used) || !isKnownNumber(max)) {
@@ -41,6 +43,7 @@ export function ContextMeter({
   const percent = clampPercent((usedValue / maxValue) * 100);
   const filled = percent > 0 ? Math.max(1, Math.round((percent / 100) * segments)) : 0;
   const valueLabel = `${formatPercent(percent)} (${formatCompact(usedValue)} / ${formatCompact(maxValue)})`;
+  const showHead = showValue || Boolean(label);
 
   if (compact) {
     return (
@@ -52,17 +55,19 @@ export function ContextMeter({
 
   return (
     <div className="context-meter" data-level={level(percent)}>
-      <div className="context-meter-head">
-        <span>{label}</span>
-        <span className="context-meter-value">{valueLabel}</span>
-      </div>
+      {showHead ? (
+        <div className="context-meter-head">
+          <span>{label}</span>
+          {showValue ? <span className="context-meter-value">{valueLabel}</span> : null}
+        </div>
+      ) : null}
       <div
         className="context-meter-segments"
         role="meter"
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(percent)}
-        aria-label={`${label}: ${valueLabel}`}
+        aria-label={showValue ? `${label}: ${valueLabel}` : `${label || 'Context'} usage`}
       >
         {Array.from({ length: segments }, (_, index) => (
           <span key={index} data-filled={index < filled ? 'true' : 'false'} aria-hidden="true" />

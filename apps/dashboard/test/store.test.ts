@@ -6,7 +6,7 @@ import { useDashboard } from '../src/store';
 import { maskAgentName, maskPath, maskProjectName, maskWorktreeLabel, PRIVACY_PLACEHOLDER } from '../src/store/privacy';
 import { pointsFromSamples } from '../src/store/metrics';
 import {
-  resolvePanels, selectGroupAggregate, selectWorkSessionCost, selectWorkSessionCostSample,
+  connectionPill, resolvePanels, selectGroupAggregate, selectWorkSessionCost, selectWorkSessionCostSample,
 } from '../src/store/selectors';
 
 const WORK_SESSION = {
@@ -536,6 +536,20 @@ describe('group aggregates', () => {
     expect(aggregate.totalTokens).toEqual({ value: null, quality: 'unavailable' });
     expect(aggregate.tokensPerSecond).toEqual({ value: null, quality: 'unavailable' });
     expect(aggregate.context).toBeNull();
+  });
+});
+
+describe('connection pill', () => {
+  it('shows Demo in demo snapshots and Live only for a live connection', () => {
+    expect(connectionPill('connected', 'demo')).toEqual({ status: 'demo', label: 'Demo' });
+    expect(connectionPill('connected', 'live')).toEqual({ status: 'connected', label: 'Live' });
+    expect(connectionPill('connected', null)).toEqual({ status: 'connected', label: 'Live' });
+  });
+
+  it('keeps connecting, reconnecting and disconnected states unchanged', () => {
+    expect(connectionPill('connecting', 'demo')).toEqual({ status: 'connecting', label: 'Connecting' });
+    expect(connectionPill('reconnecting', 'demo')).toEqual({ status: 'reconnecting', label: 'Reconnecting' });
+    expect(connectionPill('disconnected', 'demo')).toEqual({ status: 'disconnected', label: 'Offline' });
   });
 });
 

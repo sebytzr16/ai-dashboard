@@ -13,16 +13,18 @@ import { StatRow } from './StatRow';
 import { TimelineStrip } from './TimelineStrip';
 import './overview.css';
 
-function AddPanelTile({ label = 'Add panel' }: { label?: string }) {
+function AddPanelTile() {
   return (
-    <a className="add-panel" href="/settings" onClick={(event) => {
-      event.preventDefault();
-      navigate('/settings');
-    }}>
+    <button
+      type="button"
+      className="add-panel"
+      onClick={() => navigate('/settings')}
+      aria-label="Add panel — choose an agent, group or project in Settings"
+    >
       <span className="add-panel-icon" aria-hidden="true"><Plus size={18} /></span>
-      <span className="bold">{label}</span>
+      <span className="bold">Add panel</span>
       <span className="xs">Choose an agent, group or project in Settings.</span>
-    </a>
+    </button>
   );
 }
 

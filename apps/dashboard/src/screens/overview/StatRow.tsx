@@ -188,6 +188,7 @@ export function StatRow() {
                 max={context.max}
                 label=""
                 segments={16}
+                showValue={false}
               />
             )
           : null}

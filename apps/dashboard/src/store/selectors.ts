@@ -1,10 +1,11 @@
 import type {
   AgentGroup, AgentInstance, AgentStatus, DashboardPanel, DashboardSnapshot, Id, MetricRollup,
-  MetricSample, MetricScope, PanelTarget, Quality,
+  MetricSample, MetricScope, PanelTarget, Project, Quality,
 } from '@aidash/contracts';
-import type { DashboardStore } from './index';
+import type { ConnectionState, DashboardStore } from './index';
 import type { MetricPoint } from './metrics';
 import { METRIC_NAMES, seriesKey } from './metrics';
+import { PRIVACY_PLACEHOLDER, maskProjectName } from './privacy';
 
 const EMPTY_POINTS: readonly MetricPoint[] = [];
 const BUSY_STATUSES: ReadonlySet<AgentStatus> = new Set(['active', 'awaiting_tool', 'awaiting_other_agent']);
@@ -17,6 +18,61 @@ const QUALITY_RANK: Readonly<Record<Quality, number>> = {
 /** Worst measured quality wins: a group is only as trustworthy as its weakest member. */
 function worstQuality(left: Quality, right: Quality): Quality {
   return QUALITY_RANK[left] >= QUALITY_RANK[right] ? left : right;
+}
+
+export type ConnectionPillStatus = ConnectionState | 'demo';
+
+export interface ConnectionPill {
+  status: ConnectionPillStatus;
+  label: string;
+}
+
+/**
+ * Top-bar connection pill. Demo snapshots are not a live connection even though the
+ * websocket is connected, so they get their own iris "Demo" state.
+ */
+export function connectionPill(connection: ConnectionState, mode: string | null | undefined): ConnectionPill {
+  if (connection === 'connected' && mode === 'demo') return { status: 'demo', label: 'Demo' };
+  switch (connection) {
+    case 'connected': return { status: 'connected', label: 'Live' };
+    case 'connecting': return { status: 'connecting', label: 'Connecting' };
+    case 'reconnecting': return { status: 'reconnecting', label: 'Reconnecting' };
+    default: return { status: 'disconnected', label: 'Offline' };
+  }
+}
+
+const PROJECT_ACRONYMS = new Set(['ai', 'api', 'ci', 'cd', 'cpu', 'db', 'gpu', 'id', 'llm', 'ui', 'ux']);
+
+/** Readable fallback for demo project ids that only carry a slug as their name. */
+function humanizeProjectId(projectId: string): string {
+  const tail = projectId.split(':').filter(Boolean).pop() ?? projectId;
+  const words = tail.split(/[-_]+/).filter(Boolean);
+  if (words.length === 0) return projectId;
+  return words
+    .map((word) => (PROJECT_ACRONYMS.has(word.toLowerCase())
+      ? word.toUpperCase()
+      : `${word.charAt(0).toUpperCase()}${word.slice(1)}`))
+    .join(' ');
+}
+
+/**
+ * One project label for the top-bar switcher and the Performance chips. The snapshot's
+ * project name wins; a project whose stored name is still its raw id (the demo source)
+ * falls back to a readable slug, and a missing project keeps its id.
+ */
+export function projectDisplayName(
+  projectId: string,
+  projects: readonly Project[],
+  privacyMode: boolean,
+): string {
+  const index = projects.findIndex((project) => project.id === projectId);
+  if (index < 0) return privacyMode ? PRIVACY_PLACEHOLDER : projectId;
+  const project = projects[index];
+  if (!project) return privacyMode ? PRIVACY_PLACEHOLDER : projectId;
+  const name = project.name && project.name !== project.id
+    ? project.name
+    : humanizeProjectId(project.id);
+  return maskProjectName(name, index, privacyMode);
 }
 
 /** Latest cost sample per WorkSession, cached by the samples array identity. */

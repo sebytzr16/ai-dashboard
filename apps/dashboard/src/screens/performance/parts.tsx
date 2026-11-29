@@ -24,6 +24,8 @@ export type Period = 'session' | 'today' | 'history';
 export interface ChipOption {
   value: string;
   label: string;
+  /** Optional tooltip; project chips keep the raw id here while showing the display name. */
+  title?: string;
 }
 
 export interface FilterChipsProps {
@@ -52,7 +54,7 @@ export function FilterChips({ label, options, value, allLabel = 'All', onChange 
           type="button"
           className="perf-chip"
           aria-pressed={value === option.value}
-          title={option.label}
+          title={option.title ?? option.label}
           onClick={() => onChange(value === option.value ? null : option.value)}
         >
           <span className="truncate">{option.label}</span>

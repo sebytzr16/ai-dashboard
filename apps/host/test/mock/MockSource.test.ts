@@ -309,6 +309,69 @@ describe('metric hygiene', () => {
   });
 });
 
+describe('synthetic usage realism', () => {
+  it('reports cache writes for anthropic agents with exact quality', async () => {
+    const harness = await startScenario('founder');
+    harness.clock.advance(20_000);
+    const usage = harness.events.filter((event): event is AdapterEvent<'metric.usage'> =>
+      event.type === 'metric.usage');
+    const anthropic = usage.filter((event) => event.payload.provider === 'anthropic');
+    expect(anthropic.length).toBeGreaterThan(2);
+
+    let previous = 0;
+    for (const event of anthropic) {
+      expect(event.quality).toBe('exact');
+      const cacheWrite = event.payload.cacheWriteTokens ?? 0;
+      expect(cacheWrite).toBeGreaterThan(0);
+      expect(cacheWrite).toBeGreaterThanOrEqual(previous);
+      previous = cacheWrite;
+    }
+  });
+
+  it('grows each agent total at the same rate as its one-second usage samples', async () => {
+    const harness = await startScenario('founder');
+    harness.clock.advance(20_000);
+    const byAgent = new Map<string, AdapterEvent<'metric.usage'>[]>();
+    for (const event of harness.events) {
+      if (event.type !== 'metric.usage' || !event.agentId) continue;
+      const list = byAgent.get(event.agentId) ?? [];
+      list.push(event);
+      byAgent.set(event.agentId, list);
+    }
+    expect(byAgent.size).toBeGreaterThanOrEqual(2);
+
+    const total = (event: AdapterEvent<'metric.usage'>) =>
+      (event.payload.inputTokens ?? 0) + (event.payload.outputTokens ?? 0);
+
+    for (const events of byAgent.values()) {
+      expect(events.length).toBeGreaterThanOrEqual(3);
+      const rates: number[] = [];
+      for (let index = 1; index < events.length; index += 1) {
+        const previous = events[index - 1]!;
+        const current = events[index]!;
+        const seconds = (Date.parse(current.sourceTimestamp) - Date.parse(previous.sourceTimestamp)) / 1000;
+        if (seconds <= 0) continue;
+        rates.push((total(current) - total(previous)) / seconds);
+      }
+      expect(rates.length).toBeGreaterThan(0);
+      for (const rate of rates) {
+        // No more 500-900 t/s bursts from a response-sized lump.
+        expect(rate).toBeGreaterThan(20);
+        expect(rate).toBeLessThan(500);
+      }
+
+      const first = events[0]!;
+      const last = events[events.length - 1]!;
+      const span = (Date.parse(last.sourceTimestamp) - Date.parse(first.sourceTimestamp)) / 1000;
+      expect(span).toBeGreaterThan(1);
+      const average = (total(last) - total(first)) / span;
+      for (const rate of rates) {
+        expect(Math.abs(rate - average) / average).toBeLessThan(0.5);
+      }
+    }
+  });
+});
+
 describe('content capture', () => {
   it('keeps sensitive content out and history unavailable when capture is disabled', async () => {
     const harness = await startScenario('founder', { captureContent: false });

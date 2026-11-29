@@ -344,6 +344,9 @@ describe('performance scoping', () => {
     expect(projectOptionLabel('p1', [project], true)).toBe('Project 1');
     expect(projectOptionLabel('ghost', [project], true)).toBe('Hidden');
     expect(projectOptionLabel('ghost', [project], false)).toBe('ghost');
+    const demoId = 'demo:founder:project:on-device-llm';
+    expect(projectOptionLabel(demoId, [{ ...project, id: demoId, name: demoId }], false))
+      .toBe('On Device LLM');
     expect(costSampleForScope(true, costSample(2))).toBeNull();
     expect(costSampleForScope(false, costSample(2))?.measurement.value).toBe(2);
   });

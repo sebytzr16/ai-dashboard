@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Radio } from 'lucide-react';
 import type { AgentInstance } from '@aidash/contracts';
 import { useDashboard } from '../../store';
+import { connectionPill } from '../../store/selectors';
 import { Panel, Tag } from '../../components/ui';
 import {
   CATEGORY_LABEL, CATEGORY_TONE, timelineRows,
@@ -29,7 +30,9 @@ export function TimelineStrip() {
   const agents = useDashboard((state) => state.snapshot?.agents ?? EMPTY_AGENTS);
   const privacyMode = useDashboard((state) => state.privacyMode);
   const connection = useDashboard((state) => state.connection);
+  const snapshotMode = useDashboard((state) => state.snapshot?.mode ?? null);
   const [filter, setFilter] = useState<TimelineCategory | 'all'>('all');
+  const pill = connectionPill(connection, snapshotMode);
 
   const rows = useMemo(
     () => timelineRows(events, agents, filter, privacyMode, MAX_ROWS),
@@ -43,9 +46,9 @@ export function TimelineStrip() {
       subtitle="Real-time events across all agents"
       ariaLabel="Unified timeline"
       badge={(
-        <Tag tone={connection === 'connected' ? 'mint' : 'amber'}>
+        <Tag tone={pill.status === 'demo' ? 'iris' : pill.status === 'connected' ? 'mint' : 'amber'}>
           <Radio size={12} aria-hidden="true" />
-          {connection === 'connected' ? 'Live' : connection === 'reconnecting' ? 'Reconnecting' : 'Offline'}
+          {pill.label}
         </Tag>
       )}
       actions={(
