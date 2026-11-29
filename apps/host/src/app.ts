@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
@@ -7,7 +7,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { STREAM_PATH } from '@aidash/contracts';
 import type {
   AdapterEvent, AdapterHealthPayload, Alert, Connection, DashboardSettings, Id, IntegrationDetectionView,
-  MetricSample, StartWorkSessionRequest,
+  MetricSample, StartWorkSessionRequest, ToolIntegration,
 } from '@aidash/contracts';
 import { AuthService, requireAuth } from './auth/AuthService.js';
 import { DEFAULT_PORT, resolveLanAddress, resolveMode } from './app/config.js';
@@ -74,9 +74,13 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   });
   const authenticate = requireAuth(auth);
   const localOnly = requireAuth(auth, true);
-  const integrationEnablement = new IntegrationEnablement();
-  const acceptsIntegrationEvent = (event: AdapterEvent) => integrationEnablement.acceptsEvent(event);
-  const acceptsIntegrationSource = (integrationId: Id) => integrationEnablement.acceptsIntegration(integrationId);
+  const integrationEnablement = new IntegrationEnablement(
+    mode, mode === 'live' ? join(dirname(settingsService.filePath), 'integrations.json') : undefined,
+  );
+  const acceptsIntegrationSource = (integrationId: Id) =>
+    integrationId === 'git' || integrationId === 'host-hardware' || integrationId === 'derived' ||
+    integrationEnablement.acceptsIntegration(integrationId);
+  const acceptsIntegrationEvent = (event: AdapterEvent) => acceptsIntegrationSource(event.source.integrationId);
   const store = new EventStore(undefined, acceptsIntegrationEvent);
   const projection = new Projection(config.stalenessMs, acceptsIntegrationSource);
   projection.setMode(mode);
@@ -84,7 +88,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   const metrics = new MetricAggregator(undefined, undefined, acceptsIntegrationSource);
   const acceptsSample = (sample: MetricSample) => acceptsIntegrationSource(sample.source.integrationId);
   const acceptsAgent = (agentId: Id) => projection.acceptsAgent(agentId);
-  const acceptsAlert = (alert: Alert) => projection.acceptsAgent(alert.agentId);
+  const acceptsAlert = (alert: Alert) => projection.acceptsAlert(alert);
   const alerts = new AlertEngine(config.stallMs);
   const diagnostics = new DiagnosticsService();
   const aggregateHistory = new AggregateHistory({ enabled: config.aggregateHistory === true, ...(config.dbPath ? { path: config.dbPath } : {}) });
@@ -102,24 +106,37 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
       diagnostics.reportAdapter(event.source.connectionId, event.payload as AdapterHealthPayload);
     }
     for (const alert of alerts.evaluate(event, currentSettings)) {
-      projection.applyAlert(alert);
+      projection.applyAlert(alert, event.source.integrationId);
       hub?.publishAlert(alert, event.hostSequence);
     }
   });
 
-  const supervisor = new IntegrationSupervisor(registry, integrationEnablement, (event) => bus.enqueue(event));
-  const unsubscribeEnablement = integrationEnablement.onChange((integrationId, enabled, wasDisabled) => {
+  function publishResolvedHealth(resolved: readonly Alert[]): void {
+    for (const alert of resolved) {
+      projection.applyAlert(alert);
+      hub?.publishAlert(alert, store.highWaterMark());
+    }
+  }
+
+  const supervisor = new IntegrationSupervisor(
+    registry, integrationEnablement,
+    (event) => { if (integrationEnablement.acceptsEvent(event)) bus.enqueue(event); },
+    (connectionId) => publishResolvedHealth(alerts.resolveAdapterHealth((id) => id === connectionId)),
+  );
+  const unsubscribeEnablement = integrationEnablement.onChange((integrationId, enabled) => {
     if (!enabled) {
       bus.discardPending(acceptsIntegrationEvent);
       bus.forgetUsage(acceptsIntegrationSource);
       metrics.rebaseline((sourceIntegrationId) => !acceptsIntegrationSource(sourceIntegrationId));
       hub?.filterQueuedEvents(acceptsIntegrationEvent, acceptsAgent, acceptsSample, acceptsAlert);
+      // Demo alerts of a disabled tool must resolve too, not stay active forever.
+      publishResolvedHealth(alerts.resolveAdapterHealth((_id, source) => !acceptsIntegrationSource(source)));
     }
-    const startedAt = enabled && wasDisabled ? new Date().toISOString() : undefined;
+    const startedAt = enabled ? new Date().toISOString() : undefined;
     for (const adapterId of registry.ids()) {
       if (!adapterServesIntegration(adapterId, integrationId)) continue;
       if (enabled) supervisor.start(adapterId, startedAt);
-      else supervisor.stop(adapterId);
+      else if (!integrationEnablement.isEnabledForAdapter(adapterId)) supervisor.stop(adapterId);
     }
   });
 
@@ -326,11 +343,15 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   const demoTools = new Set(DEMO_INTEGRATIONS.values());
   const adapterIdFor = (integrationId: string) =>
     registry.ids().find((adapterId) => adapterServesIntegration(adapterId, integrationId));
-  function integrationConnection(integrationId: string, label?: string): Connection {
+  /** Capabilities are static per adapter factory, so they are described once. */
+  const describedIntegrations = new Map<string, Pick<ToolIntegration, 'supportedVersions' | 'capabilities'> | null>();
+  function integrationConnection(integrationId: string, label?: string, starting = false): Connection {
     const adapterId = adapterIdFor(integrationId);
     const health: AdapterHealthPayload = adapterId
-      ? supervisor.currentAdapter(adapterId)?.getHealth() ??
-        diagnostics.adapterHealth(adapterId) ?? { status: 'connecting', lastEventAt: null }
+      ? supervisor.isRunning(adapterId)
+        ? supervisor.currentAdapter(adapterId)?.getHealth() ??
+          diagnostics.adapterHealth(adapterId) ?? { status: 'connecting', lastEventAt: null }
+        : { status: starting ? 'connecting' : 'disconnected', lastEventAt: null }
       : mode === 'demo' && demoTools.has(integrationId)
         ? mock.getHealth()
         : { status: 'degraded', lastEventAt: null, reason: 'Adapter unavailable' };
@@ -351,18 +372,25 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     },
     describeIntegration: (integrationId: string) => {
       const adapterId = adapterIdFor(integrationId);
+      const cacheKey = adapterId ?? (mode === 'demo' && demoTools.has(integrationId) ? 'mock:demo' : `unknown:${integrationId}`);
+      const cached = describedIntegrations.get(cacheKey);
+      if (cached !== undefined) return cached;
       const adapter = adapterId
         ? supervisor.currentAdapter(adapterId) ?? registry.create(adapterId)
         : mode === 'demo' && demoTools.has(integrationId) ? mock : null;
-      return adapter ? { supportedVersions: adapter.supportedVersions, capabilities: adapter.getCapabilities() } : null;
+      const described = adapter
+        ? { supportedVersions: adapter.supportedVersions, capabilities: adapter.getCapabilities() }
+        : null;
+      describedIntegrations.set(cacheKey, described);
+      return described;
     },
     automaticConnection: (integrationId: string, label?: string) =>
-      sessions.current()?.status === 'active' &&
       integrationEnablement.get(integrationId)?.enabled === true &&
-      (adapterIdFor(integrationId) || (mode === 'demo' && demoTools.has(integrationId)))
+      (mode === 'live' || (sessions.current()?.status === 'active' && demoTools.has(integrationId)))
         ? integrationConnection(integrationId, label)
         : null,
-    setEnabled: (integrationId: string, _enabled: boolean, label?: string) => integrationConnection(integrationId, label),
+    setEnabled: (integrationId: string, enabled: boolean, label?: string) =>
+      integrationConnection(integrationId, label, enabled && sessions.current()?.status === 'active'),
   };
 
   try {

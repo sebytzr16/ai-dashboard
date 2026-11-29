@@ -54,9 +54,11 @@ it('reserves capacity for the local dashboard when paired devices fill their sha
   expect(local.close).not.toHaveBeenCalled();
 });
 
-it('filters retained replay and discards disabled events from backpressured batches and snapshots', () => {
+it('filters retained replay and discards disabled events from backpressured batches and snapshots', async () => {
   vi.useFakeTimers();
   const enablement = new IntegrationEnablement();
+  await enablement.record('codex', true, null);
+  await enablement.record('opencode', true, null);
   const keep = enablement.acceptsEvent.bind(enablement);
   const session = {
     id: 'ws-1', status: 'active' as const, startedAt: new Date().toISOString(),
@@ -88,13 +90,13 @@ it('filters retained replay and discards disabled events from backpressured batc
   queued.bufferedAmount = 2 * 1024 * 1024;
   queued.emit('message', hello, false);
   expect(queued.send).not.toHaveBeenCalled();
-  enablement.record('opencode', false, null);
+  await enablement.record('opencode', false, null);
   hub.filterQueuedEvents(keep);
   const reconnecting = attachDevice('tablet');
   reconnecting.emit('message', hello, false);
   expectOnlyCodex(reconnecting);
 
-  enablement.record('opencode', true, null);
+  await enablement.record('opencode', true, null);
   queued.bufferedAmount = 0;
   vi.advanceTimersByTime(300);
   expectOnlyCodex(queued);

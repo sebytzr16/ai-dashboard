@@ -31,6 +31,7 @@ export class IntegrationSupervisor {
     private readonly registry: AdapterRegistry,
     private readonly enablement: IntegrationEnablement,
     private readonly onEvent: (event: AdapterEvent) => void,
+    private readonly onStop?: (connectionId: string) => void,
   ) {}
 
   /** Starts every enabled adapter for a fresh WorkSession. Disabled ones stay stopped. */
@@ -42,13 +43,13 @@ export class IntegrationSupervisor {
     for (const adapterId of this.registry.ids()) this.start(adapterId);
   }
 
-  /** Starts supervision for one adapter unless it is already running or disabled. */
+  /** Starts supervision for one opted-in adapter. */
   start(adapterId: string, startedAt?: string): void {
     const session = this.session;
     const sessionSignal = this.sessionSignal;
     if (!session || !sessionSignal || sessionSignal.aborted) return;
     if (this.running.has(adapterId)) return;
-    if (this.enablement.isDisabledForAdapter(adapterId)) return;
+    if (!this.enablement.isEnabledForAdapter(adapterId)) return;
 
     const controller = new AbortController();
     const abort = (): void => controller.abort();
@@ -60,21 +61,27 @@ export class IntegrationSupervisor {
     };
     this.running.set(adapterId, supervision);
 
+    const connectionId = `adapter:${adapterId}`;
     void this.registry.supervise(adapterId, async (adapter) => {
-      if (controller.signal.aborted) throw new Error('Adapter supervision was stopped');
-      await adapter.connect({
-        connectionId: `adapter:${adapterId}`,
-        workSessionId: session.id,
-        boundary: { startedAt: startedAt ?? session.startedAt, sourceCursor: null },
-        captureContent: session.captureContent,
-        signal: controller.signal,
-      });
-      const unsubscribe = await adapter.subscribe((event) => {
-        // A stopped instance may still emit after a replacement has started.
-        if (controller.signal.aborted) return;
-        this.onEvent(event);
-      });
-      return () => unsubscribe();
+      let accepting = true;
+      try {
+        controller.signal.throwIfAborted();
+        await adapter.connect({
+          connectionId,
+          workSessionId: session.id,
+          boundary: { startedAt: startedAt ?? session.startedAt, sourceCursor: null },
+          captureContent: session.captureContent,
+          signal: controller.signal,
+        });
+        controller.signal.throwIfAborted();
+        return await adapter.subscribe((event) => {
+          if (accepting && !controller.signal.aborted) this.onEvent(event);
+        });
+      } catch (error) {
+        accepting = false;
+        if (!controller.signal.aborted) this.onStop?.(connectionId);
+        throw error;
+      }
     }, {
       signal: controller.signal,
       initialDelayMs: INITIAL_RESTART_DELAY_MS,
@@ -87,6 +94,10 @@ export class IntegrationSupervisor {
     return this.running.get(adapterId)?.adapter ?? null;
   }
 
+  isRunning(adapterId: string): boolean {
+    return this.running.get(adapterId)?.controller.signal.aborted === false;
+  }
+
   /** Stops one adapter: unsubscribes, disconnects and drops any late events. */
   stop(adapterId: string): void {
     const current = this.running.get(adapterId);
@@ -94,6 +105,7 @@ export class IntegrationSupervisor {
     this.running.delete(adapterId);
     current.detach();
     current.controller.abort();
+    this.onStop?.(`adapter:${adapterId}`);
   }
 
   stopAll(): void {
@@ -107,5 +119,6 @@ export class IntegrationSupervisor {
     if (current?.controller !== controller) return;
     current.detach();
     this.running.delete(adapterId);
+    this.onStop?.(`adapter:${adapterId}`);
   }
 }

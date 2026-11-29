@@ -1,7 +1,7 @@
 import fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
-import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
@@ -11,6 +11,7 @@ import type {
 import { registerIntegrationRoutes } from '../../src/app/routes/integrations.js';
 import { buildApp as buildHost } from '../../src/app.js';
 import { AdapterRegistry } from '../../src/adapters/registry.js';
+import { DiscoveryService } from '../../src/discovery/DiscoveryService.js';
 import { EventBus } from '../../src/events/EventBus.js';
 import { EventStore } from '../../src/events/EventStore.js';
 import { IntegrationEnablement } from '../../src/observers/IntegrationEnablement.js';
@@ -83,11 +84,15 @@ describe('authoritative integration enablement', () => {
       name: integrationId, status: 'active', statusProvenance: statusProvenance(),
     }, { integrationId });
 
+    expect(bus.enqueue(event('claude-code'))).toBe('inactive');
+    expect(bus.enqueue(event('demo-claude-code'))).toBe('inactive');
+    enablement.record('claude', true, null);
+    enablement.record('codex', true, null);
     expect(bus.enqueue(event('claude-code'))).toBe('queued');
     expect(bus.enqueue(event('codex'))).toBe('queued');
     enablement.record('claude', false, null);
     bus.discardPending(keep);
-    expect(bus.enqueue(event('demo-claude-code'))).toBe('inactive');
+    expect(bus.enqueue(event('claude-code'))).toBe('inactive');
     enablement.record('claude', true, null);
     bus.flush();
     expect(delivered).toHaveBeenCalledTimes(1);
@@ -294,12 +299,139 @@ describe('authoritative integration enablement', () => {
     await app.close();
   });
 
-  it('treats a suffixed adapter id as the integration label (claude -> claude-code)', () => {
+  it('resolves adapter and event ids through the explicit catalog labels only', async () => {
     const enablement = new IntegrationEnablement();
-    enablement.record('claude', false, null);
-    expect(enablement.isDisabled('claude')).toBe(true);
+    await enablement.record('claude', true, null);
+    await enablement.record('copilot', true, null);
+    // The passive Claude adapter registers as claude-code and serves the claude label.
+    expect(enablement.isEnabledForAdapter('claude-code')).toBe(true);
+    expect(enablement.acceptsIntegration('claude-code')).toBe(true);
+    // Look-alike catalog ids are separate tools, never prefix matches of an enabled one.
+    expect(enablement.acceptsIntegration('claude-desktop')).toBe(false);
+    expect(enablement.acceptsIntegration('copilot-chat')).toBe(false);
+    expect(enablement.acceptsIntegration('claude')).toBe(true);
+    await enablement.record('claude', false, null);
     expect(enablement.isDisabledForAdapter('claude-code')).toBe(true);
-    expect(enablement.isDisabledForAdapter('codex')).toBe(false);
+    expect(enablement.acceptsIntegration('claude-code')).toBe(false);
+    expect(enablement.isEnabledForAdapter('codex')).toBe(false);
+  });
+});
+
+describe('persisted integration enablement bounds', () => {
+  function load(value: string): { dir: string; file: string; enablement: IntegrationEnablement } {
+    const dir = mkdtempSync(join(tmpdir(), 'aidash-enablement-file-'));
+    const file = join(dir, 'integrations.json');
+    writeFileSync(file, value);
+    return { dir, file, enablement: new IntegrationEnablement('live', file) };
+  }
+
+  function cleanup(dir: string, file: string): void {
+    rmSync(file, { force: true });
+    rmdirSync(dir);
+  }
+
+  it.each([
+    ['an entry with unexpected keys', JSON.stringify({ claude: { enabled: true, extra: 'x' } })],
+    ['an entry that is not an object', JSON.stringify({ claude: true })],
+    ['an array document', JSON.stringify([{ id: 'claude', enabled: true }])],
+  ])('starts with every integration disabled for %s', (_case, value) => {
+    const { dir, file, enablement } = load(value);
+    try {
+      expect(enablement.entries()).toEqual([]);
+      expect(enablement.acceptsIntegration('claude')).toBe(false);
+      expect(enablement.isEnabledForAdapter('claude-code')).toBe(false);
+    } finally {
+      cleanup(dir, file);
+    }
+  });
+
+  it('starts with every integration disabled when the file has more than 128 entries', () => {
+    const document: Record<string, unknown> = { claude: { enabled: true } };
+    for (let index = 0; index < 128; index += 1) document[`unknown-${index}`] = { enabled: true };
+    const { dir, file, enablement } = load(JSON.stringify(document));
+    try {
+      expect(enablement.entries()).toEqual([]);
+      expect(enablement.acceptsIntegration('claude')).toBe(false);
+    } finally {
+      cleanup(dir, file);
+    }
+  });
+
+  it('starts with every integration disabled when the file is larger than 64 KiB', () => {
+    const { dir, file, enablement } = load(`{"claude":{"enabled":true}}${' '.repeat(65 * 1024)}`);
+    try {
+      expect(enablement.entries()).toEqual([]);
+      expect(enablement.acceptsIntegration('claude')).toBe(false);
+    } finally {
+      cleanup(dir, file);
+    }
+  });
+
+  it('ignores persisted ids that are not known integrations', () => {
+    const { dir, file, enablement } = load(JSON.stringify({
+      claude: { enabled: true },
+      'not-a-tool': { enabled: true },
+    }));
+    try {
+      expect(enablement.get('not-a-tool')).toBeNull();
+      expect(enablement.get('claude')?.enabled).toBe(true);
+      expect(enablement.isEnabledForAdapter('claude-code')).toBe(true);
+    } finally {
+      cleanup(dir, file);
+    }
+  });
+
+  it('commits the choice and writes it when a listener throws', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aidash-enablement-listener-'));
+    const file = join(dir, 'integrations.json');
+    const enablement = new IntegrationEnablement('live', file);
+    const recorded = vi.fn();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    enablement.onChange(() => { throw new Error('listener failed'); });
+    enablement.onChange(recorded);
+    try {
+      await expect(enablement.record('claude', true, null)).resolves.toBeUndefined();
+      expect(enablement.isEnabledForAdapter('claude-code')).toBe(true);
+      expect(recorded).toHaveBeenCalledWith('claude', true);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ claude: { enabled: true } });
+      expect(errors).toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+      cleanup(dir, file);
+    }
+  });
+});
+
+describe('restarting an enabled tool', () => {
+  it('notifies listeners and reports current health when the adapter is not running', async () => {
+    const enablement = new IntegrationEnablement();
+    const notified: Array<[string, boolean]> = [];
+    enablement.onChange((integrationId, enabled) => notified.push([integrationId, enabled]));
+    await enablement.record('opencode', true, opencodeConnection);
+    notified.length = 0;
+    const setEnabled = vi.fn();
+    const app = fastify({ logger: false });
+    registerIntegrationRoutes(app, () => snapshotWith([opencodeConnection]), {
+      detect: async () => [{ integrationId: 'opencode', found: true, lastSeen: null }],
+      enablement,
+      setEnabled,
+    });
+    try {
+      const response = await app.inject({
+        method: 'POST', url: '/api/v1/integrations/connect',
+        payload: { integrationId: 'opencode', approved: true, enabled: true },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(notified).toEqual([['opencode', true]]);
+      expect(setEnabled).not.toHaveBeenCalled();
+      expect(response.json().connection).toMatchObject({
+        integrationId: 'opencode',
+        label: 'OpenCode local',
+        health: { status: 'healthy' },
+      });
+    } finally {
+      await app.close();
+    }
   });
 });
 
@@ -351,6 +483,134 @@ async function waitFor(predicate: () => boolean): Promise<void> {
   throw new Error('condition was not met');
 }
 
+async function withLiveHost(
+  test: (fixture: {
+    dataDir: string;
+    connected: FakeAdapter[];
+    start: () => Promise<Awaited<ReturnType<typeof buildHost>>>;
+  }) => Promise<void>,
+): Promise<void> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'aidash-live-opt-in-'));
+  const connected: FakeAdapter[] = [];
+  const hosts: Awaited<ReturnType<typeof buildHost>>[] = [];
+  const factories = vi.spyOn(AdapterRegistry.prototype, 'create').mockImplementation((id) => {
+    const adapter = new FakeAdapter(id);
+    const connect = adapter.connect.bind(adapter);
+    vi.spyOn(adapter, 'connect').mockImplementation(async (options) => {
+      connected.push(adapter);
+      await connect(options);
+    });
+    return adapter;
+  });
+  const detection = vi.spyOn(DiscoveryService.prototype, 'detectDetailed').mockResolvedValue(
+    ['claude', 'claude-code', 'qwen'].map((integrationId) => ({ integrationId, found: true, lastSeen: null })),
+  );
+  const start = async () => {
+    const host = await buildHost({ mode: 'live', dataDir });
+    hosts.push(host);
+    return host;
+  };
+  try {
+    await test({ dataDir, connected, start });
+  } finally {
+    for (const host of hosts) await host.close();
+    factories.mockRestore();
+    detection.mockRestore();
+    for (const file of ['devices.json', 'settings.json', 'integrations.json']) rmSync(join(dataDir, file), { force: true });
+    rmdirSync(dataDir);
+  }
+}
+
+function toggle(host: Awaited<ReturnType<typeof buildHost>>, integrationId: string, enabled: boolean, label?: string) {
+  return host.inject({
+    method: 'POST', url: '/api/v1/integrations/connect',
+    payload: { integrationId, enabled, approved: true, label },
+  });
+}
+
+describe('live host integration opt-in', () => {
+  it('starts no adapter until approval and drops telemetry from other integrations', () => withLiveHost(async ({ connected, start }) => {
+    const host = await start();
+    const snapshot = async () => (await host.inject('/api/v1/snapshot')).json<DashboardSnapshot>();
+    expect(connected).toEqual([]);
+    expect((await host.inject('/api/v1/integrations')).json().connections).toEqual([]);
+    expect(connected).toEqual([]);
+    expect((await toggle(host, 'claude', true)).statusCode).toBe(200);
+    expect(connected.map(({ id }) => id)).toEqual(['claude-code']);
+    const adapter = connected[0]!;
+    expect(adapter.listener).not.toBeNull();
+    const options = { connectionId: adapter.connection!.connectionId, workSessionId: adapter.connection!.workSessionId };
+    adapter.listener?.(adapterEvent('agent.started', {
+      name: 'Unapproved Qwen', status: 'active', statusProvenance: statusProvenance(),
+    }, { ...options, integrationId: 'qwen', agentId: 'qwen-agent' }));
+    adapter.listener?.(adapterEvent('metric.context', { usedTokens: 100, maxTokens: 100 }, {
+      ...options, integrationId: 'qwen', agentId: 'qwen-agent',
+    }));
+    adapter.listener?.(adapterEvent('adapter.health', { status: 'degraded', lastEventAt: null, reason: 'Qwen warning' }, {
+      ...options, integrationId: 'qwen',
+    }));
+    adapter.listener?.(adapterEvent('adapter.health', { status: 'degraded', lastEventAt: null, reason: 'Claude warning' }, {
+      ...options, integrationId: 'claude-code',
+    }));
+    const before = await snapshot();
+    expect(before.recentEvents.map((event) => event.source.integrationId)).toEqual(['claude-code']);
+    expect(before.agents).toEqual([]);
+    expect(before.samples).toEqual([]);
+    expect(before.alerts).toMatchObject([{ ruleId: 'adapter_health', state: 'active', summary: 'Claude warning' }]);
+
+    expect((await toggle(host, 'claude', false)).statusCode).toBe(200);
+    await waitFor(() => adapter.disconnects === 1);
+    expect((await snapshot()).alerts).toMatchObject([{ ruleId: 'adapter_health', state: 'resolved' }]);
+  }));
+
+  it('accepts only the catalog label of an adapter and drops a look-alike integration id', () => withLiveHost(async ({ connected, start }) => {
+    const host = await start();
+    expect((await toggle(host, 'claude', true)).statusCode).toBe(200);
+    expect(connected.map(({ id }) => id)).toEqual(['claude-code']);
+    const adapter = connected[0]!;
+    const options = { connectionId: adapter.connection!.connectionId, workSessionId: adapter.connection!.workSessionId };
+    adapter.listener?.(adapterEvent('adapter.health', { status: 'degraded', lastEventAt: null }, {
+      ...options, integrationId: 'claude-desktop',
+    }));
+    expect((await host.inject('/api/v1/snapshot')).json().recentEvents).toEqual([]);
+    adapter.listener?.(adapterEvent('adapter.health', { status: 'degraded', lastEventAt: null }, {
+      ...options, integrationId: 'claude-code',
+    }));
+    const snapshot = (await host.inject('/api/v1/snapshot')).json<DashboardSnapshot>();
+    expect(snapshot.recentEvents.map((event) => event.source.integrationId)).toEqual(['claude-code']);
+    expect((await toggle(host, 'claude', false)).statusCode).toBe(200);
+    await waitFor(() => adapter.disconnects === 1);
+  }));
+
+  it('restores enabled and disabled choices and their labels from disk', () => withLiveHost(async ({ dataDir, connected, start }) => {
+    const host = await start();
+    expect((await toggle(host, 'claude', true, 'Local Claude')).statusCode).toBe(200);
+    expect((await toggle(host, 'qwen', false, 'Local Qwen')).statusCode).toBe(200);
+    expect(JSON.parse(readFileSync(join(dataDir, 'integrations.json'), 'utf8'))).toEqual({
+      claude: { enabled: true, label: 'Local Claude' },
+      qwen: { enabled: false, label: 'Local Qwen' },
+    });
+    await host.close();
+
+    const restarted = await start();
+    expect(connected.map(({ id }) => id)).toEqual(['claude-code', 'claude-code']);
+    expect((await restarted.inject('/api/v1/integrations')).json()).toMatchObject({
+      connections: [{ integrationId: 'claude', label: 'Local Claude' }],
+      health: { qwen: { status: 'disconnected', reason: 'Integration disabled locally' } },
+    });
+  }));
+
+  it.each(['{ broken JSON', '{"claude":{"enabled":true},"qwen":{"enabled":"true"}}'])(
+    'starts with no enabled integrations when the file is corrupt (%s)',
+    (value) => withLiveHost(async ({ dataDir, connected, start }) => {
+      writeFileSync(join(dataDir, 'integrations.json'), value);
+      const host = await start();
+      expect(connected).toEqual([]);
+      expect((await host.inject('/api/v1/integrations')).json().connections).toEqual([]);
+    }),
+  );
+});
+
 describe('integration supervision', () => {
   it('keeps the enable-time OpenCode boundary across a failed connection and retry', async () => {
     const enablement = new IntegrationEnablement();
@@ -381,6 +641,7 @@ describe('integration supervision', () => {
 
   it('stops delivering events after disable, resumes on enable, and survives a WorkSession', async () => {
     const enablement = new IntegrationEnablement();
+    await enablement.record('opencode', true, null);
     const registry = new AdapterRegistry(() => undefined);
     const created: FakeAdapter[] = [];
     registry.register('opencode', () => {
