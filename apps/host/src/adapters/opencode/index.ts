@@ -1,0 +1,724 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { CAPABILITY_KEYS, SCHEMA_VERSION } from '@aidash/contracts';
+import type {
+  Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload,
+  ConnectionOptions, ConversationMessage, ConversationPage, EventPayloads, EventType, Id, Quality,
+  RuntimeSession, Severity, UsagePayload,
+} from '@aidash/contracts';
+import { worktreeIdFor } from '../../git/worktreeId.js';
+import { resolveOpenCodeDatabase } from './paths.js';
+import { OpenCodeReader } from './reader.js';
+import type { OpenCodeMessageRow, OpenCodePartRow, OpenCodeSessionRow } from './reader.js';
+
+export interface OpenCodeAdapterOptions {
+  /** Host-configured database path. Never taken from a client request. */
+  dbPath?: string;
+  activePollMs?: number;
+  maxPollMs?: number;
+  /** Re-scan safety window for rows that commit after their time_updated value (T5). */
+  overlapMs?: number;
+  scanLimit?: number;
+}
+
+const INTEGRATION_ID = 'opencode';
+const DEFAULT_ACTIVE_POLL_MS = 1_000;
+const DEFAULT_MAX_POLL_MS = 15_000;
+const DEFAULT_OVERLAP_MS = 120_000;
+const DEFAULT_SCAN_LIMIT = 300;
+const MAX_TRACKED_IDS = 20_000;
+const PROJECT_REFRESH_MS = 60_000;
+const MAX_TOOL_NAME = 64;
+
+interface ModelIdentity { model?: string; provider?: string }
+
+interface CursorState { v: 1; t: number; id: string }
+
+function iso(ms: number | null): string | undefined {
+  if (ms === null || !Number.isFinite(ms) || ms <= 0 || ms > 8.64e15) return undefined;
+  return new Date(ms).toISOString();
+}
+
+function parseTimestamp(value: string): number | null {
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function numberField(source: Record<string, unknown> | null, key: string): number | null {
+  const value = source?.[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function integerField(source: Record<string, unknown> | null, key: string): number | null {
+  const value = numberField(source, key);
+  return value === null ? null : Math.trunc(value);
+}
+
+function stringField(source: Record<string, unknown> | null, key: string): string | null {
+  const value = source?.[key];
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+function remember<K, V>(map: Map<K, V>, key: K, value: V, cap = MAX_TRACKED_IDS): void {
+  if (!map.has(key) && map.size >= cap) {
+    const oldest = map.keys().next();
+    if (!oldest.done) map.delete(oldest.value);
+  }
+  map.set(key, value);
+}
+
+function boundedText(value: string | null, max: number): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
+}
+
+function parseModel(raw: string | null): ModelIdentity {
+  if (!raw || raw.length > 2_048) return {};
+  try {
+    const parsed = record(JSON.parse(raw));
+    const model = stringField(parsed, 'id') ?? stringField(parsed, 'modelID');
+    const provider = stringField(parsed, 'providerID') ?? stringField(parsed, 'provider');
+    return {
+      ...(model ? { model } : {}),
+      ...(provider ? { provider } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function agentIdFor(connectionId: string, sessionId: string): string {
+  return `${INTEGRATION_ID}:${connectionId}:agent:${sessionId}`;
+}
+
+function runtimeIdFor(connectionId: string, sessionId: string): string {
+  return `${INTEGRATION_ID}:${connectionId}:runtime:${sessionId}`;
+}
+
+function projectIdFor(connectionId: string, projectId: string): string {
+  return `${INTEGRATION_ID}:${connectionId}:project:${projectId}`;
+}
+
+function toolStatusOf(value: unknown): 'started' | 'completed' | 'failed' {
+  if (value === 'completed') return 'completed';
+  if (value === 'error' || value === 'failed') return 'failed';
+  return 'started';
+}
+
+/**
+ * Passive OpenCode adapter over the installed SQLite store. Read-only, fixed SELECTs,
+ * row-id/time_updated dedupe with a two-minute overlap, adaptive polling, no writes.
+ */
+export class OpenCodeAdapter implements Adapter {
+  readonly id = INTEGRATION_ID;
+  readonly name = 'OpenCode';
+  readonly supportedVersions = ['2.x', 'legacy'];
+
+  private readonly options: OpenCodeAdapterOptions;
+  private connection: ConnectionOptions | null = null;
+  private reader: OpenCodeReader | null = null;
+  private sourceVersion: string | null = null;
+  private health: AdapterHealthPayload = { status: 'disconnected', lastEventAt: null };
+  private capabilities: AdapterCapabilities = Object.fromEntries(
+    CAPABILITY_KEYS.map((key) => [key, false]),
+  ) as AdapterCapabilities;
+
+  private readonly listeners = new Set<(event: AdapterEvent) => void>();
+  private abort = new AbortController();
+  private detachAbort: (() => void) | null = null;
+  private loop: Promise<void> | null = null;
+
+  private boundaryMs = 0;
+  private watermarkMs = 0;
+  private readonly projects = new Map<string, { worktree: string | null }>();
+  private projectsLoadedAt = 0;
+  private readonly seenSessions = new Map<string, number>();
+  private readonly startedSessions = new Set<string>();
+  private readonly seenUsage = new Map<string, number>();
+  private readonly seenMetadata = new Map<string, number>();
+  private readonly seenTools = new Map<string, 'started' | 'completed' | 'failed'>();
+
+  private readonly activePollMs: number;
+  private readonly maxPollMs: number;
+  private readonly overlapMs: number;
+  private readonly scanLimit: number;
+
+  constructor(options: OpenCodeAdapterOptions = {}) {
+    this.options = options;
+    this.activePollMs = Math.max(50, options.activePollMs ?? DEFAULT_ACTIVE_POLL_MS);
+    this.maxPollMs = Math.max(this.activePollMs, options.maxPollMs ?? DEFAULT_MAX_POLL_MS);
+    this.overlapMs = Math.max(0, options.overlapMs ?? DEFAULT_OVERLAP_MS);
+    this.scanLimit = Math.max(1, Math.min(500, options.scanLimit ?? DEFAULT_SCAN_LIMIT));
+  }
+
+  async detect(signal: AbortSignal): Promise<AdapterDetection> {
+    if (signal.aborted) return { detected: false, sourceVersion: null, permissionRequired: false, reason: 'Detection aborted' };
+    const resolved = resolveOpenCodeDatabase({ ...(this.options.dbPath ? { dbPath: this.options.dbPath } : {}) });
+    if (!resolved) {
+      return { detected: false, sourceVersion: null, permissionRequired: false, reason: 'OpenCode database not found' };
+    }
+    try {
+      const reader = OpenCodeReader.open(resolved.path);
+      const version = reader.sourceVersion;
+      reader.close();
+      return { detected: true, sourceVersion: version, permissionRequired: false };
+    } catch {
+      return { detected: false, sourceVersion: null, permissionRequired: false, reason: 'OpenCode database unreadable' };
+    }
+  }
+
+  async connect(options: ConnectionOptions): Promise<void> {
+    this.connection = options;
+    this.boundaryMs = parseTimestamp(options.boundary.startedAt) ?? Date.now();
+    this.watermarkMs = this.boundaryMs;
+    this.health = { status: 'connecting', lastEventAt: null };
+    this.capabilities = Object.fromEntries(CAPABILITY_KEYS.map((key) => [key, false])) as AdapterCapabilities;
+
+    this.abort = new AbortController();
+    if (options.signal.aborted) this.abort.abort();
+    else {
+      const onAbort = (): void => this.abort.abort();
+      options.signal.addEventListener('abort', onAbort, { once: true });
+      this.detachAbort = () => options.signal.removeEventListener('abort', onAbort);
+    }
+
+    const resolved = resolveOpenCodeDatabase({ ...(this.options.dbPath ? { dbPath: this.options.dbPath } : {}) });
+    if (!resolved) {
+      this.health = { status: 'degraded', lastEventAt: null, reason: 'OpenCode database not found' };
+      return;
+    }
+    try {
+      this.reader = OpenCodeReader.open(resolved.path);
+      this.sourceVersion = this.reader.sourceVersion;
+      this.capabilities = this.capabilitiesFor(this.reader.schema, options.captureContent);
+      this.health = { status: 'healthy', lastEventAt: null };
+    } catch {
+      this.reader = null;
+      this.health = { status: 'degraded', lastEventAt: null, reason: 'OpenCode database unreadable' };
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    this.abort.abort();
+    this.detachAbort?.();
+    this.detachAbort = null;
+    const loop = this.loop;
+    this.loop = null;
+    if (loop) await loop.catch(() => undefined);
+    try { this.reader?.close(); } catch { /* handle already unusable */ }
+    this.reader = null;
+    this.listeners.clear();
+    this.seenSessions.clear();
+    this.startedSessions.clear();
+    this.seenUsage.clear();
+    this.seenMetadata.clear();
+    this.seenTools.clear();
+    this.projects.clear();
+    this.connection = null;
+    this.sourceVersion = null;
+    this.health = { status: 'disconnected', lastEventAt: null };
+  }
+
+  async listSessions(): Promise<readonly RuntimeSession[]> {
+    const reader = this.reader;
+    const connection = this.connection;
+    if (!reader || !connection) return [];
+    this.refreshProjects(reader);
+    const rows = reader.listSessions(this.boundaryMs, 500);
+    return rows.map((row) => this.toRuntimeSession(row, connection));
+  }
+
+  async backfill(sinceCursor: string | null, limit: number): Promise<AdapterBackfill> {
+    const reader = this.reader;
+    const connection = this.connection;
+    if (!reader || !connection) return { events: [], nextCursor: sinceCursor, hasMore: false };
+
+    const bounded = Math.max(1, Math.min(200, Math.trunc(limit) || 100));
+    const cursor = this.parseCursor(sinceCursor);
+    const floor = Math.max(this.boundaryMs, cursor?.t ?? this.boundaryMs);
+    this.refreshProjects(reader);
+
+    const messages = reader.listMessages(floor, bounded)
+      .filter((row) => this.isAfterCursor(row, cursor) && row.timeUpdated >= this.boundaryMs);
+    const parts = reader.listParts(floor, bounded)
+      .filter((row) => row.timeUpdated >= this.boundaryMs);
+    const events: AdapterEvent[] = [];
+    const collect = (event: AdapterEvent): void => { events.push(event); };
+
+    for (const row of messages) this.processMessage(row, connection, collect);
+    this.processLegacyParts(parts, connection, collect);
+
+    const last = messages.at(-1);
+    const nextCursor = last
+      ? JSON.stringify({ v: 1, t: last.timeUpdated, id: last.id } satisfies CursorState)
+      : sinceCursor;
+    return { events, nextCursor, hasMore: messages.length >= bounded };
+  }
+
+  async subscribe(onEvent: (event: AdapterEvent) => void): Promise<() => void> {
+    const reader = this.reader;
+    const connection = this.connection;
+    if (!reader || !connection) return () => undefined;
+
+    this.listeners.add(onEvent);
+    if (!this.loop && !this.abort.signal.aborted) {
+      const loop = this.runLoop(reader, connection);
+      this.loop = loop;
+      void loop.catch(() => undefined).finally(() => { if (this.loop === loop) this.loop = null; });
+    }
+    return () => { this.listeners.delete(onEvent); };
+  }
+
+  getCapabilities(): AdapterCapabilities {
+    return this.capabilities;
+  }
+
+  getHealth(): AdapterHealthPayload {
+    return this.health;
+  }
+
+  async getUsage(runtimeSessionId: Id): Promise<UsagePayload | null> {
+    const reader = this.reader;
+    const connection = this.connection;
+    if (!reader || !connection) return null;
+    const prefix = runtimeIdFor(connection.connectionId, '');
+    if (!runtimeSessionId.startsWith(prefix)) return null;
+    const sessionId = runtimeSessionId.slice(prefix.length);
+    if (!sessionId) return null;
+    const row = reader.sessionById(sessionId);
+    if (!row) return null;
+    const identity = parseModel(row.model);
+    return {
+      usageMode: 'cumulative',
+      inputTokens: row.inputTokens,
+      outputTokens: row.outputTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      cacheWriteTokens: row.cacheWriteTokens,
+      reasoningTokens: row.reasoningTokens,
+      attribution: 'unknown',
+      ...identity,
+    };
+  }
+
+  async getMessageHistory(runtimeSessionId: Id, cursor: string | null, limit: number): Promise<ConversationPage> {
+    const reader = this.reader;
+    const connection = this.connection;
+    if (!reader || !connection) {
+      return { messages: [], nextCursor: null, availability: 'unsupported' };
+    }
+    if (!connection.captureContent) {
+      return { messages: [], nextCursor: null, availability: 'capture_disabled' };
+    }
+    const prefix = runtimeIdFor(connection.connectionId, '');
+    if (!runtimeSessionId.startsWith(prefix)) {
+      return { messages: [], nextCursor: null, availability: 'unsupported' };
+    }
+    const sessionId = runtimeSessionId.slice(prefix.length);
+    if (!sessionId) return { messages: [], nextCursor: null, availability: 'unsupported' };
+
+    const bounded = Math.max(1, Math.min(50, Math.trunc(limit) || 20));
+    const cursorState = this.parseCursor(cursor);
+    const rows = reader.messagesForSession(sessionId, 200)
+      .filter((row) => this.isAfterCreated(row, cursorState) && row.timeUpdated >= this.boundaryMs);
+    const parts = reader.partsForSession(sessionId, 500);
+    const partsByMessage = new Map<string, OpenCodePartRow[]>();
+    for (const part of parts) {
+      const list = partsByMessage.get(part.messageId) ?? [];
+      if (list.length < 100) list.push(part);
+      partsByMessage.set(part.messageId, list);
+    }
+
+    const messages: ConversationMessage[] = [];
+    for (const row of rows.slice(0, bounded)) {
+      const text = this.conversationText(row, partsByMessage.get(row.id) ?? []);
+      const kind = this.messageKind(row);
+      if (kind !== 'prompt' && kind !== 'response') continue;
+      messages.push({
+        id: row.id,
+        kind,
+        observedAt: iso(row.timeUpdated) ?? new Date(0).toISOString(),
+        text,
+        state: text === null ? 'unavailable' : 'complete',
+      });
+    }
+    const last = rows.slice(0, bounded).at(-1);
+    return {
+      messages,
+      nextCursor: last ? JSON.stringify({ v: 1, t: last.timeCreated, id: last.id } satisfies CursorState) : cursor,
+      availability: 'available',
+    };
+  }
+
+  private capabilitiesFor(schema: 'v2' | 'legacy', captureContent: boolean): AdapterCapabilities {
+    const supported = new Set<string>([
+      'sessions', 'messageMetadata', 'tokenTotals', 'toolCalls', 'subagents', 'worktrees', 'fileChanges', 'status',
+    ]);
+    if (captureContent) supported.add('messageContents');
+    // Legacy rows keep parts in a separate table; the same public capabilities still apply.
+    void schema;
+    return Object.fromEntries(CAPABILITY_KEYS.map((key) => [key, supported.has(key)])) as AdapterCapabilities;
+  }
+
+  private async runLoop(reader: OpenCodeReader, connection: ConnectionOptions): Promise<void> {
+    let interval = this.activePollMs;
+    while (!this.abort.signal.aborted) {
+      let produced = 0;
+      try {
+        produced = this.scanOnce(reader, connection);
+        if (produced > 0) {
+          this.health = { status: 'healthy', lastEventAt: this.health.lastEventAt };
+          interval = this.activePollMs;
+        } else {
+          interval = Math.min(this.maxPollMs, Math.max(this.activePollMs, interval * 2));
+        }
+      } catch {
+        interval = this.maxPollMs;
+        this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: 'OpenCode polling failed' };
+      }
+      try {
+        await delay(interval, undefined, { signal: this.abort.signal });
+      } catch {
+        break;
+      }
+    }
+  }
+
+  private scanOnce(reader: OpenCodeReader, connection: ConnectionOptions): number {
+    this.refreshProjects(reader);
+    const floor = Math.max(this.boundaryMs, this.watermarkMs - this.overlapMs);
+    const sessions = reader.listSessions(floor, this.scanLimit)
+      .filter((row) => row.timeUpdated >= this.boundaryMs);
+    const messages = reader.listMessages(floor, this.scanLimit)
+      .filter((row) => row.timeUpdated >= this.boundaryMs);
+    const parts = reader.listParts(floor, this.scanLimit)
+      .filter((row) => row.timeUpdated >= this.boundaryMs);
+
+    let produced = 0;
+    const emit = (event: AdapterEvent): void => { produced += this.deliver(event); };
+    for (const row of sessions) this.processSession(row, connection, emit);
+    for (const row of messages) this.processMessage(row, connection, emit);
+    this.processLegacyParts(parts, connection, emit);
+
+    for (const row of sessions) this.advanceWatermark(row.timeUpdated);
+    for (const row of messages) this.advanceWatermark(row.timeUpdated);
+    for (const row of parts) this.advanceWatermark(row.timeUpdated);
+    return produced;
+  }
+
+  private advanceWatermark(value: number): void {
+    if (value > this.watermarkMs) this.watermarkMs = value;
+  }
+
+  private processSession(row: OpenCodeSessionRow, connection: ConnectionOptions, emit: (event: AdapterEvent) => void): void {
+    const previous = this.seenSessions.get(row.id);
+    if (previous !== undefined && previous >= row.timeUpdated) return;
+    remember(this.seenSessions, row.id, row.timeUpdated);
+
+    const started = !this.startedSessions.has(row.id);
+    if (started) this.startedSessions.add(row.id);
+    const identity = parseModel(row.model);
+    const project = row.projectId ? this.projects.get(row.projectId) : null;
+    const directory = row.directory ?? project?.worktree ?? null;
+    const name = boundedText(connection.captureContent ? row.title : null, 120)
+      ?? `OpenCode ${row.id.slice(0, 8)}`;
+    const role = boundedText(row.agent, 64);
+
+    const payload: EventPayloads['agent.started'] = {
+      status: 'active',
+      statusProvenance: {
+        quality: 'derived',
+        method: 'inferred',
+        note: 'Session row was updated; OpenCode exposes no explicit lifecycle state here',
+      },
+      name,
+      ...(role ? { role } : {}),
+      ...identity,
+    };
+    emit(this.buildEvent(started ? 'agent.started' : 'agent.status', row.id, payload, connection, {
+      eventId: `${agentIdFor(connection.connectionId, row.id)}:${started ? 'agent.started' : 'agent.status'}:${row.timeUpdated}`,
+      sourceTimestamp: row.timeUpdated,
+      quality: 'derived',
+      severity: 'info',
+      ...(row.parentId ? { parentAgentId: agentIdFor(connection.connectionId, row.parentId) } : {}),
+      ...(row.projectId ? { projectId: projectIdFor(connection.connectionId, row.projectId) } : {}),
+      ...(directory ? { worktreeId: worktreeIdFor(directory) } : {}),
+    }));
+  }
+
+  private processMessage(row: OpenCodeMessageRow, connection: ConnectionOptions, emit: (event: AdapterEvent) => void): void {
+    const kind = this.messageKind(row);
+    const data = row.data;
+    if (!data) return;
+
+    if (kind === 'assistant') {
+      const time = record(data.time);
+      const tokens = record(data.tokens);
+      const completedAt = integerField(time, 'completed')
+        ?? (typeof data.finish === 'string' ? row.timeUpdated : null);
+      if (tokens && completedAt !== null && !this.seenUsage.has(row.id)) {
+        remember(this.seenUsage, row.id, row.timeUpdated);
+        const cache = record(tokens.cache);
+        const model = stringField(data.modelID) ?? stringField(record(data.model), 'id');
+        const provider = stringField(data.providerID) ?? stringField(record(data.model), 'providerID');
+        const usage: EventPayloads['metric.usage'] = {
+          usageMode: 'delta',
+          inputTokens: integerField(tokens, 'input'),
+          outputTokens: integerField(tokens, 'output'),
+          cacheReadTokens: integerField(cache, 'read'),
+          cacheWriteTokens: integerField(cache, 'write'),
+          reasoningTokens: integerField(tokens, 'reasoning'),
+          usageKey: `${connection.connectionId}:${row.id}`,
+          attribution: 'self',
+          ...(model ? { model } : {}),
+          ...(provider ? { provider } : {}),
+        };
+        emit(this.buildEvent('metric.usage', row.sessionId, usage, connection, {
+          eventId: `${agentIdFor(connection.connectionId, row.sessionId)}:metric.usage:${row.id}`,
+          sourceTimestamp: completedAt,
+          quality: 'exact',
+          severity: 'info',
+        }));
+      }
+      if (completedAt !== null && !this.seenMetadata.has(row.id)) {
+        remember(this.seenMetadata, row.id, row.timeUpdated);
+        const model = stringField(data.modelID) ?? stringField(record(data.model), 'id');
+        const duration = integerField(time, 'completed') !== null && integerField(time, 'created') !== null
+          ? (integerField(time, 'completed') ?? 0) - (integerField(time, 'created') ?? 0)
+          : null;
+        const metadata: EventPayloads['response.completed'] = {
+          messageId: row.id,
+          ...(model ? { model } : {}),
+          ...(duration !== null && duration >= 0 ? { durationMs: duration } : {}),
+          redacted: true,
+        };
+        emit(this.buildEvent('response.completed', row.sessionId, metadata, connection, {
+          eventId: `${agentIdFor(connection.connectionId, row.sessionId)}:response.completed:${row.id}`,
+          sourceTimestamp: row.timeUpdated,
+          quality: 'exact',
+          severity: 'info',
+        }));
+      }
+    } else if (kind === 'user' && !this.seenMetadata.has(row.id)) {
+      remember(this.seenMetadata, row.id, row.timeUpdated);
+      const metadata: EventPayloads['prompt.created'] = { messageId: row.id, redacted: true };
+      emit(this.buildEvent('prompt.created', row.sessionId, metadata, connection, {
+        eventId: `${agentIdFor(connection.connectionId, row.sessionId)}:prompt.created:${row.id}`,
+        sourceTimestamp: row.timeUpdated,
+        quality: 'exact',
+        severity: 'info',
+      }));
+    }
+
+    for (const part of this.embeddedToolParts(row)) this.processToolPart(part, row.sessionId, row.timeUpdated, connection, emit);
+  }
+
+  private processLegacyParts(parts: readonly OpenCodePartRow[], connection: ConnectionOptions, emit: (event: AdapterEvent) => void): void {
+    for (const part of parts) {
+      const data = part.data;
+      if (!data || data.type !== 'tool') continue;
+      const state = record(data.state);
+      this.processToolPart({
+        id: part.id,
+        name: stringField(data, 'tool') ?? 'tool',
+        callId: stringField(data, 'callID'),
+        status: toolStatusOf(state?.status),
+      }, part.sessionId, part.timeUpdated, connection, emit);
+    }
+  }
+
+  private embeddedToolParts(row: OpenCodeMessageRow): ToolPartView[] {
+    const content = row.data?.content;
+    if (!Array.isArray(content)) return [];
+    const parts: ToolPartView[] = [];
+    content.forEach((value, index) => {
+      const part = record(value);
+      if (!part || part.type !== 'tool') return;
+      const state = record(part.state);
+      parts.push({
+        id: stringField(part, 'id') ?? `${row.id}:part:${index}`,
+        name: stringField(part, 'name') ?? stringField(part, 'tool') ?? 'tool',
+        callId: stringField(part, 'callID'),
+        status: toolStatusOf(state?.status),
+      });
+    });
+    return parts;
+  }
+
+  private processToolPart(
+    part: ToolPartView,
+    sessionId: string,
+    sourceTimestamp: number,
+    connection: ConnectionOptions,
+    emit: (event: AdapterEvent) => void,
+  ): void {
+    const previous = this.seenTools.get(part.id);
+    if (previous === part.status) return;
+    if (previous === 'completed' || previous === 'failed') return;
+    remember(this.seenTools, part.id, part.status);
+
+    const type: EventType = part.status === 'started' ? 'tool.started' : part.status === 'completed' ? 'tool.completed' : 'tool.failed';
+    const payload: EventPayloads['tool.started'] = {
+      tool: boundedText(part.name, MAX_TOOL_NAME) ?? 'tool',
+      ...(part.callId ? { invocationId: part.callId.slice(0, 128) } : { invocationId: part.id.slice(0, 128) }),
+    };
+    emit(this.buildEvent(type, sessionId, payload, connection, {
+      eventId: `${agentIdFor(connection.connectionId, sessionId)}:${type}:${part.id}`,
+      sourceTimestamp,
+      quality: 'exact',
+      severity: type === 'tool.failed' ? 'warning' : 'info',
+    }));
+  }
+
+  private buildEvent<K extends EventType>(
+    type: K,
+    sessionId: string,
+    payload: EventPayloads[K],
+    connection: ConnectionOptions,
+    details: {
+      eventId: string;
+      sourceTimestamp?: number;
+      quality: Quality;
+      severity: Severity;
+      parentAgentId?: string;
+      projectId?: string;
+      worktreeId?: string;
+    },
+  ): AdapterEvent {
+    const timestamp = details.sourceTimestamp === undefined ? undefined : iso(details.sourceTimestamp);
+    return {
+      eventId: details.eventId,
+      schemaVersion: SCHEMA_VERSION,
+      source: {
+        integrationId: INTEGRATION_ID,
+        sourceVersion: this.sourceVersion,
+        connectionId: connection.connectionId,
+        sourceSessionId: sessionId,
+        method: 'read_only_sqlite',
+      },
+      workSessionId: connection.workSessionId,
+      runtimeSessionId: runtimeIdFor(connection.connectionId, sessionId),
+      agentId: agentIdFor(connection.connectionId, sessionId),
+      ...(details.parentAgentId ? { parentAgentId: details.parentAgentId } : {}),
+      ...(details.projectId ? { projectId: details.projectId } : {}),
+      ...(details.worktreeId ? { worktreeId: details.worktreeId } : {}),
+      type,
+      payload,
+      ...(timestamp ? { sourceTimestamp: timestamp } : {}),
+      severity: details.severity,
+      quality: details.quality,
+      containsSensitiveContent: false,
+    } as AdapterEvent;
+  }
+
+  private deliver(event: AdapterEvent): number {
+    const observedAt = event.sourceTimestamp ?? new Date().toISOString();
+    if (this.health.status !== 'degraded') this.health = { status: 'healthy', lastEventAt: observedAt };
+    else this.health = { status: 'degraded', lastEventAt: observedAt, ...(this.health.reason ? { reason: this.health.reason } : {}) };
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch {
+        this.health = { status: 'degraded', lastEventAt: observedAt, reason: 'OpenCode event delivery failed' };
+      }
+    }
+    return 1;
+  }
+
+  private messageKind(row: OpenCodeMessageRow): 'prompt' | 'response' | null {
+    const type = row.type ?? stringField(row.data, 'role');
+    if (type === 'user') return 'prompt';
+    if (type === 'assistant') return 'response';
+    return null;
+  }
+
+  private conversationText(row: OpenCodeMessageRow, parts: readonly OpenCodePartRow[]): string | null {
+    const texts: string[] = [];
+    const content = row.data?.content;
+    if (Array.isArray(content)) {
+      for (const value of content) {
+        const part = record(value);
+        if (part?.type === 'text') {
+          const text = stringField(part, 'text');
+          if (text) texts.push(text);
+        }
+      }
+    }
+    for (const part of parts) {
+      if (part.data?.type !== 'text') continue;
+      const text = stringField(part.data, 'text');
+      if (text) texts.push(text);
+    }
+    if (texts.length === 0) return null;
+    const joined = texts.join('\n');
+    return joined.length > 8_000 ? joined.slice(0, 8_000) : joined;
+  }
+
+  private toRuntimeSession(row: OpenCodeSessionRow, connection: ConnectionOptions): RuntimeSession {
+    const project = row.projectId ? this.projects.get(row.projectId) : null;
+    const directory = row.directory ?? project?.worktree ?? null;
+    return {
+      id: runtimeIdFor(connection.connectionId, row.id),
+      workSessionId: connection.workSessionId,
+      connectionId: connection.connectionId,
+      sourceSessionId: row.id,
+      agentIds: [agentIdFor(connection.connectionId, row.id)],
+      ...(row.projectId ? { projectId: projectIdFor(connection.connectionId, row.projectId) } : {}),
+      ...(directory ? { worktreeId: worktreeIdFor(directory) } : {}),
+      ...(iso(row.timeCreated) ? { startedAt: iso(row.timeCreated) as string } : {}),
+      lastObservedAt: iso(row.timeUpdated) ?? null,
+    };
+  }
+
+  private refreshProjects(reader: OpenCodeReader): void {
+    const now = Date.now();
+    if (this.projectsLoadedAt !== 0 && now - this.projectsLoadedAt < PROJECT_REFRESH_MS) return;
+    const projects = new Map<string, { worktree: string | null }>();
+    for (const project of reader.listProjects()) {
+      if (project.id) projects.set(project.id, { worktree: project.worktree });
+    }
+    this.projects.clear();
+    for (const [key, value] of projects) this.projects.set(key, value);
+    this.projectsLoadedAt = now;
+  }
+
+  private parseCursor(cursor: string | null): CursorState | null {
+    if (!cursor || cursor.length > 512) return null;
+    try {
+      const parsed = record(JSON.parse(cursor));
+      const t = numberField(parsed, 't');
+      const id = stringField(parsed, 'id');
+      if (parsed?.v !== 1 || t === null || !id) return null;
+      return { v: 1, t: Math.trunc(t), id };
+    } catch {
+      return null;
+    }
+  }
+
+  private isAfterCursor(row: { id: string; timeUpdated: number }, cursor: CursorState | null): boolean {
+    if (!cursor) return true;
+    return row.timeUpdated > cursor.t || (row.timeUpdated === cursor.t && row.id > cursor.id);
+  }
+
+  private isAfterCreated(row: { id: string; timeCreated: number }, cursor: CursorState | null): boolean {
+    if (!cursor) return true;
+    return row.timeCreated > cursor.t || (row.timeCreated === cursor.t && row.id > cursor.id);
+  }
+}
+
+interface ToolPartView {
+  id: string;
+  name: string;
+  callId: string | null;
+  status: 'started' | 'completed' | 'failed';
+}
+
+export function createOpenCodeAdapter(options: OpenCodeAdapterOptions = {}): Adapter {
+  return new OpenCodeAdapter(options);
+}
