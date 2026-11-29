@@ -1,8 +1,10 @@
 import { useMemo } from 'react';
 import { Activity, AlertTriangle, Bell, Coins, Gauge, Hash, Users } from 'lucide-react';
-import type { AgentInstance, Alert, MetricRollup, Task } from '@aidash/contracts';
+import type { AgentInstance, Alert, Measured, MetricRollup, MetricSample, Quality, Task } from '@aidash/contracts';
 import { useDashboard } from '../../store';
-import { contextFromRollup, isBusyStatus, selectWorkSessionSeries, workSessionRollup } from '../../store/selectors';
+import {
+  contextFromRollup, isBusyStatus, selectWorkSessionCostSample, selectWorkSessionSeries, workSessionRollup,
+} from '../../store/selectors';
 import { METRIC_NAMES } from '../../store/metrics';
 import {
   ContextMeter, MeasuredValue, QualityBadge, StatTile, formatCompact, formatCurrency, formatPercent,
@@ -13,6 +15,34 @@ const EMPTY_AGENTS: readonly AgentInstance[] = [];
 const EMPTY_ALERTS: readonly Alert[] = [];
 const EMPTY_ROLLUPS: readonly MetricRollup[] = [];
 const EMPTY_TASKS: readonly Task[] = [];
+
+export interface CostTileModel {
+  amount: number | null;
+  currency: string | undefined;
+  quality: Quality;
+  asOf: string | undefined;
+  estimated: boolean;
+}
+
+/**
+ * Cost tile data: the host's estimated sample wins over a source-reported rollup.
+ * Unknown stays null so the tile renders "—", never 0.
+ */
+export function costTileModel(
+  reported: Measured<{ amount: number; currency: string }> | null,
+  sample: MetricSample | null,
+): CostTileModel {
+  const amount = sample?.measurement.value ?? reported?.value?.amount ?? null;
+  const currency = sample?.currency ?? reported?.value?.currency;
+  const quality = (sample ? sample.measurement.quality : undefined) ?? reported?.quality ?? 'unavailable';
+  return {
+    amount,
+    currency,
+    quality,
+    asOf: sample?.periodEnd ?? reported?.asOf,
+    estimated: quality === 'estimated',
+  };
+}
 
 function contextAverage(rollups: readonly MetricRollup[], agents: readonly AgentInstance[]): {
   used: number; max: number; percent: number;
@@ -38,8 +68,13 @@ export function StatRow() {
   const rollups = useDashboard((state) => state.snapshot?.rollups ?? EMPTY_ROLLUPS);
   const tasks = useDashboard((state) => state.snapshot?.tasks ?? EMPTY_TASKS);
   const rollup = useDashboard(workSessionRollup);
+  const costSample = useDashboard(selectWorkSessionCostSample);
   const tokenSeries = useDashboard((state) => selectWorkSessionSeries(state, METRIC_NAMES.totalTokens));
   const rateSeries = useDashboard((state) => selectWorkSessionSeries(state, METRIC_NAMES.tokensPerSecond));
+
+  const reportedCost = rollup?.cost ?? null;
+  const cost = costTileModel(reportedCost, costSample);
+  const { amount: costAmount, currency: costCurrency, quality: costQuality, asOf: costAsOf } = cost;
 
   const activeAgents = agents.filter((agent) => isBusyStatus(agent.status)).length;
   const activeAlerts = alerts.filter((alert) => alert.state === 'active' && !alert.suppressed);
@@ -53,7 +88,7 @@ export function StatRow() {
   const activePercent = agents.length === 0 ? 0 : Math.min(100, (activeAgents / agents.length) * 100);
 
   return (
-    <section className="stat-grid" aria-label="Session summary">
+    <section className="stat-grid overview-stats" aria-label="Session summary">
       <StatTile
         label="Total tokens"
         icon={<Hash size={15} />}
@@ -112,20 +147,23 @@ export function StatRow() {
         icon={<Coins size={15} />}
         value={(
           <MeasuredValue
-            value={rollup?.cost.value?.amount ?? null}
-            format={(value) => formatCurrency(value, rollup?.cost.value?.currency) ?? '—'}
+            value={costAmount}
+            format={(value) => {
+              if (value > 0 && value < 0.01) return `< ${formatCurrency(0.01, costCurrency) ?? '0.01'}`;
+              return formatCurrency(value, costCurrency) ?? '—';
+            }}
             unavailableReason="No pricing data for this source"
           />
         )}
         meta={(
           <>
             <QualityBadge
-              quality={rollup?.cost.quality ?? 'unavailable'}
-              {...(rollup?.cost.quality === 'estimated' ? { label: 'est.' } : {})}
-              {...(rollup?.cost.asOf === undefined ? {} : { asOf: rollup.cost.asOf })}
+              quality={costQuality}
+              {...(costQuality === 'estimated' ? { label: 'est.' } : {})}
+              {...(costAsOf === undefined ? {} : { asOf: costAsOf })}
             />
-            {rollup?.cost.value?.currency ? <span>{rollup.cost.value.currency}</span> : null}
-            {rollup?.cost.quality === 'estimated' ? <span>estimated from catalog</span> : null}
+            {costCurrency ? <span>{costCurrency}</span> : null}
+            {cost.estimated ? <span>estimated from list prices</span> : null}
           </>
         )}
       />
@@ -150,7 +188,6 @@ export function StatRow() {
                 max={context.max}
                 label=""
                 segments={16}
-                quality="derived"
               />
             )
           : null}

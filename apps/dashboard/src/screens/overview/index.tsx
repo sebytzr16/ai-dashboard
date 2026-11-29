@@ -11,6 +11,7 @@ import { AgentPanel } from './AgentPanel';
 import { GroupPanel } from './GroupPanel';
 import { StatRow } from './StatRow';
 import { TimelineStrip } from './TimelineStrip';
+import './overview.css';
 
 function AddPanelTile({ label = 'Add panel' }: { label?: string }) {
   return (
@@ -28,7 +29,7 @@ function AddPanelTile({ label = 'Add panel' }: { label?: string }) {
 function OverviewSkeleton() {
   return (
     <div className="page" aria-busy="true">
-      <div className="stat-grid" aria-hidden="true">
+      <div className="stat-grid overview-stats" aria-hidden="true">
         <SkeletonPanel label="Loading summary" />
         <SkeletonPanel label="Loading summary" />
         <SkeletonPanel label="Loading summary" />

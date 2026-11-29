@@ -1,17 +1,15 @@
 import { ChevronDown, ChevronUp, Users } from 'lucide-react';
 import { memo, useMemo, useState } from 'react';
-import type { MetricRollup } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { maskAgentName, maskWorktreeLabel } from '../../store/privacy';
 import {
-  contextFromRollup, findRollup, isBusyStatus, selectAgent, selectAgentSeries, selectGroup,
+  contextFromRollup, findRollup, groupAggregate, isBusyStatus, selectAgent, selectAgentSeries, selectGroup,
 } from '../../store/selectors';
 import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatusChip, Tag, formatCompact,
 } from '../../components/ui';
 import { Sparkline, lastValue } from '../../components/charts';
 
-const EMPTY_ROLLUPS: readonly MetricRollup[] = [];
 const VISIBLE_ROWS = 4;
 
 interface GroupRowProps {
@@ -60,33 +58,20 @@ const GroupRow = memo(function GroupRow({ agentId, index }: GroupRowProps) {
 
 export const GroupPanel = memo(function GroupPanel({ groupId }: { groupId: string }) {
   const group = useDashboard((state) => selectGroup(state, groupId));
-  const groupRollup = useDashboard((state) => findRollup(state.snapshot, 'group', groupId));
-  const rollups = useDashboard((state) => state.snapshot?.rollups ?? EMPTY_ROLLUPS);
+  const snapshot = useDashboard((state) => state.snapshot);
+  const series = useDashboard((state) => state.series);
   const [expanded, setExpanded] = useState(false);
+
+  const aggregate = useMemo(
+    () => groupAggregate({ snapshot, series }, groupId),
+    [snapshot, series, groupId],
+  );
 
   const activeCount = useDashboard((state) => {
     if (!state.snapshot) return 0;
     const ids = new Set(state.snapshot.groups.find((candidate) => candidate.id === groupId)?.agentIds ?? []);
     return state.snapshot.agents.filter((agent) => ids.has(agent.id) && isBusyStatus(agent.status)).length;
   });
-
-  const context = useMemo(() => {
-    const direct = contextFromRollup(groupRollup);
-    if (direct) return direct;
-    let used = 0;
-    let max = 0;
-    let count = 0;
-    for (const id of group?.agentIds ?? []) {
-      const member = rollups.find((candidate) => candidate.scope.kind === 'agent' && candidate.scope.id === id);
-      const memberContext = contextFromRollup(member ?? null);
-      if (!memberContext) continue;
-      used += memberContext.used;
-      max += memberContext.max;
-      count += 1;
-    }
-    if (!count || max <= 0) return null;
-    return { used, max, percent: Math.min(100, (used / max) * 100), quality: 'derived' as const };
-  }, [group, groupRollup, rollups]);
 
   if (!group) {
     return (
@@ -148,28 +133,26 @@ export const GroupPanel = memo(function GroupPanel({ groupId }: { groupId: strin
           <div className="group-summary-metric">
             <span className="group-summary-label">Group tokens</span>
             <div className="group-summary-value">
-              <MeasuredValue value={groupRollup?.totalTokens.value} format={formatCompact} unavailableReason="No group token total reported" />
-              <QualityBadge
-                quality={groupRollup?.totalTokens.quality ?? 'unavailable'}
-                {...(groupRollup?.totalTokens.asOf === undefined ? {} : { asOf: groupRollup.totalTokens.asOf })}
-              />
+              <MeasuredValue value={aggregate.totalTokens.value} format={formatCompact} unavailableReason="No member token totals reported" />
+              <QualityBadge quality={aggregate.totalTokens.quality} />
             </div>
           </div>
           <div className="group-summary-metric">
             <span className="group-summary-label">Group tokens/s</span>
             <div className="group-summary-value">
-              <MeasuredValue value={groupRollup?.tokensPerSecond.value} format={formatCompact} unavailableReason="No group throughput reported" />
+              <MeasuredValue value={aggregate.tokensPerSecond.value} format={formatCompact} unavailableReason="No member throughput reported" />
+              <QualityBadge quality={aggregate.tokensPerSecond.quality} />
             </div>
           </div>
           <div className="group-summary-metric">
             <span className="group-summary-label">Group context avg</span>
             <div className="group-summary-value">
               <ContextMeter
-                used={context?.used}
-                max={context?.max}
+                used={aggregate.context?.used}
+                max={aggregate.context?.max}
                 label=""
                 segments={14}
-                {...(context ? { quality: context.quality } : {})}
+                {...(aggregate.context ? { quality: aggregate.context.quality } : {})}
               />
             </div>
           </div>
