@@ -57,6 +57,12 @@ interface AgentState {
   projectId: string;
   worktreeId: string | null;
   usage: UsageCounters;
+  /** Tokens accrued since the last usage sample was emitted. */
+  usageAccrual: UsageCounters;
+  /** Clock time the last accrual was booked. */
+  accruedAtMs: number;
+  /** Clock time the last cumulative usage sample was emitted. */
+  usageReportedAtMs: number;
   contextUsed: number;
   contextMax: number | null;
   messages: ConversationMessage[];
@@ -133,6 +139,27 @@ const REVIEW_REASONS = [
 const MESSAGE_BUFFER_LIMIT = 6;
 const HEALTH_DEGRADED_AT = 120;
 const HEALTH_RECOVERED_AT = 150;
+/** One usage sample per agent per second keeps the 1 Hz series in step with totals. */
+const USAGE_REPORT_INTERVAL_MS = 1_000;
+
+interface UsageRate {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+/**
+ * Tokens generated per wall-clock second. Token deltas are accrued against the
+ * simulated clock, so the per-second series and the cumulative totals advance at
+ * the same rate instead of the series bursting once per response.
+ */
+const USAGE_RATES: Readonly<Record<string, UsageRate>> = {
+  anthropic: { input: 120, output: 60, cacheRead: 240, cacheWrite: 40 },
+  openai: { input: 90, output: 50, cacheRead: 180, cacheWrite: 0 },
+  deepseek: { input: 160, output: 80, cacheRead: 220, cacheWrite: 0 },
+  default: { input: 50, output: 25, cacheRead: 0, cacheWrite: 0 },
+};
 
 /** Deterministic synthetic adapter. Emits demo-labeled metadata through the adapter boundary. */
 export class MockSource implements Adapter {
@@ -150,6 +177,7 @@ export class MockSource implements Adapter {
   private abortHandler: (() => void) | null = null;
 
   private readonly agents = new Map<string, AgentState>();
+  private readonly streamStartedAt = new Map<string, number>();
   private founderTasks: FounderTask[] = [];
   private swarmAgents: AgentState[] = [];
   private readonly swarmStep = new Map<string, number>();
@@ -323,6 +351,7 @@ export class MockSource implements Adapter {
 
   private resetState(): void {
     this.agents.clear();
+    this.streamStartedAt.clear();
     this.founderTasks = [];
     this.swarmAgents = [];
     this.swarmStep.clear();
@@ -349,6 +378,9 @@ export class MockSource implements Adapter {
         projectId: this.idPart('project', spec.projectKey),
         worktreeId: spec.worktreeSlug ? this.idPart('worktree', spec.worktreeSlug) : null,
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+        usageAccrual: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+        accruedAtMs: this.clock.now(),
+        usageReportedAtMs: this.clock.now(),
         contextUsed: this.initialContextUsed(spec),
         contextMax: this.initialContextMax(spec),
         messages: [],
@@ -461,6 +493,7 @@ export class MockSource implements Adapter {
       case 'swarm20': this.swarmTick(); break;
       case 'unsupported': this.unsupportedTick(); break;
     }
+    this.accrueUsage();
     this.schedule();
   }
 
@@ -538,6 +571,7 @@ export class MockSource implements Adapter {
     } as unknown as AdapterEvent;
 
     this.lastEventAt = sourceTimestamp;
+    if (spec.type === 'response.started' && agent) this.streamStartedAt.set(agent.id, this.clock.now());
     listener(event);
   }
 
@@ -677,7 +711,7 @@ export class MockSource implements Adapter {
           });
           return;
         }
-        const durationMs = this.rng.int(900, 2_600);
+        const durationMs = this.takeStreamDuration(worker);
         this.emit({
           type: 'response.completed', agent: worker, taskId: task.id, worktreeId: task.worktreeId, sensitive: capture,
           payload: {
@@ -685,8 +719,7 @@ export class MockSource implements Adapter {
             durationMs, redacted: !capture,
           },
         });
-        this.addUsage(worker, this.rng.int(220, 760), this.rng.int(160, 520), this.rng.int(160, 600));
-        this.emitUsage(worker);
+        this.advanceContext(worker);
         this.emitContext(worker);
         this.rememberMessage(worker, 'response', `Demo response: updated ${task.title} with a small, reviewed patch.`);
         task.message = null;
@@ -719,8 +752,7 @@ export class MockSource implements Adapter {
               summary: 'Demo peer review passed.', provenance: REPORTED,
             },
           });
-          this.addUsage(reviewer, this.rng.int(120, 320), this.rng.int(40, 140), this.rng.int(60, 260));
-          this.emitUsage(reviewer);
+          this.advanceContext(reviewer);
           this.emit({
             type: 'task.completed', agent: worker, taskId: task.id, worktreeId: task.worktreeId,
             payload: { stage: 'complete', ownerAgentId: worker.id, relationshipProvenance: REPORTED },
@@ -825,10 +857,8 @@ export class MockSource implements Adapter {
       case 4:
         this.emit({
           type: 'response.completed', agent: orchestrator, sensitive: capture,
-          payload: { messageId, ...(model ? { model } : {}), chunkCount: 2, durationMs: this.rng.int(900, 2_400), redacted: !capture },
+          payload: { messageId, ...(model ? { model } : {}), chunkCount: 2, durationMs: this.takeStreamDuration(orchestrator), redacted: !capture },
         });
-        this.addUsage(orchestrator, this.rng.int(260, 620), this.rng.int(120, 380), this.rng.int(180, 520));
-        this.emitUsage(orchestrator);
         this.rememberMessage(orchestrator, 'response', 'Demo response: delegated the next slice to the worker group.');
         return;
       default:
@@ -861,8 +891,7 @@ export class MockSource implements Adapter {
         });
         return;
       default:
-        this.addUsage(reviewer, this.rng.int(80, 220), this.rng.int(30, 110), this.rng.int(40, 180));
-        this.emitUsage(reviewer);
+        this.advanceContext(reviewer);
         return;
     }
   }
@@ -901,10 +930,8 @@ export class MockSource implements Adapter {
       case 5:
         this.emit({
           type: 'response.completed', agent, sensitive: capture,
-          payload: { messageId, ...(model ? { model } : {}), chunkCount: 3, durationMs: this.rng.int(800, 2_200), redacted: !capture },
+          payload: { messageId, ...(model ? { model } : {}), chunkCount: 3, durationMs: this.takeStreamDuration(agent), redacted: !capture },
         });
-        this.addUsage(agent, this.rng.int(180, 420), this.rng.int(120, 320), this.rng.int(90, 260));
-        this.emitUsage(agent);
         this.rememberMessage(agent, 'response', 'Demo response: checklist tightened, two checks added.');
         return;
       case 6:
@@ -987,10 +1014,8 @@ export class MockSource implements Adapter {
       case 5:
         this.emit({
           type: 'response.completed', agent, sensitive: capture,
-          payload: { messageId, ...(model ? { model } : {}), chunkCount: 1, durationMs: this.rng.int(600, 2_400), redacted: !capture },
+          payload: { messageId, ...(model ? { model } : {}), chunkCount: 1, durationMs: this.takeStreamDuration(agent), redacted: !capture },
         });
-        this.addUsage(agent, this.rng.int(140, 560), this.rng.int(80, 340), this.rng.int(60, 380));
-        this.emitUsage(agent);
         return;
       case 6:
         this.emitContext(agent);
@@ -1076,11 +1101,56 @@ export class MockSource implements Adapter {
     });
   }
 
-  private addUsage(agent: AgentState, input: number, output: number, cacheRead: number): void {
-    agent.usage.input += input;
-    agent.usage.output += output;
-    agent.usage.cacheRead += cacheRead;
+  /** Context only grows when a simulated response completes; token totals accrue on the clock. */
+  private advanceContext(agent: AgentState): void {
     agent.contextUsed = Math.min(agent.contextUsed + this.rng.int(500, 1_800), agent.contextMax ?? 240_000);
+  }
+
+  private takeStreamDuration(agent: AgentState): number {
+    const startedAt = this.streamStartedAt.get(agent.id);
+    this.streamStartedAt.delete(agent.id);
+    if (startedAt === undefined) return 1;
+    return Math.max(1, this.clock.now() - startedAt);
+  }
+
+  private usageRateFor(agent: AgentState): UsageRate {
+    return USAGE_RATES[agent.spec.provider ?? 'default'] ?? USAGE_RATES.default!;
+  }
+
+  /**
+   * Accrues tokens against elapsed simulated time and flushes at most one cumulative
+   * usage sample per agent per second. The emitted delta therefore matches both the
+   * 1 Hz `tokensPerSecond` bucket and the growth of the cumulative token total.
+   */
+  private accrueUsage(): void {
+    if (this.scenario === 'unsupported') return;
+    const now = this.clock.now();
+    for (const agent of this.agents.values()) {
+      const elapsedMs = Math.max(0, now - agent.accruedAtMs);
+      agent.accruedAtMs = now;
+      if (elapsedMs > 0) {
+        const seconds = elapsedMs / 1000;
+        const rate = this.usageRateFor(agent);
+        agent.usageAccrual.input += rate.input * seconds;
+        agent.usageAccrual.output += rate.output * seconds;
+        agent.usageAccrual.cacheRead += rate.cacheRead * seconds;
+        agent.usageAccrual.cacheWrite += rate.cacheWrite * seconds;
+      }
+      if (now - agent.usageReportedAtMs < USAGE_REPORT_INTERVAL_MS) continue;
+      const pending = agent.usageAccrual;
+      const total = pending.input + pending.output + pending.cacheRead + pending.cacheWrite;
+      if (total <= 0) {
+        agent.usageReportedAtMs = now;
+        continue;
+      }
+      agent.usage.input += Math.round(pending.input);
+      agent.usage.output += Math.round(pending.output);
+      agent.usage.cacheRead += Math.round(pending.cacheRead);
+      agent.usage.cacheWrite += Math.round(pending.cacheWrite);
+      agent.usageAccrual = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+      agent.usageReportedAtMs = now;
+      this.emitUsage(agent);
+    }
   }
 
   private usagePayload(agent: AgentState): UsagePayload {

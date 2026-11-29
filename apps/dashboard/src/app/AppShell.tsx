@@ -12,7 +12,8 @@ import { DashboardSettingsScreen } from '../screens/settings';
 import { Timeline } from '../screens/timeline';
 import { Workflow } from '../screens/workflow';
 import { useDashboard } from '../store';
-import { maskProjectName } from '../store/privacy';
+import { connectionPill, projectDisplayName } from '../store/selectors';
+import type { ConnectionPillStatus } from '../store/selectors';
 import { postJson, getJson } from '../net/api';
 import { ConfirmDialog, EmptyState, IconButton } from '../components/ui';
 import { agentIdFromPath, isPairingPath, navigate, useCurrentPath } from './router';
@@ -26,14 +27,8 @@ const tabs = [
   { path: '/timeline', label: 'Timeline', Icon: Clock3 },
 ] as const;
 
-const CONNECTION_LABEL = {
-  connecting: 'Connecting',
-  connected: 'Live',
-  reconnecting: 'Reconnecting',
-  disconnected: 'Disconnected',
-} as const;
-
-function ConnectionIcon({ status }: { status: keyof typeof CONNECTION_LABEL }) {
+function ConnectionIcon({ status }: { status: ConnectionPillStatus }) {
+  if (status === 'demo') return <Circle size={8} fill="currentColor" aria-hidden="true" />;
   if (status === 'connected') return <Wifi size={14} aria-hidden="true" />;
   if (status === 'disconnected') return <WifiOff size={14} aria-hidden="true" />;
   if (status === 'reconnecting' || status === 'connecting') return <Loader2 size={14} aria-hidden="true" />;
@@ -52,7 +47,9 @@ function DoneButton({ disabled, onClick }: { disabled: boolean; onClick: () => v
       disabled={disabled}
       title={disabled ? 'No active monitoring session' : 'End the monitoring session and delete its collected data'}
     >
-      <Activity size={16} aria-hidden="true" /> Done Working for Today
+      <Activity size={16} aria-hidden="true" />
+      <span className="done-label-full">Done Working for Today</span>
+      <span className="done-label-short">Done for today</span>
     </button>
   );
 }
@@ -99,6 +96,7 @@ export function AppShell() {
   const [endSuccess, setEndSuccess] = useState<string | null>(null);
 
   const workSessionId = snapshot?.workSession?.id ?? null;
+  const pill = connectionPill(connection, snapshot?.mode);
 
   // Layout comes from settings when the host exposes it; failure keeps the snapshot panels.
   useEffect(() => {
@@ -181,13 +179,13 @@ export function AppShell() {
             onChange={(event) => selectProject(event.target.value || null)}
           >
             <option value="">Project: All projects</option>
-            {(snapshot?.projects ?? []).map((project, index) => (
+            {(snapshot?.projects ?? []).map((project) => (
               <option key={project.id} value={project.id}>
-                {`Project: ${maskProjectName(project.name, index, privacyMode)}`}
+                {`Project: ${projectDisplayName(project.id, snapshot?.projects ?? [], privacyMode)}`}
               </option>
             ))}
           </select>
-          <span className="live-dot" data-live={connection === 'connected' ? 'true' : 'false'} aria-hidden="true" />
+          <span className="live-dot" data-live={pill.status === 'connected' ? 'true' : 'false'} aria-hidden="true" />
         </div>
 
         <nav className="shell-tabs" aria-label="Dashboard tabs">
@@ -205,9 +203,9 @@ export function AppShell() {
         </nav>
 
         <div className="shell-actions">
-          <span className="shell-pill" data-status={connection} role="status" aria-live="polite">
-            <ConnectionIcon status={connection} />
-            {CONNECTION_LABEL[connection]}
+          <span className="shell-pill" data-status={pill.status} role="status" aria-live="polite">
+            <ConnectionIcon status={pill.status} />
+            {pill.label}
           </span>
           <IconButton
             label={privacyMode ? 'Privacy mode on' : 'Privacy mode off'}

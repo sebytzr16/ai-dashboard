@@ -3,7 +3,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { AgentInstance, MetricRollup, Project } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { maskAgentName } from '../../store/privacy';
-import { selectWorkSessionCostSample } from '../../store/selectors';
+import { connectionPill, selectWorkSessionCostSample, selectWorkSessionSeries } from '../../store/selectors';
+import { METRIC_NAMES } from '../../store/metrics';
+import { lastValue } from '../../components/charts';
 import { requestReconnect } from '../../net/stream';
 import { EmptyState, Panel, SkeletonPanel, Tag } from '../../components/ui';
 import {
@@ -14,11 +16,11 @@ import type { ChipOption, Period } from './parts';
 import { SpeedSeriesPanel } from './SpeedSeriesPanel';
 import {
   EMPTY_FILTERS, agentTokenShares, breakdownBy, contextRows, costSampleForScope, filterAgents,
-  hasActiveFilters, historyRetentionOn, latestResources, performanceTotals, projectOptionLabel,
+  hasActiveFilters, historyRetentionOn, latestResources, performanceTotals, projectOption,
   projectScopedAgents, quotaRows, rateMeasurement, selectResourceEvents, speedSeries, timingValues,
   uniqueSorted,
 } from './helpers';
-import type { PerformanceFilters } from './helpers';
+import type { PerfTotals, PerfValue, PerformanceFilters } from './helpers';
 import './performance.css';
 
 const EMPTY_AGENTS: readonly AgentInstance[] = [];
@@ -65,7 +67,9 @@ export function Performance() {
   const projects = useDashboard((state) => state.snapshot?.projects ?? EMPTY_PROJECTS);
   const workSession = useDashboard((state) => state.snapshot?.workSession ?? null);
   const hasSnapshot = useDashboard((state) => state.snapshot !== null);
+  const snapshotMode = useDashboard((state) => state.snapshot?.mode ?? null);
   const seriesIndex = useDashboard((state) => state.series);
+  const sessionRateSeries = useDashboard((state) => selectWorkSessionSeries(state, METRIC_NAMES.tokensPerSecond));
   const privacyMode = useDashboard((state) => state.privacyMode);
   const connection = useDashboard((state) => state.connection);
   const globalProjectId = useDashboard((state) => state.projectId);
@@ -115,10 +119,9 @@ export function Performance() {
     [baseAgents, agentIndex, privacyMode],
   );
   const projectOptions = useMemo<ChipOption[]>(() => (
-    uniqueSorted(baseAgents.map((agent) => agent.projectId)).map((projectId) => ({
-      value: projectId,
-      label: projectOptionLabel(projectId, projects, privacyMode),
-    }))
+    uniqueSorted(baseAgents.map((agent) => agent.projectId)).map((projectId) => (
+      projectOption(projectId, projects, privacyMode)
+    ))
   ), [baseAgents, projects, privacyMode]);
 
   const agentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
@@ -169,7 +172,24 @@ export function Performance() {
   const retention = historyRetentionOn({ workSession });
   const filtered = hasActiveFilters(filters);
   const scoped = filtered || globalProjectId !== null;
-  const rate = rateMeasurement(totals.rate, speed.sampleCount > 0);
+  const sessionRate = lastValue(sessionRateSeries.map((point) => point.v));
+  const agentSeriesRate = speed.series.reduce<number | null>((total, entry) => {
+    if (entry.latest === null) return total;
+    return (total ?? 0) + entry.latest;
+  }, null);
+  // Match the Overview tile: when the host rollup has no rate, use the same
+  // WorkSession throughput series and label the derived value. A filtered view
+  // falls back to the visible agents' latest samples instead of the whole session.
+  const rateValue: PerfValue = totals.rate.value !== null
+    ? totals.rate
+    : (scoped ? agentSeriesRate : sessionRate) === null
+      ? { value: null, quality: 'unavailable' }
+      : { value: scoped ? agentSeriesRate : sessionRate, quality: 'derived' };
+  const displayTotals: PerfTotals = totals.rate.value === null
+    ? { ...totals, rate: rateValue }
+    : totals;
+  const rate = rateMeasurement(rateValue, speed.sampleCount > 0);
+  const pill = connectionPill(connection, snapshotMode);
 
   function update(patch: Partial<PerformanceFilters>): void {
     setFilters((current) => ({ ...current, ...patch }));
@@ -186,9 +206,9 @@ export function Performance() {
               : 'Token usage, throughput and context for the current WorkSession.'}
           </p>
         </div>
-        <Tag tone={connection === 'connected' ? 'mint' : 'amber'}>
+        <Tag tone={pill.status === 'demo' ? 'iris' : pill.status === 'connected' ? 'mint' : 'amber'}>
           <Radio size={12} aria-hidden="true" />
-          {connection === 'connected' ? 'Live' : connection === 'reconnecting' ? 'Reconnecting' : 'Offline'}
+          {pill.label}
         </Tag>
       </header>
 
@@ -242,7 +262,7 @@ export function Performance() {
       ) : (
         <>
           <PerformanceKpiRow
-            totals={totals}
+            totals={displayTotals}
             rate={rate}
             costSample={costSampleForScope(scoped, costSample)}
           />

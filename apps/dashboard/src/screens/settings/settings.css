@@ -193,14 +193,41 @@
 .integration-identity { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .integration-name { color: var(--text); font-size: var(--text-sm); font-weight: var(--weight-semibold); overflow-wrap: anywhere; }
 .integration-meta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); min-width: 0; }
-.integration-caps { color: var(--text-faint); font-size: var(--text-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.integration-caps {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .integration-status-line { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
 .integration-action { display: flex; align-items: center; justify-content: flex-end; min-height: var(--touch-target); }
 
 @container panel (max-width: 360px) {
   .integration-row { grid-template-columns: auto minmax(0, 1fr); }
   .integration-action { grid-column: 1 / -1; justify-content: flex-start; }
-  .integration-caps { white-space: normal; }
+}
+
+/*
+ * Settings card headers wrap instead of ellipsizing: in portrait the status badge
+ * moves below the title so "Local Wi-Fi Connection" is readable.
+ */
+@container panel (max-width: 480px) {
+  .settings-grid .panel-heading { flex-basis: 100%; }
+  .settings-grid .panel-actions {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    margin-inline-start: 0;
+  }
+  .settings-grid .panel-title {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 /* ---------- pairing ---------- */

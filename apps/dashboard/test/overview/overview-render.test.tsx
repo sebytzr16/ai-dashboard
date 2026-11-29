@@ -5,6 +5,7 @@ import type {
 } from '@aidash/contracts';
 import { GroupPanel } from '../../src/screens/overview/GroupPanel';
 import { StatRow } from '../../src/screens/overview/StatRow';
+import { Overview } from '../../src/screens/overview';
 
 /**
  * The screen components subscribe through `useDashboard`; server rendering cannot
@@ -157,6 +158,10 @@ describe('overview KPI row', () => {
     const contextTile = html.split('Context avg')[1]?.split('Alerts')[0] ?? '';
     expect(contextTile.match(/data-quality="derived"/g) ?? []).toHaveLength(1);
     expect(contextTile).toContain('100K');
+    // The value, unit and used/capacity appear once; the meter no longer repeats them.
+    expect(contextTile.match(/50\.0%/g) ?? []).toHaveLength(1);
+    expect(contextTile.match(/100K/g) ?? []).toHaveLength(1);
+    expect(contextTile).not.toContain('(100K / 200K)');
   });
 
   it('renders an em dash when no cost is reported', () => {
@@ -229,5 +234,31 @@ describe('group panel', () => {
     const html = renderToStaticMarkup(<GroupPanel groupId="group:wrapper" />);
     // One of two members reporting must not be presented as the whole group's average.
     expect(html).toContain('Not available');
+  });
+});
+
+describe('overview panel slots', () => {
+  it('renders empty slots as an explicit Add panel placeholder', () => {
+    holder.state = {
+      snapshot: snapshot({
+        agents: [agent('a1', 'active')],
+        panels: [
+          { id: 'panel:1', slot: 1, target: { kind: 'agent', id: 'a1' } },
+          { id: 'panel:2', slot: 2, target: null },
+          { id: 'panel:3', slot: 3, target: null },
+          { id: 'panel:4', slot: 4, target: null },
+        ],
+      }),
+      configuredPanels: null,
+      events: [],
+      samples: [],
+      series: {},
+      connection: 'connected',
+      privacyMode: false,
+    };
+
+    const html = renderToStaticMarkup(<Overview />);
+    expect((html.match(/class="add-panel"/g) ?? [])).toHaveLength(3);
+    expect((html.match(/>Add panel</g) ?? [])).toHaveLength(3);
   });
 });
