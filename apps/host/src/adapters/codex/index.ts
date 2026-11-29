@@ -19,6 +19,7 @@ import {
   SUPPORTED_CODEX_VERSIONS, parseCodexLine, sessionIdFromFilename,
   type CodexLine, type CodexRateLimitWindow,
 } from './parse.js';
+import { recoverSeededModel, sourceSessionIdFor } from './seededModel.js';
 
 const MAX_DAY_DIRS = 64;
 const MAX_FILES = 500;
@@ -27,6 +28,7 @@ const MAX_TOOL_STATE = 2048;
 const MAX_CONTENT_AGENTS = 32;
 const MAX_MESSAGE_TEXT = 16_384;
 const MAX_USAGE_TOTALS = 64;
+const MAX_SEEDED_MODELS = 512;
 
 interface SessionState {
   runtimeSessionId: Id;
@@ -101,6 +103,7 @@ export class CodexAdapter implements Adapter {
   private readonly sessions = new Map<Id, SessionState>();
   private readonly toolState = new Map<string, ToolState>();
   private readonly usageTotals = new Map<Id, UsageTotals>();
+  private readonly seededModels = new Map<string, string>();
   private readonly contentByAgent = new Map<Id, BoundedContentBuffer>();
   private readonly seenEvents = new BoundedIdSet(20_000);
   private readonly seenContent = new BoundedIdSet(5000);
@@ -156,6 +159,7 @@ export class CodexAdapter implements Adapter {
     this.sessions.clear();
     this.toolState.clear();
     this.usageTotals.clear();
+    this.seededModels.clear();
     this.purgeContent();
     this.seenEvents.clear();
     this.seenContent.clear();
@@ -311,11 +315,44 @@ export class CodexAdapter implements Adapter {
       const tailer = new IncrementalJsonlTailer(filePath, this.guard, this.chunkBytes);
       try {
         await tailer.seed(seedAtEnd);
-        this.tailers.set(filePath, tailer);
       } catch (error) {
         this.noteReadFailure(error, events);
+        continue;
       }
+      if (seedAtEnd) await this.captureSeededModel(filePath, tailer.position);
+      this.tailers.set(filePath, tailer);
     }
+  }
+
+  /**
+   * Recovers only the model (metadata) from content before a seeded EOF, so an
+   * already-running session does not stay "Unknown". Emits nothing and keeps no
+   * content: one bounded read per file, and only when no model is known yet.
+   */
+  private async captureSeededModel(filePath: string, endOffset: number): Promise<void> {
+    try {
+      if (this.hasKnownModel(sessionIdFromFilename(basename(filePath)))) return;
+      const recovered = await recoverSeededModel(this.guard, filePath, endOffset);
+      const model = recovered.model;
+      if (!model) return;
+      const sourceSessionId = sourceSessionIdFor(filePath, recovered);
+      if (this.hasKnownModel(sourceSessionId)) return;
+      if (this.seededModels.size >= MAX_SEEDED_MODELS) {
+        const oldest = this.seededModels.keys().next().value;
+        if (oldest !== undefined) this.seededModels.delete(oldest);
+      }
+      this.seededModels.set(sourceSessionId, model);
+    } catch (error) {
+      this.noteReadFailure(error);
+    }
+  }
+
+  private hasKnownModel(sourceSessionId: string): boolean {
+    if (this.seededModels.has(sourceSessionId)) return true;
+    const connection = this.connection;
+    if (!connection) return false;
+    const state = this.sessions.get(`${this.id}:${connection.connectionId}:${sourceSessionId}`);
+    return state?.model != null;
   }
 
   private async discoverFiles(): Promise<string[]> {
@@ -418,6 +455,8 @@ export class CodexAdapter implements Adapter {
     if (!connection) throw new Error('not connected');
     const runtimeSessionId = `${this.id}:${connection.connectionId}:${sourceSessionId}`;
     const context = this.eventContext(sourceSessionId);
+    const seededModel = this.seededModels.get(sourceSessionId) ?? null;
+    if (seededModel !== null) this.seededModels.delete(sourceSessionId);
 
     let state = this.sessions.get(runtimeSessionId);
     if (!state) {
@@ -426,14 +465,15 @@ export class CodexAdapter implements Adapter {
         if (oldest !== undefined) this.sessions.delete(oldest);
       }
       const projectId = projectIdFor(this.id, line.cwd);
+      const initialModel = line.model ?? seededModel;
       state = {
         runtimeSessionId,
         sourceSessionId,
         agentId: runtimeSessionId,
         ...(projectId ? { projectId } : {}),
         name: 'Codex',
-        model: line.model,
-        announcedModel: null,
+        model: initialModel,
+        announcedModel: line.model ? null : initialModel,
         startedAt: timestamp,
         lastObservedAt: timestamp,
       };
@@ -442,7 +482,7 @@ export class CodexAdapter implements Adapter {
         status: 'active',
         statusProvenance: REPORTED_PROVENANCE,
         name: state.name,
-        ...(line.model ? { model: line.model } : {}),
+        ...(initialModel ? { model: initialModel } : {}),
       }, {
         eventId: `agent:${runtimeSessionId}:started`,
         sourceTimestamp: timestamp,
@@ -454,6 +494,7 @@ export class CodexAdapter implements Adapter {
 
     state.lastObservedAt = timestamp;
     if (state.startedAt === null || Date.parse(timestamp) < Date.parse(state.startedAt)) state.startedAt = timestamp;
+    if (!state.model && seededModel) state.model = seededModel;
     if (line.model && line.model !== state.model) state.model = line.model;
     if (line.cwd && !state.projectId) {
       const projectId = projectIdFor(this.id, line.cwd);

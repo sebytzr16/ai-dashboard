@@ -43,6 +43,60 @@ function tokenCountLine(ordinal: number, totalInput: number, lastInput: number, 
   };
 }
 
+function sessionMetaLine(timestamp: string): Record<string, unknown> {
+  return {
+    timestamp,
+    ordinal: 1,
+    type: 'session_meta',
+    payload: {
+      session_id: SESSION_ID,
+      id: SESSION_ID,
+      timestamp,
+      cwd: 'C:\\dev\\demo-project',
+      originator: 'codex_cli',
+      cli_version: '0.170.0',
+      source: 'cli',
+      model_provider: 'openai',
+    },
+  };
+}
+
+function turnContextLine(model: string, timestamp: string, ordinal = 2): Record<string, unknown> {
+  return {
+    timestamp,
+    ordinal,
+    type: 'turn_context',
+    payload: { turn_id: `turn-${ordinal}`, model, cwd: 'C:\\dev\\demo-project', effort: 'medium' },
+  };
+}
+
+function messageLine(role: 'user' | 'assistant', text: string, ordinal: number, id: string, timestamp: string): Record<string, unknown> {
+  return {
+    timestamp,
+    ordinal,
+    type: 'response_item',
+    payload: { type: 'message', id, role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] },
+  };
+}
+
+function toolCallLine(callId: string, name: string, ordinal: number, timestamp: string): Record<string, unknown> {
+  return {
+    timestamp,
+    ordinal,
+    type: 'response_item',
+    payload: { type: 'function_call', id: `fc-${callId}`, call_id: callId, name, arguments: '{}', status: 'completed' },
+  };
+}
+
+function toolOutputLine(callId: string, ordinal: number, timestamp: string): Record<string, unknown> {
+  return {
+    timestamp,
+    ordinal,
+    type: 'response_item',
+    payload: { type: 'function_call_output', id: `fc-${callId}`, call_id: callId, output: 'synthetic output' },
+  };
+}
+
 async function emptyRollout(home: string): Promise<string> {
   const file = join(home, DAY_DIR, ROLLOUT);
   await mkdir(join(home, DAY_DIR), { recursive: true });
@@ -139,6 +193,81 @@ describe('CodexAdapter', () => {
     const resumed = await adapter.collect();
     expect(eventsOfType(resumed, 'metric.usage')).toHaveLength(1);
     expect(await adapter.getUsage(RUNTIME_ID)).toMatchObject({ inputTokens: 600 });
+  });
+
+  it('recovers the model for a session seeded at EOF so later events carry it', async () => {
+    const home = await makeHome('codex-seeded-model');
+    const file = await emptyRollout(home);
+    await writeFile(file, [
+      sessionMetaLine('2026-11-28T09:00:00.000Z'),
+      turnContextLine('m-1', '2026-11-28T09:00:01.000Z'),
+      tokenCountLine(3, 1000, 1000, '2026-11-28T09:00:02.000Z'),
+    ].map(jsonLine).join(''), 'utf8');
+
+    const { options } = makeConnection({ startedAt: '2026-11-28T10:00:00.000Z' });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    expect(await adapter.collect()).toHaveLength(0);
+
+    await appendFile(file, jsonLine(tokenCountLine(10, 1500, 500, '2026-11-28T10:05:00.000Z')), 'utf8');
+    const events = await adapter.collect();
+
+    const started = eventsOfType(events, 'agent.started');
+    expect(started).toHaveLength(1);
+    expect(started[0]?.payload).toMatchObject({ model: 'm-1' });
+
+    const usage = eventsOfType(events, 'metric.usage');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]?.payload).toMatchObject({ model: 'm-1', usageMode: 'delta', inputTokens: 500 });
+    expect(await adapter.getUsage(RUNTIME_ID)).toMatchObject({ model: 'm-1', inputTokens: 500 });
+  });
+
+  it('does not count a first pre-boundary token_count appended after the seed', async () => {
+    const home = await makeHome('codex-seeded-old-line');
+    const file = await emptyRollout(home);
+    await writeFile(file, jsonLine(turnContextLine('m-2', '2026-11-28T09:00:01.000Z')), 'utf8');
+
+    const { options } = makeConnection({ startedAt: '2026-11-28T10:00:00.000Z' });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    await appendFile(file, jsonLine(tokenCountLine(4, 700, 700, '2026-11-28T09:30:00.000Z')), 'utf8');
+    expect(await adapter.collect()).toHaveLength(0);
+
+    await appendFile(file, jsonLine(tokenCountLine(5, 900, 200, '2026-11-28T10:10:00.000Z')), 'utf8');
+    const events = await adapter.collect();
+    const usage = eventsOfType(events, 'metric.usage');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]?.payload).toMatchObject({ inputTokens: 200, model: 'm-2' });
+    expect(await adapter.getUsage(RUNTIME_ID)).toMatchObject({ inputTokens: 200, outputTokens: 100 });
+    expect(adapter.getDiagnostics().outOfBoundaryLines).toBeGreaterThan(0);
+  });
+
+  it('emits no content or tool events for pre-boundary lines read during model recovery', async () => {
+    const home = await makeHome('codex-seeded-content');
+    const file = await emptyRollout(home);
+    await writeFile(file, [
+      sessionMetaLine('2026-11-28T09:00:00.000Z'),
+      turnContextLine('m-3', '2026-11-28T09:00:01.000Z'),
+      messageLine('user', 'pre-boundary prompt', 3, 'msg-user-pre', '2026-11-28T09:00:02.000Z'),
+      toolCallLine('call-pre', 'exec', 4, '2026-11-28T09:00:03.000Z'),
+      toolOutputLine('call-pre', 5, '2026-11-28T09:00:04.000Z'),
+      messageLine('assistant', 'pre-boundary answer', 6, 'msg-asst-pre', '2026-11-28T09:00:05.000Z'),
+    ].map(jsonLine).join(''), 'utf8');
+
+    const { options } = makeConnection({ startedAt: '2026-11-28T10:00:00.000Z', captureContent: true });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    expect(await adapter.collect()).toHaveLength(0);
+
+    await appendFile(file, jsonLine(tokenCountLine(10, 300, 300, '2026-11-28T10:05:00.000Z')), 'utf8');
+    const events = await adapter.collect();
+    expect(eventsOfType(events, 'prompt.created')).toHaveLength(0);
+    expect(eventsOfType(events, 'response.completed')).toHaveLength(0);
+    expect(eventsOfType(events, 'tool.started')).toHaveLength(0);
+    expect(eventsOfType(events, 'tool.completed')).toHaveLength(0);
+    expect(eventsOfType(events, 'agent.started')[0]?.payload).toMatchObject({ model: 'm-3' });
+    expect((await adapter.getMessageHistory(RUNTIME_ID, null, 10)).messages).toHaveLength(0);
   });
 
   it('T3 never opens a credential file beside the session log and notes skipped .zst files', async () => {
