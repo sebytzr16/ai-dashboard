@@ -1,0 +1,188 @@
+import { describe, expect, it } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { SCHEMA_VERSION } from '@aidash/contracts';
+import type {
+  AgentInstance, EventPayloads, EventSource, EventType, NormalizedEvent,
+} from '@aidash/contracts';
+import { Timeline } from '../../src/screens/timeline';
+import { EventRow } from '../../src/screens/timeline/EventRow';
+import { EventDetails } from '../../src/screens/timeline/EventDetails';
+import {
+  buildTimelineRows, defaultFilters, eventsPerMinute, splitByPause,
+} from '../../src/screens/timeline/filters';
+import type { TimelineFilters } from '../../src/screens/timeline/filters';
+
+const SOURCE: EventSource = {
+  integrationId: 'claude-code',
+  sourceVersion: '1.0.0',
+  connectionId: 'conn:1',
+  sourceSessionId: 'session:1',
+  method: 'hook',
+};
+const NOW = Date.parse('2026-11-28T12:00:00.000Z');
+
+let eventSeq = 0;
+let hostSeq = 0;
+
+interface EventOptions {
+  agentId?: string;
+  projectId?: string;
+  taskId?: string;
+  at: string;
+  severity?: 'info' | 'warning' | 'critical';
+}
+
+function makeEvent(type: EventType, payload: EventPayloads[EventType], options: EventOptions): NormalizedEvent {
+  eventSeq += 1;
+  hostSeq += 1;
+  return {
+    type,
+    payload,
+    eventId: `evt:${eventSeq}`,
+    schemaVersion: SCHEMA_VERSION,
+    source: SOURCE,
+    workSessionId: 'ws:1',
+    severity: options.severity ?? 'info',
+    quality: 'exact',
+    containsSensitiveContent: false,
+    observedTimestamp: options.at,
+    hostSequence: hostSeq,
+    ...(options.agentId ? { agentId: options.agentId } : {}),
+    ...(options.projectId ? { projectId: options.projectId } : {}),
+    ...(options.taskId ? { taskId: options.taskId } : {}),
+  } as unknown as NormalizedEvent;
+}
+
+const AGENTS = [
+  { id: 'a1', name: 'Claude', projectId: 'p1' },
+  { id: 'a2', name: 'Codex', projectId: 'p2' },
+] as unknown as AgentInstance[];
+
+function sampleEvents(): NormalizedEvent[] {
+  return [
+    makeEvent('tool.started', { tool: 'Read' }, { agentId: 'a1', projectId: 'p1', at: '2026-11-28T11:50:00.000Z' }),
+    makeEvent('task.completed', { title: 'Ship the timeline' }, { agentId: 'a1', projectId: 'p1', at: '2026-11-28T11:51:00.000Z' }),
+    makeEvent('git.changed', {
+      branch: 'main', dirty: true, changedFiles: 12, insertions: 642, deletions: 38,
+    }, { agentId: 'a1', at: '2026-11-28T11:52:00.000Z' }),
+    makeEvent('alert.raised', { alertId: 'al:1', ruleId: 'rule:1', title: 'Context nearly full' }, {
+      agentId: 'a1', at: '2026-11-28T11:53:00.000Z', severity: 'critical',
+    }),
+    makeEvent('tool.completed', { tool: 'Bash' }, { agentId: 'a2', projectId: 'p2', at: '2026-11-28T11:54:00.000Z' }),
+    makeEvent('agent.status', {
+      status: 'idle', statusProvenance: { quality: 'exact', method: 'reported' },
+    }, { agentId: 'a2', at: '2026-11-28T09:30:00.000Z' }),
+  ];
+}
+
+function filter(patch: Partial<TimelineFilters>): TimelineFilters {
+  return { ...defaultFilters(), ...patch };
+}
+
+describe('timeline filters and search', () => {
+  it('narrows the list by category, tool, agent, project and severity', () => {
+    const events = sampleEvents();
+    expect(buildTimelineRows(events, AGENTS, defaultFilters(), null, NOW)).toHaveLength(6);
+    expect(buildTimelineRows(events, AGENTS, filter({ category: 'tool' }), null, NOW)).toHaveLength(2);
+    expect(buildTimelineRows(events, AGENTS, filter({ tool: 'Read' }), null, NOW)).toHaveLength(1);
+    expect(buildTimelineRows(events, AGENTS, filter({ agentId: 'a2' }), null, NOW)).toHaveLength(2);
+    expect(buildTimelineRows(events, AGENTS, filter({ projectId: 'p1' }), null, NOW)).toHaveLength(4);
+    expect(buildTimelineRows(events, AGENTS, filter({ severity: 'critical' }), null, NOW)).toHaveLength(1);
+  });
+
+  it('searches metadata titles only and never the detail line', () => {
+    const events = sampleEvents();
+    expect(buildTimelineRows(events, AGENTS, filter({ search: 'git' }), null, NOW)).toHaveLength(1);
+    expect(buildTimelineRows(events, AGENTS, filter({ search: 'task' }), null, NOW)).toHaveLength(1);
+    // "642" only exists in the detail line, so it must not match.
+    expect(buildTimelineRows(events, AGENTS, filter({ search: '642' }), null, NOW)).toHaveLength(0);
+  });
+
+  it('applies the range window relative to the visible range', () => {
+    const events = sampleEvents();
+    expect(buildTimelineRows(events, AGENTS, defaultFilters(), 15, NOW)).toHaveLength(5);
+    expect(buildTimelineRows(events, AGENTS, defaultFilters(), 240, NOW)).toHaveLength(6);
+    expect(buildTimelineRows(events, AGENTS, defaultFilters(), 60, NOW)).toHaveLength(5);
+  });
+
+  it('keeps only feed events and orders newest first', () => {
+    const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), null, NOW);
+    expect(rows[0]?.event.type).toBe('agent.status');
+    expect(rows.every((row, index) => index === 0 ||
+      (rows[index - 1]?.event.hostSequence ?? 0) > row.event.hostSequence)).toBe(true);
+  });
+});
+
+describe('timeline pause behaviour', () => {
+  it('freezes visible rows and counts newer events', () => {
+    const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), null, NOW);
+    const newest = rows[0]?.event.hostSequence ?? 0;
+    const paused = splitByPause(rows, newest - 2);
+    expect(paused.pending).toHaveLength(2);
+    expect(paused.visible).toHaveLength(rows.length - 2);
+    expect(splitByPause(rows, null).pending).toHaveLength(0);
+    expect(rows.filter((row) => row.event.hostSequence > newest - 2)).toHaveLength(2);
+  });
+
+  it('buckets events per minute for the histogram', () => {
+    const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), 15, NOW);
+    const histogram = eventsPerMinute(rows, 15, NOW);
+    expect(histogram.values).toHaveLength(15);
+    expect(histogram.peak).toBeGreaterThan(0);
+    expect(histogram.values.reduce((sum, value) => sum + value, 0)).toBe(rows.length);
+  });
+});
+
+describe('Timeline event rows and details', () => {
+  it('renders title, one-line detail and the alert tint', () => {
+    const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), null, NOW);
+    const git = rows.find((row) => row.event.type === 'git.changed');
+    const alert = rows.find((row) => row.event.type === 'alert.raised');
+    expect(git).toBeDefined();
+    expect(alert).toBeDefined();
+    if (!git || !alert) return;
+
+    const gitHtml = renderToStaticMarkup(
+      <EventRow row={git} selected={false} privacyMode={false} onSelect={() => undefined} />,
+    );
+    expect(gitHtml).toContain('Git change');
+    expect(gitHtml).toContain('12 files, +642 / −38');
+    expect(gitHtml).toContain('data-dot="cyan"');
+
+    const alertHtml = renderToStaticMarkup(
+      <EventRow row={alert} selected privacyMode={false} onSelect={() => undefined} />,
+    );
+    expect(alertHtml).toContain('data-alert="true"');
+    expect(alertHtml).toContain('data-dot="amber"');
+    expect(alertHtml).toContain('Context nearly full');
+  });
+
+  it('renders the selected event details with metadata and relative age', () => {
+    const events = sampleEvents();
+    const alert = events.find((event) => event.type === 'alert.raised');
+    expect(alert).toBeDefined();
+    if (!alert) return;
+
+    const html = renderToStaticMarkup(
+      <EventDetails event={alert} agents={AGENTS} tasks={[]} events={events} privacyMode={false} />,
+    );
+    expect(html).toContain('Event Details');
+    expect(html).toContain('Context nearly full');
+    expect(html).toContain('critical');
+    expect(html).toContain('ago');
+    expect(html).toContain('Metadata');
+  });
+
+  it('asks for a selection before showing details', () => {
+    const html = renderToStaticMarkup(
+      <EventDetails event={null} agents={[]} tasks={[]} events={[]} privacyMode={false} />,
+    );
+    expect(html).toContain('Select an event');
+  });
+
+  it('waits for a host snapshot instead of inventing activity', () => {
+    const html = renderToStaticMarkup(<Timeline />);
+    expect(html).toContain('Waiting for the host');
+    expect(html).not.toContain('All events');
+  });
+});
