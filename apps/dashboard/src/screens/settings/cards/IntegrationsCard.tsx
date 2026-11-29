@@ -1,7 +1,7 @@
 import { Loader2, RefreshCw, Terminal } from 'lucide-react';
 import { useState } from 'react';
 import type { IntegrationsResponse, ToolIntegration } from '@aidash/contracts';
-import { EmptyState, Panel, StatusChip, Tag, formatRelativeAge } from '../../components/ui';
+import { EmptyState, Panel, StatusChip, Tag, formatRelativeAge } from '../../../components/ui';
 import { connectIntegration } from '../api';
 import {
   INTEGRATION_STATE_CHIP, buildIntegrationRows, capabilitySummary, errorText,

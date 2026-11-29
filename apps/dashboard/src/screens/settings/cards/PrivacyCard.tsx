@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { DashboardSettings } from '@aidash/contracts';
-import { ConfirmDialog, Panel } from '../../components/ui';
-import { useDashboard } from '../../store';
+import { ConfirmDialog, Panel } from '../../../components/ui';
+import { useDashboard } from '../../../store';
 import { requiresCaptureConfirmation } from '../logic';
 import { useSettingsSave } from '../useSettingsSave';
 import { SavingStatus, SettingToggle, SettingsError } from '../ui';

@@ -1,7 +1,7 @@
 import { Loader2, QrCode, WifiOff } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { DashboardSettings, PairedDeviceSummary } from '@aidash/contracts';
-import { ConfirmDialog, Panel, StatusChip, Tag, formatRelativeAge } from '../../components/ui';
+import { ConfirmDialog, Panel, StatusChip, Tag, formatRelativeAge } from '../../../components/ui';
 import { beginPairing, loadPairedDevices, revokePairedDevice } from '../api';
 import {
   CONNECTION_NOTICE, confirmRevoke, deviceCountLabel, errorText, formatCountdown, formatTimestamp,

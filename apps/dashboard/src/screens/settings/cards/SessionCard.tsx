@@ -3,8 +3,8 @@ import { Activity } from 'lucide-react';
 import type { DashboardSettings, ReducedMotionPreference, WorkSession } from '@aidash/contracts';
 import {
   ConfirmDialog, EmptyState, MeasuredValue, Panel, Tag, formatClock, formatDuration,
-} from '../../components/ui';
-import { useDashboard } from '../../store';
+} from '../../../components/ui';
+import { useDashboard } from '../../../store';
 import { endCurrentWorkSession, loadCurrentWorkSession } from '../api';
 import { elapsedMs } from '../logic';
 import { useNow } from '../useNow';

@@ -1,4 +1,4 @@
-import { Panel, Tag, MeasuredValue } from '../../components/ui';
+import { Panel, Tag, MeasuredValue } from '../../../components/ui';
 import type { DashboardSettings } from '@aidash/contracts';
 import { useSettingsSave } from '../useSettingsSave';
 import { FieldRow, SavingStatus, SettingsError } from '../ui';

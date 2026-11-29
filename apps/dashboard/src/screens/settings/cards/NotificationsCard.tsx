@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { DashboardSettings, NotificationSettings } from '@aidash/contracts';
-import { Panel, Tag } from '../../components/ui';
+import { Panel, Tag } from '../../../components/ui';
 import { notificationPatch, thresholdPatch } from '../logic';
 import { useSettingsSave } from '../useSettingsSave';
 import { CheckRow, SavingStatus, SettingsError } from '../ui';

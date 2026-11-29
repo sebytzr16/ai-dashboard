@@ -1,7 +1,7 @@
 import { Check, Loader2, Radar, RefreshCw, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { DashboardSettings, IntegrationsResponse } from '@aidash/contracts';
-import { EmptyState, StatusChip, Tag } from '../../components/ui';
+import { EmptyState, StatusChip, Tag } from '../../../components/ui';
 import { loadIntegrations, connectIntegration } from '../api';
 import { WifiCard } from '../cards/WifiCard';
 import {
