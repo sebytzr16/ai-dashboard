@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
-import type { FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { STREAM_PATH } from '@aidash/contracts';
 import type {
   AdapterHealthPayload, Connection, DashboardSettings, IntegrationDetectionView, StartWorkSessionRequest,
@@ -34,6 +34,7 @@ import { registerTelemetryRoutes } from './app/routes/telemetry.js';
 import { registerWorkSessionRoutes } from './app/routes/work-sessions.js';
 import { registerIntegrationRoutes } from './app/routes/integrations.js';
 import { registerConversationRoutes } from './app/routes/conversations.js';
+import { registerConversationRoutes as registerAgentConversationRoutes } from './app/routes/conversation.js';
 import { registerSettingsRoutes } from './app/routes/settings.js';
 import { registerPairingRoutes } from './app/routes/pairing.js';
 import { registerStreamRoutes } from './app/routes/stream.js';
@@ -43,7 +44,7 @@ const GIT_SYNC_MS = 5_000;
 /** Routes that must work before a device is paired. */
 const PUBLIC_API_PATHS = new Set(['/api/v1/health', '/api/v1/pair/complete']);
 
-export async function buildApp(config: AppConfig = {}) {
+export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance & { listenHost(): Promise<string> }> {
   const mode = config.mode ?? resolveMode();
   const app = fastify({ logger: false, bodyLimit: 16_384 });
   const settingsService = config.settings ?? new SettingsService(config.dataDir !== undefined ? { dataDir: config.dataDir } : {});
@@ -351,6 +352,7 @@ export async function buildApp(config: AppConfig = {}) {
     });
     registerIntegrationRoutes(app, snapshot, { ...liveDeps, localOnly });
     registerConversationRoutes(app, content, sessions);
+    registerAgentConversationRoutes(app, { content, sessions, snapshot });
     registerSettingsRoutes(app, snapshot, { settings: settingsService, auth });
     registerPairingRoutes(app, { auth });
     registerStreamRoutes(app, hub, auth);
@@ -365,7 +367,7 @@ export async function buildApp(config: AppConfig = {}) {
     await startSession();
     sweepTimer = setInterval(sweepAlerts, ALERT_SWEEP_MS).unref();
     await app.ready();
-    return Object.assign(app, { listenHost: () => listeners.listen(port) });
+    return Object.assign(app, { listenHost: () => listeners.listen(port) }) as unknown as FastifyInstance & { listenHost(): Promise<string> };
   } catch (error) {
     if (sweepTimer) clearInterval(sweepTimer);
     unsubscribeSettings();
