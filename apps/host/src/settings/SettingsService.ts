@@ -78,7 +78,7 @@ export class SettingsService {
       throw new LanUnavailableError();
     }
     // The legacy contract fields mirror the canonical values.
-    if (patch.notifications !== undefined) next.alertSound = next.notifications.sound;
+    if (patch.notifications !== undefined && patch.alertSound === undefined) next.alertSound = next.notifications.sound;
     if (patch.alertSound !== undefined) next.notifications = { ...next.notifications, sound: patch.alertSound };
     await writeJsonAtomic(this.filePath, next);
     this.current = next;
