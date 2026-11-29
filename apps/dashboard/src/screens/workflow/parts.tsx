@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import type { AgentInstance, Measured, Task, Worktree } from '@aidash/contracts';
 import type { ContextUsage } from '../../store/selectors';
-import { maskAgentName, maskWorktreeLabel } from '../../store/privacy';
+import { maskWorktreeLabel } from '../../store/privacy';
 import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatTile, StatusChip, Tag,
   formatCompact, formatNumber, formatRelativeAge,
@@ -13,7 +13,7 @@ import {
 import type { NormalizedEvent } from '@aidash/contracts';
 import {
   EVENT_CATEGORIES, EVENT_TAG_TONE, PIPELINE_STAGES, STAGE_LABEL, TASK_STATUS_LABEL, TASK_STATUS_TONE,
-  eventRows, tasksInStage,
+  eventRows, maskedAgentName, tasksInStage,
 } from './helpers';
 import type {
   EventRow, GitView, RelationshipNode, StageCounts, StageKey,
@@ -122,6 +122,7 @@ export interface WorkflowTaskListProps {
   agents: readonly AgentInstance[];
   worktrees: readonly Worktree[];
   privacyMode: boolean;
+  maskIndex: ReadonlyMap<string, number>;
   selectedAgentId: string | null;
   stage: StageKey | null;
   onSelectAgent: (agentId: string) => void;
@@ -129,7 +130,7 @@ export interface WorkflowTaskListProps {
 }
 
 export function WorkflowTaskList({
-  tasks, agents, worktrees, privacyMode, selectedAgentId, stage, onSelectAgent, onClearStage,
+  tasks, agents, worktrees, privacyMode, maskIndex, selectedAgentId, stage, onSelectAgent, onClearStage,
 }: WorkflowTaskListProps) {
   const visible = useMemo(() => tasksInStage(tasks, stage), [tasks, stage]);
   const agentIndex = new Map(agents.map((agent, index) => [agent.id, { agent, index }]));
@@ -152,7 +153,7 @@ export function WorkflowTaskList({
         <div className="wf-task-list">
           {visible.map((task) => {
             const owner = task.ownerAgentId ? agentIndex.get(task.ownerAgentId) : undefined;
-            const name = owner ? maskAgentName(owner.agent.name, owner.index, privacyMode) : 'Unassigned';
+            const name = owner ? maskedAgentName(owner.agent, maskIndex, privacyMode) : 'Unassigned';
             const worktree = task.worktreeId ? worktrees.find((candidate) => candidate.id === task.worktreeId) : undefined;
             const worktreeLabel = worktree
               ? maskWorktreeLabel(worktree.branch.value, worktreeIndex.get(worktree.id) ?? 0, privacyMode)
@@ -238,27 +239,45 @@ export function GitPanel({ data }: GitPanelProps) {
         <div className="wf-git-body">
           <div className="row">
             {data.branch ? <Tag tone="iris"><GitBranch size={12} aria-hidden="true" />{data.branch}</Tag> : <span className="faint">Branch not reported</span>}
-            {data.dirty === null ? null : (
-              <Tag tone={data.dirty ? 'amber' : 'mint'}>{data.dirty ? 'Uncommitted changes' : 'Clean'}</Tag>
+            {data.dirty.value === null ? null : (
+              <>
+                <Tag tone={data.dirty.value ? 'amber' : 'mint'}>{data.dirty.value ? 'Uncommitted changes' : 'Clean'}</Tag>
+                <QualityBadge
+                  quality={data.dirty.quality}
+                  {...(data.dirty.asOf === undefined ? {} : { asOf: data.dirty.asOf })}
+                />
+              </>
             )}
           </div>
           {data.path ? <span className="wf-git-path mono xs" title={data.path}>{data.path}</span> : null}
           <div className="wf-git-stats">
             <div className="wf-git-stat">
               <span className="metric-label">Files changed</span>
-              <MeasuredValue value={data.files} format={formatNumber} unavailableReason="Changed-file count is not reported" />
+              <MeasuredValue value={data.files.value} format={formatNumber} unavailableReason="Changed-file count is not reported" />
+              <QualityBadge
+                quality={data.files.quality}
+                {...(data.files.asOf === undefined ? {} : { asOf: data.files.asOf })}
+              />
             </div>
             <div className="wf-git-stat">
               <span className="metric-label">Additions</span>
               <span className="wf-git-add">
-                <MeasuredValue value={data.insertions} format={(value) => `+${formatNumber(value)}`} unavailableReason="Insertions are not reported" />
+                <MeasuredValue value={data.insertions.value} format={(value) => `+${formatNumber(value)}`} unavailableReason="Insertions are not reported" />
               </span>
+              <QualityBadge
+                quality={data.insertions.quality}
+                {...(data.insertions.asOf === undefined ? {} : { asOf: data.insertions.asOf })}
+              />
             </div>
             <div className="wf-git-stat">
               <span className="metric-label">Deletions</span>
               <span className="wf-git-del">
-                <MeasuredValue value={data.deletions} format={(value) => `−${formatNumber(value)}`} unavailableReason="Deletions are not reported" />
+                <MeasuredValue value={data.deletions.value} format={(value) => `−${formatNumber(value)}`} unavailableReason="Deletions are not reported" />
               </span>
+              <QualityBadge
+                quality={data.deletions.quality}
+                {...(data.deletions.asOf === undefined ? {} : { asOf: data.deletions.asOf })}
+              />
             </div>
           </div>
           <p className="xs muted">
@@ -273,22 +292,24 @@ export function GitPanel({ data }: GitPanelProps) {
 export interface RelationshipListProps {
   nodes: readonly RelationshipNode[];
   privacyMode: boolean;
+  maskIndex: ReadonlyMap<string, number>;
   selectedAgentId: string | null;
   reviewerAgentIds: ReadonlySet<string>;
   onSelectAgent: (agentId: string) => void;
 }
 
 function RelationshipNodeRow({
-  node, privacyMode, selectedAgentId, reviewerAgentIds, onSelectAgent, depth,
+  node, privacyMode, maskIndex, selectedAgentId, reviewerAgentIds, onSelectAgent, depth,
 }: {
   node: RelationshipNode;
   privacyMode: boolean;
+  maskIndex: ReadonlyMap<string, number>;
   selectedAgentId: string | null;
   reviewerAgentIds: ReadonlySet<string>;
   onSelectAgent: (agentId: string) => void;
   depth: number;
 }) {
-  const name = maskAgentName(node.agent.name, node.index, privacyMode);
+  const name = maskedAgentName(node.agent, maskIndex, privacyMode);
   const isReviewer = reviewerAgentIds.has(node.agent.id);
   return (
     <li className="wf-tree-item">
@@ -312,6 +333,7 @@ function RelationshipNodeRow({
               key={child.agent.id}
               node={child}
               privacyMode={privacyMode}
+              maskIndex={maskIndex}
               selectedAgentId={selectedAgentId}
               reviewerAgentIds={reviewerAgentIds}
               onSelectAgent={onSelectAgent}
@@ -325,7 +347,7 @@ function RelationshipNodeRow({
 }
 
 export function RelationshipList({
-  nodes, privacyMode, selectedAgentId, reviewerAgentIds, onSelectAgent,
+  nodes, privacyMode, maskIndex, selectedAgentId, reviewerAgentIds, onSelectAgent,
 }: RelationshipListProps) {
   if (nodes.length === 0) return <p className="muted small">No agent relationships reported.</p>;
   return (
@@ -335,6 +357,7 @@ export function RelationshipList({
           key={node.agent.id}
           node={node}
           privacyMode={privacyMode}
+          maskIndex={maskIndex}
           selectedAgentId={selectedAgentId}
           reviewerAgentIds={reviewerAgentIds}
           onSelectAgent={onSelectAgent}
@@ -360,11 +383,12 @@ export interface AgentEventsPanelProps {
   agentId: string;
   agents: readonly AgentInstance[];
   privacyMode: boolean;
+  maskIndex: ReadonlyMap<string, number>;
   connected: boolean;
 }
 
 export function AgentEventsPanel({
-  events, agentId, agents, privacyMode, connected,
+  events, agentId, agents, privacyMode, maskIndex, connected,
 }: AgentEventsPanelProps) {
   const [category, setCategory] = useState<TimelineCategory | 'all'>('all');
   const rows = useMemo(
@@ -372,8 +396,7 @@ export function AgentEventsPanel({
     [events, agentId, agents, privacyMode, category],
   );
   const agent = agents.find((candidate) => candidate.id === agentId);
-  const index = agents.findIndex((candidate) => candidate.id === agentId);
-  const name = agent ? maskAgentName(agent.name, Math.max(index, 0), privacyMode) : 'this agent';
+  const name = agent ? maskedAgentName(agent, maskIndex, privacyMode) : 'this agent';
 
   return (
     <Panel
