@@ -4,6 +4,22 @@
   min-width: 0;
 }
 
+/* Title, connection pill and subtitle share one row while the width allows it (matches .wf-header). */
+.perf-header {
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  min-width: 0;
+}
+
+.perf-header .page-title {
+  font-size: var(--text-lg);
+}
+
+.perf-header-subtitle {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
 .perf-toolbar {
   display: flex;
   flex-direction: column;
@@ -54,6 +70,11 @@
   min-width: 0;
 }
 
+/* The class display value would beat the UA [hidden] rule; keep the collapsed state truly hidden. */
+.perf-filter-detail[hidden] {
+  display: none;
+}
+
 /* One row per chip group; the chips scroll sideways instead of wrapping into rows. */
 .perf-filter.perf-filter-scroll {
   flex-wrap: nowrap;
@@ -79,11 +100,12 @@
 /* ---------- compact KPI tiles (wall tablet) ---------- */
 
 .stat-grid.perf-kpis {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* Eight tiles: two columns on phones, four from 700px so no 9th cell stays empty. */
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-2);
 }
 
-@container page (min-width: 900px) {
+@container page (min-width: 700px) {
   .stat-grid.perf-kpis {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
@@ -130,11 +152,16 @@
 }
 
 .perf-kpis .stat-tile[data-compact="true"] .stat-meta > * {
-  flex: 0 0 auto;
+  /* Badges can shrink to an ellipsis instead of overflowing the narrow 4-up tile. */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.perf-kpis .stat-tile[data-compact="true"] .stat-meta > :nth-child(n + 3) {
-  display: none;
+/* The honesty marker stays whole; the rate badge is the item that gives way. */
+.perf-kpis .stat-tile[data-compact="true"] .stat-meta > .quality-badge {
+  flex: 0 0 auto;
 }
 
 .perf-filter {
@@ -223,29 +250,16 @@
   }
 }
 
-/* Compact empty states: a missing metric is a short placeholder, not a full card. */
-.perf-panels .empty-state {
-  gap: var(--space-1);
-  padding: var(--space-3) var(--space-4);
+/* A missing metric is one muted line per metric, never a full icon + paragraph card. */
+.perf-metric-empty {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
-.perf-panels .empty-state-icon {
-  width: 32px;
-  height: 32px;
-}
-
-.perf-panels .empty-state-icon svg {
-  width: 16px;
-  height: 16px;
-}
-
-.perf-panels .empty-state-title {
-  font-size: var(--text-sm);
-}
-
-.perf-panels .empty-state-description {
-  max-width: 36rem;
-  font-size: var(--text-xs);
+/* The rate badge shares the header row with the "3 of N" count and the chevron. */
+.perf-panels .panel-actions .tag {
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 /* ---------- live speed ---------- */

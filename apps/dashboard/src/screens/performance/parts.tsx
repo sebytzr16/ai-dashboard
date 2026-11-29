@@ -1,11 +1,11 @@
 import {
   AlertTriangle, ArrowDownToLine, ArrowUpFromLine, ChevronDown, Coins, Cpu, Database, Filter, Gauge,
-  HardDrive, Hash, MemoryStick, Radio, Save, Timer,
+  HardDrive, Hash, MemoryStick, Radio, Save,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { AgentInstance, DashboardSnapshot, Measured, MetricSample } from '@aidash/contracts';
 import {
-  ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatTile, Tag, Tooltip,
+  ContextMeter, MeasuredValue, Panel, QualityBadge, StatTile, Tag, Tooltip,
   collapseRows, formatClock, formatCompact, formatCurrency, formatNumber, formatPercent, formatRate,
   usePanelCollapsed,
 } from '../../components/ui';
@@ -19,7 +19,7 @@ import type {
   AgentContextRow, AgentShare, BreakdownRow, PerfTotals, PerfValue, PerformanceFilters, QuotaRow,
   RateMeasurement, ResourceRow, TokenSegment,
 } from './helpers';
-import { RATE_LABEL, historyRetentionOn } from './helpers';
+import { RATE_LABEL, RATE_TITLE, historyRetentionOn } from './helpers';
 
 export type Period = 'session' | 'today' | 'history';
 
@@ -36,45 +36,35 @@ export interface FilterChipsProps {
   value: string | null;
   allLabel?: string;
   onChange: (value: string | null) => void;
-  /** Keep the chips on one non-wrapping, horizontally scrollable row. */
-  scroll?: boolean;
 }
 
-export function FilterChips({
-  label, options, value, allLabel = 'All', onChange, scroll = false,
-}: FilterChipsProps) {
-  const chips = (
-    <>
-      <button
-        type="button"
-        className="perf-chip"
-        aria-pressed={value === null}
-        onClick={() => onChange(null)}
-      >
-        {allLabel}
-      </button>
-      {options.map((option) => (
+/** One non-wrapping, horizontally scrollable chip row per filter group. */
+export function FilterChips({ label, options, value, allLabel = 'All', onChange }: FilterChipsProps) {
+  return (
+    <div className="perf-filter perf-filter-scroll" role="group" aria-label={`Filter by ${label.toLowerCase()}`}>
+      <span className="perf-filter-label">{label}</span>
+      <div className="perf-chip-scroll">
         <button
-          key={option.value}
           type="button"
           className="perf-chip"
-          aria-pressed={value === option.value}
-          title={option.title ?? option.label}
-          onClick={() => onChange(value === option.value ? null : option.value)}
+          aria-pressed={value === null}
+          onClick={() => onChange(null)}
         >
-          <span className="truncate">{option.label}</span>
+          {allLabel}
         </button>
-      ))}
-    </>
-  );
-  return (
-    <div
-      className={scroll ? 'perf-filter perf-filter-scroll' : 'perf-filter'}
-      role="group"
-      aria-label={`Filter by ${label.toLowerCase()}`}
-    >
-      <span className="perf-filter-label">{label}</span>
-      {scroll ? <div className="perf-chip-scroll">{chips}</div> : chips}
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            className="perf-chip"
+            aria-pressed={value === option.value}
+            title={option.title ?? option.label}
+            onClick={() => onChange(value === option.value ? null : option.value)}
+          >
+            <span className="truncate">{option.label}</span>
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -187,44 +177,38 @@ export function PerformanceFilterBar({
           <ChevronDown size={14} aria-hidden="true" className="perf-summary-chevron" />
         </button>
       </div>
-      {open ? (
-        <div className="perf-filter-detail" id="perf-filter-detail">
-          <PeriodSelector workSession={workSession} period={period} onChange={onPeriodChange} />
-          <FilterChips
-            label="Provider"
-            options={providerOptions}
-            value={filters.provider}
-            onChange={(value) => onFiltersChange({ provider: value })}
-            scroll
-          />
-          <FilterChips
-            label="Model"
-            options={modelOptions}
-            value={filters.model}
-            onChange={(value) => onFiltersChange({ model: value })}
-            scroll
-          />
-          <FilterChips
-            label="Agent"
-            options={agentOptions}
-            value={filters.agentId}
-            onChange={(value) => onFiltersChange({ agentId: value })}
-            scroll
-          />
-          <FilterChips
-            label="Project"
-            options={projectOptions}
-            value={filters.projectId}
-            onChange={(value) => onFiltersChange({ projectId: value })}
-            scroll
-          />
-          {showClear ? (
-            <button type="button" className="btn btn-quiet xs perf-clear" onClick={onClear}>
-              Clear filters
-            </button>
-          ) : null}
-        </div>
-      ) : null}
+      <div className="perf-filter-detail" id="perf-filter-detail" hidden={!open}>
+        <PeriodSelector workSession={workSession} period={period} onChange={onPeriodChange} />
+        <FilterChips
+          label="Provider"
+          options={providerOptions}
+          value={filters.provider}
+          onChange={(value) => onFiltersChange({ provider: value })}
+        />
+        <FilterChips
+          label="Model"
+          options={modelOptions}
+          value={filters.model}
+          onChange={(value) => onFiltersChange({ model: value })}
+        />
+        <FilterChips
+          label="Agent"
+          options={agentOptions}
+          value={filters.agentId}
+          onChange={(value) => onFiltersChange({ agentId: value })}
+        />
+        <FilterChips
+          label="Project"
+          options={projectOptions}
+          value={filters.projectId}
+          onChange={(value) => onFiltersChange({ projectId: value })}
+        />
+        {showClear ? (
+          <button type="button" className="btn btn-quiet xs perf-clear" onClick={onClear}>
+            Clear filters
+          </button>
+        ) : null}
+      </div>
     </section>
   );
 }
@@ -311,7 +295,10 @@ export function PerformanceKpiRow({ totals, rate, costSample = null }: Performan
         meta={(
           <>
             <QualityNote value={totals.rate} />
-            <Tag tone={rate === 'streaming' ? 'mint' : rate === 'average' || rate === 'series' ? 'cyan' : 'neutral'}>
+            <Tag
+              tone={rate === 'streaming' ? 'mint' : rate === 'average' || rate === 'series' ? 'cyan' : 'neutral'}
+              title={RATE_TITLE[rate]}
+            >
               {RATE_LABEL[rate]}
             </Tag>
           </>
@@ -570,11 +557,10 @@ export function LatencyPanel({ firstTokenMs, responseDurationMs }: LatencyPanelP
         <div className="perf-timing-metric">
           <h3 className="perf-subhead">Request duration</h3>
           {summary === null ? (
-            <EmptyState
-              title="No request duration reported"
-              description="The host publishes the latest response duration on the agent rollup once a response completes."
-              icon={<Timer size={20} />}
-            />
+            <p className="perf-metric-empty xs muted">
+              <span className="bold">Not reported:</span>{' '}
+              the host publishes one latest duration per completed response.
+            </p>
           ) : (
             <div className="perf-timing-latest">
               <span className="bold tabular">
@@ -590,11 +576,10 @@ export function LatencyPanel({ firstTokenMs, responseDurationMs }: LatencyPanelP
         <div className="perf-timing-metric">
           <h3 className="perf-subhead">First-token latency</h3>
           {firstTokenMs.length === 0 ? (
-            <EmptyState
-              title="First-token latency not reported"
-              description="No source in this session emits first-token timing, so this metric stays unavailable instead of being derived."
-              icon={<Timer size={20} />}
-            />
+            <p className="perf-metric-empty xs muted">
+              <span className="bold">Not reported:</span>{' '}
+              no source in this session emits first-token timing, so it stays unavailable rather than derived.
+            </p>
           ) : (
             <Histogram
               values={firstTokenMs}
@@ -633,10 +618,10 @@ function QuotaBody({ rows, nameOf }: QuotaPanelProps) {
   const collapsed = usePanelCollapsed();
   const visible = collapseRows([...rows], collapsed, 3).visible;
   return rows.length === 0 ? (
-    <EmptyState
-      title="No quota data reported"
-      description="This dashboard never infers provider or subscription quotas."
-    />
+    <p className="perf-metric-empty xs muted">
+      <span className="bold">Not reported:</span>{' '}
+      provider or subscription quotas; this dashboard never infers them.
+    </p>
   ) : (
     <div className="perf-quota-list">
       {visible.map((row) => (
@@ -680,11 +665,10 @@ export function ResourcesPanel({ rows }: ResourcesPanelProps) {
   return (
     <Panel title="Local resources" subtitle="Opt-in hardware sampling, shown per process">
       {rows.length === 0 ? (
-        <EmptyState
-          title="No hardware samples yet"
-          description="Enable hardware sampling in Settings to see CPU, RAM, GPU and VRAM for this host."
-          icon={<Cpu size={20} />}
-        />
+        <p className="perf-metric-empty xs muted">
+          <span className="bold">Not reported:</span>{' '}
+          no local hardware samples yet; enable hardware sampling in Settings.
+        </p>
       ) : (
         <div className="perf-resources">
           {rows.map((row) => (

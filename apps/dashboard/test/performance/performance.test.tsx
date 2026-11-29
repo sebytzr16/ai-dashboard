@@ -5,7 +5,7 @@ import type {
 } from '@aidash/contracts';
 import { METRIC_NAMES, seriesKey } from '../../src/store/metrics';
 import type { MetricPoint } from '../../src/store/metrics';
-import { ContextOccupancyPanel, LatencyPanel, PerformanceKpiRow, QuotaPanel } from '../../src/screens/performance/parts';
+import { ContextOccupancyPanel, LatencyPanel, PerformanceKpiRow, QuotaPanel, ResourcesPanel } from '../../src/screens/performance/parts';
 import { BarBreakdown } from '../../src/components/charts/BarBreakdown';
 import {
   EMPTY_FILTERS, OTHERS_SERIES_ID, RATE_LABEL, contextRows, costSampleForScope, filterAgents, historyRetentionOn,
@@ -487,15 +487,32 @@ describe('context and quota panels data', () => {
     expect(html).toContain('400–900');
     expect(html).toContain('One value per agent, not a sample distribution');
     expect(html).not.toContain('Request duration samples');
-    expect(html).toContain('First-token latency not reported');
+    expect(html).toContain('first-token timing');
   });
 
-  it('renders an empty state for each timing metric the host does not emit', () => {
+  it('renders one compact muted line per timing metric the host does not emit', () => {
     const html = renderToStaticMarkup(
       <LatencyPanel firstTokenMs={[]} responseDurationMs={[]} />,
     );
-    expect(html).toContain('No request duration reported');
-    expect(html).toContain('First-token latency not reported');
+    expect((html.match(/Not reported:/g) ?? [])).toHaveLength(2);
+    expect(html).toContain('one latest duration per completed response');
+    expect(html).toContain('first-token timing');
+    // No icon + title + paragraph card for a metric that is simply absent.
+    expect(html).not.toContain('empty-state');
+  });
+
+  it('renders compact one-line empty states for quotas and local resources', () => {
+    const quota = renderToStaticMarkup(
+      <QuotaPanel rows={[]} nameOf={(entry) => entry.name} />,
+    );
+    expect(quota).toContain('Not reported:');
+    expect(quota).toContain('never infers them');
+    expect(quota).not.toContain('empty-state');
+
+    const resources = renderToStaticMarkup(<ResourcesPanel rows={[]} />);
+    expect(resources).toContain('Not reported:');
+    expect(resources).toContain('enable hardware sampling');
+    expect(resources).not.toContain('empty-state');
   });
 });
 

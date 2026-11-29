@@ -15,7 +15,7 @@ import {
 import type { ChipOption, Period } from './parts';
 import { SpeedSeriesPanel } from './SpeedSeriesPanel';
 import {
-  EMPTY_FILTERS, RATE_LABEL, SPEED_GRID_COLUMNS_LANDSCAPE, SPEED_GRID_COLUMNS_PORTRAIT,
+  EMPTY_FILTERS, RATE_LABEL, RATE_TITLE, SPEED_GRID_COLUMNS_LANDSCAPE, SPEED_GRID_COLUMNS_PORTRAIT,
   SPEED_GRID_ROWS, agentTokenShares, breakdownBy, contextRows, costSampleForScope, filterAgents,
   filterSummaryText, hasActiveFilters, historyRetentionOn, latestResources, performanceTotals, projectOption,
   projectScopedAgents, quotaRows, rateMeasurement, scopedSeriesRate, selectResourceEvents, speedSeries,
@@ -41,7 +41,7 @@ function useNow(intervalMs = 60_000): number {
 function RateBadge({ rate }: { rate: RateMeasurement }) {
   const tone = rate === 'streaming' ? 'mint' : rate === 'average' || rate === 'series' ? 'cyan' : 'neutral';
   return (
-    <Tag tone={tone}>
+    <Tag tone={tone} title={RATE_TITLE[rate]}>
       {RATE_LABEL[rate]}
     </Tag>
   );
@@ -201,6 +201,9 @@ export function Performance() {
     agentOptions.find((option) => option.value === filters.agentId)?.label ?? null,
     projectOptions.find((option) => option.value === filters.projectId)?.label ?? null,
   );
+  const subtitle = filtered
+    ? `${agents.length} of ${agentsAll.length} agents match these filters.`
+    : 'Token usage, throughput and context for the current WorkSession.';
 
   function update(patch: Partial<PerformanceFilters>): void {
     setFilters((current) => ({ ...current, ...patch }));
@@ -208,19 +211,15 @@ export function Performance() {
 
   return (
     <div className="page performance-page">
-      <header className="page-header">
-        <div className="grow">
-          <h1 className="page-title">Performance</h1>
-          <p className="page-subtitle">
-            {filtered
-              ? `${agents.length} of ${agentsAll.length} agents match these filters.`
-              : 'Token usage, throughput and context for the current WorkSession.'}
-          </p>
-        </div>
+      <header className="page-header perf-header">
+        <h1 className="page-title">Performance</h1>
         <Tag tone={pill.status === 'demo' ? 'iris' : pill.status === 'connected' ? 'mint' : 'amber'}>
           <Radio size={12} aria-hidden="true" />
           {pill.label}
         </Tag>
+        <p className="page-subtitle perf-header-subtitle truncate" title={subtitle}>
+          {subtitle}
+        </p>
       </header>
 
       <PerformanceFilterBar

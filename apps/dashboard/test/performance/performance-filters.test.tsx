@@ -114,12 +114,13 @@ describe('collapsible filter card', () => {
   it('starts collapsed on a narrow tablet viewport and keeps the summary row', () => {
     render(bar());
     expect(filtersToggle().getAttribute('aria-expanded')).toBe('false');
-    expect(container.querySelector('#perf-filter-detail')).toBeNull();
+    const detail = container.querySelector<HTMLElement>('#perf-filter-detail');
+    // The detail stays mounted so aria-controls always resolves; [hidden] keeps it collapsed.
+    expect(detail).not.toBeNull();
+    expect(detail?.hasAttribute('hidden')).toBe(true);
     expect(container.textContent).toContain(
       'All providers · All models · All agents · All projects',
     );
-    // No chips at all while collapsed: the agent row is not laid out.
-    expect(container.querySelectorAll('.perf-chip')).toHaveLength(0);
   });
 
   it('expands on tap and puts the agent chips in one scrollable row', () => {
@@ -129,8 +130,9 @@ describe('collapsible filter card', () => {
     });
 
     expect(filtersToggle().getAttribute('aria-expanded')).toBe('true');
-    const detail = container.querySelector('#perf-filter-detail');
+    const detail = container.querySelector<HTMLElement>('#perf-filter-detail');
     expect(detail).not.toBeNull();
+    expect(detail?.hasAttribute('hidden')).toBe(false);
 
     const agentGroup = container.querySelector('[aria-label="Filter by agent"]');
     expect(agentGroup?.className).toContain('perf-filter-scroll');
@@ -144,14 +146,14 @@ describe('collapsible filter card', () => {
       filtersToggle().click();
     });
     expect(filtersToggle().getAttribute('aria-expanded')).toBe('false');
-    expect(container.querySelector('#perf-filter-detail')).toBeNull();
+    expect(container.querySelector<HTMLElement>('#perf-filter-detail')?.hasAttribute('hidden')).toBe(true);
   });
 
   it('starts collapsed on load at landscape wall width and opens on tap', () => {
     setViewport(1280);
     render(bar());
     expect(filtersToggle().getAttribute('aria-expanded')).toBe('false');
-    expect(container.querySelector('#perf-filter-detail')).toBeNull();
+    expect(container.querySelector<HTMLElement>('#perf-filter-detail')?.hasAttribute('hidden')).toBe(true);
     expect(container.textContent).toContain(
       'All providers · All models · All agents · All projects',
     );
@@ -160,7 +162,7 @@ describe('collapsible filter card', () => {
       filtersToggle().click();
     });
     expect(filtersToggle().getAttribute('aria-expanded')).toBe('true');
-    expect(container.querySelector('#perf-filter-detail')).not.toBeNull();
+    expect(container.querySelector<HTMLElement>('#perf-filter-detail')?.hasAttribute('hidden')).toBe(false);
   });
 
   it('names the active filters in the summary row', () => {
@@ -206,19 +208,33 @@ describe('compact KPI tiles', () => {
     expect((html.match(/>est\.</g) ?? [])).toHaveLength(1);
     expect(html).toContain('—');
     expect(html).toContain('requests not reported');
+    // The rate badge is short enough for a 4-up tile; the full wording stays in the title.
+    expect(html).toContain('>Per completion<');
+    expect(html).toContain('title="Per-completion average"');
+    expect(html).not.toContain('>Per-completion average<');
     // The extra "estimated from catalog" sentence no longer competes with the subtitle line.
     expect(html).not.toContain('estimated from catalog');
   });
 
-  it('lays the tiles out 3-up in portrait and 4-up in landscape', () => {
-    expect(performanceCss).toMatch(/\.stat-grid\.perf-kpis\s*\{[^}]*grid-template-columns: repeat\(3,/);
-    expect(performanceCss).toMatch(/@container page \(min-width: 900px\) \{[\s\S]*?\.stat-grid\.perf-kpis \{[^}]*grid-template-columns: repeat\(4,/);
+  it('lays the eight tiles out 4-up from 700px and 2-up on narrower pages', () => {
+    expect(performanceCss).toMatch(/\.stat-grid\.perf-kpis\s*\{[^}]*grid-template-columns: repeat\(2,/);
+    expect(performanceCss).toMatch(/@container page \(min-width: 700px\) \{[\s\S]*?\.stat-grid\.perf-kpis \{[^}]*grid-template-columns: repeat\(4,/);
     expect(performanceCss).toMatch(/\.perf-kpis \.stat-tile\[data-compact="true"\] \{[^}]*min-height: 86px/);
     expect(performanceCss).toMatch(/\.perf-kpis \.stat-tile\[data-compact="true"\] \.stat-meta \{[^}]*flex-wrap: nowrap/);
+    // Badges may shrink to an ellipsis instead of overflowing a narrow tile.
+    expect(performanceCss).toMatch(/\.perf-kpis \.stat-tile\[data-compact="true"\] \.stat-meta > \* \{[^}]*text-overflow: ellipsis/);
+  });
+
+  it('never silently hides a third meta item from a KPI tile', () => {
+    expect(performanceCss).not.toMatch(/\.stat-meta > :nth-child/);
   });
 
   it('keeps the filter summary and chip rows from wrapping', () => {
     expect(performanceCss).toMatch(/\.perf-summary-text \{[^}]*text-overflow: ellipsis/);
     expect(performanceCss).toMatch(/\.perf-chip-scroll \{[^}]*overflow-x: auto/);
+  });
+
+  it('keeps the collapsed filter detail mounted but hidden', () => {
+    expect(performanceCss).toMatch(/\.perf-filter-detail\[hidden\] \{[^}]*display: none/);
   });
 });

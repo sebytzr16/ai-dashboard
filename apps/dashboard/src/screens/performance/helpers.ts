@@ -567,11 +567,20 @@ export function scopedSeriesRate(
 
 export type RateMeasurement = 'streaming' | 'average' | 'series' | 'absent';
 
+/** Short badge text; the KPI tiles and the Live speed header are narrow. */
 export const RATE_LABEL: Readonly<Record<RateMeasurement, string>> = {
+  streaming: 'Streaming measured',
+  average: 'Per completion',
+  series: 'Session series',
+  absent: 'Absent',
+};
+
+/** Full wording for the badge title attribute, so the shortened label stays legible. */
+export const RATE_TITLE: Readonly<Record<RateMeasurement, string>> = {
   streaming: 'Streaming measured',
   average: 'Per-completion average',
   series: 'Session series',
-  absent: 'Absent',
+  absent: 'No rate measured',
 };
 
 /**

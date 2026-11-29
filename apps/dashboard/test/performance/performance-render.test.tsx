@@ -159,11 +159,16 @@ describe('performance scoping render', () => {
     const unscoped = renderToStaticMarkup(<Performance />);
     expect(unscoped).not.toContain('Loading performance');
     expect(unscoped).toContain('Token usage, throughput and context for the current WorkSession.');
+    // One-row header: title, connection pill and subtitle share a single header block.
+    expect(unscoped).toContain('page-header perf-header');
+    expect(unscoped).toContain('perf-header-subtitle truncate');
     expect(unscoped).toContain('$1.50');
     // The filter card starts collapsed and keeps the one-line summary row visible.
     expect(unscoped).toContain('All providers · All models · All agents · All projects');
     expect(unscoped).toContain('aria-controls="perf-filter-detail"');
-    expect(unscoped).not.toContain('id="perf-filter-detail"');
+    // The detail is always mounted so the control resolves, but starts hidden.
+    expect(unscoped).toContain('id="perf-filter-detail"');
+    expect(unscoped).toMatch(/id="perf-filter-detail"[^>]*hidden=""/);
     expect((unscoped.match(/data-compact="true"/g) ?? [])).toHaveLength(8);
 
     holder.state = storeState('p1');
@@ -218,13 +223,14 @@ describe('performance scoping render', () => {
       await act(async () => {
         root.render(<Performance />);
       });
-      // The filter card starts collapsed, so the chips exist only after a tap.
-      expect(container.querySelector('[aria-label="Filter by project"]')).toBeNull();
+      // The filter card starts collapsed, so the detail stays mounted but hidden.
+      expect(container.querySelector<HTMLElement>('#perf-filter-detail')?.hasAttribute('hidden')).toBe(true);
       const toggle = container.querySelector<HTMLButtonElement>('.perf-summary-toggle');
       expect(toggle).not.toBeNull();
       await act(async () => {
         toggle?.click();
       });
+      expect(container.querySelector<HTMLElement>('#perf-filter-detail')?.hasAttribute('hidden')).toBe(false);
 
       const projectGroup = container.querySelector('[aria-label="Filter by project"]');
       expect(projectGroup).not.toBeNull();
