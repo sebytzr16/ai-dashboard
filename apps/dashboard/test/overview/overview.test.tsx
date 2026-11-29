@@ -7,7 +7,8 @@ import { costTileModel } from '../../src/screens/overview/StatRow';
 import {
   CATEGORY_TONE, eventCategory, eventTime, timelineRows,
 } from '../../src/screens/overview/helpers';
-import overviewCss from '../../src/screens/overview/overview.css?raw';
+import { readFileSync } from 'node:fs';
+const overviewCss = readFileSync(new URL('../../src/screens/overview/overview.css', import.meta.url), 'utf8');
 
 describe('MeasuredValue', () => {
   it('renders an em dash and an unavailable tooltip for null, never a zero', () => {

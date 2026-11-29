@@ -59,7 +59,7 @@ describe('estimated demo cost', () => {
     const session = samples.find((sample) => sample.metric === 'cost' && sample.scope.kind === 'workSession');
     expect(session?.measurement.value).toBeCloseTo(first + second, 8);
     expect(session?.measurement.quality).toBe('estimated');
-    expect(session?.measurement.note).toContain('estimate');
+    expect(session?.measurement.note).toMatch(/estimate/i);
   });
 
   it('keeps cost unavailable for an unpriced model instead of guessing zero', () => {
