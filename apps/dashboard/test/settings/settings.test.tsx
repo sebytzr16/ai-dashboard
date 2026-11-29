@@ -54,6 +54,17 @@ describe('integration rows', () => {
 });
 
 describe('integrations card', () => {
+  it('offers a disable switch for a host catalog tool running without discovery or snapshot tools', () => {
+    const data = { ...enabledFixture, detected: [], discovery: 'degraded' as const };
+    const html = renderToStaticMarkup(
+      <IntegrationsCard data={data} fallback={[]} loading={false} error={null} onRefresh={noop} />,
+    );
+    expect(html).toContain('aria-label="Disable Claude Code"');
+    expect(html).toContain('aria-checked="true"');
+    expect(html).not.toContain('disabled=""');
+    expect(buildIntegrationRows({ ...data, connections: [] }, [])[0]?.canToggle).toBe(false);
+  });
+
   it('offers Rescan and never an Add Coding Tool action that edits tool configs', () => {
     const html = renderToStaticMarkup(
       <IntegrationsCard data={detectedFixture} fallback={[]} loading={false} error={null} onRefresh={noop} />,

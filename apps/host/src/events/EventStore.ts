@@ -9,7 +9,10 @@ export class EventStore {
   private throughHostSequence = 0;
   private evictedThrough = 0;
 
-  constructor(private readonly capacity = 256) {
+  constructor(
+    private readonly capacity = 256,
+    private readonly visible: (event: NormalizedEvent) => boolean = () => true,
+  ) {
     this.ring = new Array<NormalizedEvent | undefined>(capacity);
   }
 
@@ -59,13 +62,12 @@ export class EventStore {
   }
 
   recent(limit = this.capacity): NormalizedEvent[] {
-    const count = Math.min(limit, this.size);
     const events: NormalizedEvent[] = [];
-    for (let offset = count; offset > 0; offset--) {
+    for (let offset = 1; offset <= this.size && events.length < limit; offset++) {
       const event = this.ring[(this.next - offset + this.capacity) % this.capacity];
-      if (event) events.push(event);
+      if (event && this.visible(event)) events.push(event);
     }
-    return events;
+    return events.reverse();
   }
 
   /** Drops retained events for one session only; a stale or foreign id is a no-op. */

@@ -6,16 +6,16 @@ import websocket from '@fastify/websocket';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { STREAM_PATH } from '@aidash/contracts';
 import type {
-  AdapterHealthPayload, Connection, DashboardSettings, IntegrationDetectionView, StartWorkSessionRequest,
+  AdapterEvent, AdapterHealthPayload, Connection, DashboardSettings, IntegrationDetectionView, StartWorkSessionRequest,
 } from '@aidash/contracts';
 import { AuthService, requireAuth } from './auth/AuthService.js';
 import { DEFAULT_PORT, resolveLanAddress, resolveMode } from './app/config.js';
 import type { AppConfig } from './app/config.js';
 import { createHostListeners } from './app/listen.js';
 import { AdapterRegistry, registerBuiltInAdapters } from './adapters/registry.js';
-import { IntegrationEnablement, adapterServesIntegration } from './observers/IntegrationEnablement.js';
+import { DEMO_INTEGRATIONS, IntegrationEnablement, adapterServesIntegration } from './observers/IntegrationEnablement.js';
 import { IntegrationSupervisor } from './observers/IntegrationSupervisor.js';
-import { DiscoveryService } from './discovery/DiscoveryService.js';
+import { DISCOVERY_INTEGRATION_NAMES, DiscoveryService } from './discovery/DiscoveryService.js';
 import { GitWatcher } from './git/GitWatcher.js';
 import { ResourceSampler } from './hardware/ResourceSampler.js';
 import { SettingsService } from './settings/SettingsService.js';
@@ -71,7 +71,9 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   });
   const authenticate = requireAuth(auth);
   const localOnly = requireAuth(auth, true);
-  const store = new EventStore();
+  const integrationEnablement = new IntegrationEnablement();
+  const acceptsIntegrationEvent = (event: AdapterEvent) => integrationEnablement.acceptsEvent(event);
+  const store = new EventStore(undefined, acceptsIntegrationEvent);
   const projection = new Projection(config.stalenessMs);
   projection.setMode(mode);
   const sessions = new WorkSessionManager();
@@ -85,7 +87,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   const discovery = new DiscoveryService();
   const registry = new AdapterRegistry((adapterId, health) => diagnostics.reportAdapter(adapterId, health));
 
-  const bus = new EventBus((id) => sessions.accepts(id), (event) => {
+  const bus = new EventBus((id, event) => sessions.accepts(id) && acceptsIntegrationEvent(event), (event) => {
     store.append(event);
     projection.apply(event);
     metrics.apply(event);
@@ -98,13 +100,16 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     }
   });
 
-  const integrationEnablement = new IntegrationEnablement();
   const supervisor = new IntegrationSupervisor(registry, integrationEnablement, (event) => bus.enqueue(event));
-  const unsubscribeEnablement = integrationEnablement.onChange((integrationId, enabled) => {
-    if (mode !== 'live') return;
+  const unsubscribeEnablement = integrationEnablement.onChange((integrationId, enabled, wasDisabled) => {
+    if (!enabled) {
+      bus.discardPending(acceptsIntegrationEvent);
+      hub?.filterQueuedEvents(acceptsIntegrationEvent);
+    }
+    const startedAt = enabled && wasDisabled ? new Date().toISOString() : undefined;
     for (const adapterId of registry.ids()) {
       if (!adapterServesIntegration(adapterId, integrationId)) continue;
-      if (enabled) supervisor.start(adapterId);
+      if (enabled) supervisor.start(adapterId, startedAt);
       else supervisor.stop(adapterId);
     }
   });
@@ -306,24 +311,45 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     await aggregateHistory.close();
   });
 
-  const liveDeps = mode === 'live' ? {
-    detect: async (signal: AbortSignal): Promise<readonly IntegrationDetectionView[]> => {
-      const entries = await discovery.detectDetailed(signal);
-      return entries.map((entry) => ({
-        integrationId: entry.integrationId,
-        found: entry.found,
-        lastSeen: entry.lastSeen,
-        ...(entry.reason ? { reason: entry.reason } : {}),
-      }));
-    },
-    setEnabled: (integrationId: string, enabled: boolean, label?: string): Connection => ({
+  const demoTools = new Set(DEMO_INTEGRATIONS.values());
+  const adapterIdFor = (integrationId: string) =>
+    registry.ids().find((adapterId) => adapterServesIntegration(adapterId, integrationId));
+  function integrationConnection(integrationId: string, label?: string): Connection {
+    const adapterId = adapterIdFor(integrationId);
+    const health: AdapterHealthPayload = adapterId
+      ? supervisor.currentAdapter(adapterId)?.getHealth() ??
+        diagnostics.adapterHealth(adapterId) ?? { status: 'connecting', lastEventAt: null }
+      : mode === 'demo' && demoTools.has(integrationId)
+        ? mock.getHealth()
+        : { status: 'degraded', lastEventAt: null, reason: 'Adapter unavailable' };
+    return {
       id: `integration:${integrationId}`,
       integrationId,
-      label: label ?? integrationId,
-      health: diagnostics.adapterHealth(integrationId)
-        ?? { status: enabled ? 'connecting' : 'disconnected', lastEventAt: null },
-    }),
-  } : {};
+      label: label ?? DISCOVERY_INTEGRATION_NAMES[integrationId] ?? integrationId,
+      health,
+    };
+  }
+  const integrationDeps = {
+    detect: async (signal: AbortSignal): Promise<readonly IntegrationDetectionView[]> => {
+      const entries = await discovery.detectDetailed(signal);
+      return entries.map(({ integrationId, found, lastSeen, reason }) =>
+        mode === 'demo' && demoTools.has(integrationId)
+          ? { integrationId, found: true, lastSeen: null }
+          : { integrationId, found, lastSeen, ...(reason ? { reason } : {}) });
+    },
+    describeIntegration: (integrationId: string) => {
+      const adapterId = adapterIdFor(integrationId);
+      const adapter = adapterId
+        ? supervisor.currentAdapter(adapterId) ?? registry.create(adapterId)
+        : mode === 'demo' && demoTools.has(integrationId) ? mock : null;
+      return adapter ? { supportedVersions: adapter.supportedVersions, capabilities: adapter.getCapabilities() } : null;
+    },
+    automaticConnection: (integrationId: string, label?: string) =>
+      sessions.current()?.status === 'active' && (adapterIdFor(integrationId) || (mode === 'demo' && demoTools.has(integrationId)))
+        ? integrationConnection(integrationId, label)
+        : null,
+    setEnabled: (integrationId: string, _enabled: boolean, label?: string) => integrationConnection(integrationId, label),
+  };
 
   try {
     await app.register(websocket, {
@@ -363,7 +389,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
       aggregateHistoryEnabled: aggregateHistory.enabled,
       localOnly,
     });
-    registerIntegrationRoutes(app, snapshot, { ...liveDeps, localOnly, enablement: integrationEnablement });
+    registerIntegrationRoutes(app, snapshot, { ...integrationDeps, localOnly, enablement: integrationEnablement });
     registerConversationRoutes(app, content, sessions);
     registerAgentConversationRoutes(app, { content, sessions, snapshot });
     registerSettingsRoutes(app, snapshot, { settings: settingsService, auth, startupNetworkSettings: startupSettings });

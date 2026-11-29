@@ -1,6 +1,6 @@
 import { isClientMessage, SCHEMA_VERSION } from '@aidash/contracts';
 import type {
-  Alert, DashboardSnapshot, Id, MetricSample, ServerMessage, StreamCursor, Timestamp,
+  Alert, DashboardSnapshot, Id, MetricSample, NormalizedEvent, ServerMessage, StreamCursor, Timestamp,
 } from '@aidash/contracts';
 import type { WebSocket } from 'ws';
 import type { AuthContext } from '../auth/AuthService.js';
@@ -18,7 +18,7 @@ interface Peer {
   cursor: StreamCursor | null;
   lastAck: number | null;
   deadline: number;
-  queue: string[];
+  queue: ServerMessage[];
   metricWatermark: string;
 }
 
@@ -109,6 +109,22 @@ export class RealtimeHub {
   closeDevice(deviceId: Id): void {
     for (const [socket, peer] of this.peers) {
       if (peer.auth.deviceId === deviceId) this.drop(socket);
+    }
+  }
+
+  filterQueuedEvents(keep: (event: NormalizedEvent) => boolean): void {
+    for (const peer of this.peers.values()) {
+      peer.queue = peer.queue.flatMap((message): ServerMessage[] => {
+        if (message.type === 'event.batch') {
+          const events = message.events.filter(keep);
+          return events.length ? [{ ...message, events }] : [];
+        }
+        if (message.type === 'snapshot') {
+          const recentEvents = message.snapshot.recentEvents.filter(keep);
+          return [{ ...message, snapshot: { ...message.snapshot, recentEvents } }];
+        }
+        return [message];
+      });
     }
   }
 
@@ -231,12 +247,7 @@ export class RealtimeHub {
       this.drop(socket);
       return;
     }
-    try {
-      peer.queue.push(JSON.stringify(message));
-    } catch {
-      this.drop(socket);
-      return;
-    }
+    peer.queue.push(message);
     this.drain(socket, peer);
   }
 
@@ -246,7 +257,7 @@ export class RealtimeHub {
       const next = peer.queue.shift();
       if (next === undefined) return;
       try {
-        socket.send(next);
+        socket.send(JSON.stringify(next));
       } catch {
         this.drop(socket);
         return;

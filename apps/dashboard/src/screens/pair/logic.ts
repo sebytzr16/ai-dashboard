@@ -2,8 +2,6 @@ import type { PairCompleteRequest, PairCompleteResponse } from '@aidash/contract
 import { ApiRequestError, TOKEN_STORAGE_KEY, completePairing } from '../../net/api';
 
 export const PAIR_INVALID_MESSAGE = 'Code or link is not valid';
-export const PAIR_USED_MESSAGE = 'This pairing link was already used. Start pairing again on the host PC';
-export const PAIR_EXPIRED_MESSAGE = 'This pairing link expired. Start pairing again on the host PC';
 export const PAIR_RATE_LIMITED_MESSAGE = 'Too many attempts, wait a minute';
 export const PAIR_NETWORK_MESSAGE = 'Cannot reach the host; check you are on the same Wi-Fi';
 export const PAIR_GENERIC_MESSAGE = 'Pairing could not be completed; try again';
@@ -14,6 +12,8 @@ export const TOKEN_STORAGE_FAILED_AFTER_REDEEM_MESSAGE =
   'Paired, but this browser could not save the device token. Start pairing again on the host PC; ' +
   'you can revoke the unused device entry in Settings on the host.';
 export const PAIR_RESTART_MESSAGE = 'Start pairing again on the host PC';
+export const PAIR_FRESH_QR_MESSAGE = 'Scan a fresh QR code in Settings on the host PC to start pairing again.';
+const MAX_INVITATION_REJECTIONS = 3;
 
 /** A failure after which the one-time invitation cannot be retried in this tab. */
 export class PairingRestartError extends Error {
@@ -42,14 +42,23 @@ export function takePairingSecret(hash: string, history: HistoryLike, replacePat
   return secret;
 }
 
+export function watchPairingLinks(
+  browser: Pick<Window, 'addEventListener' | 'removeEventListener' | 'location' | 'history'>,
+  onInvitation: (secret: string) => void,
+): () => void {
+  function readFragment(): void {
+    const secret = takePairingSecret(browser.location.hash, browser.history);
+    if (secret) onInvitation(secret);
+  }
+  browser.addEventListener('hashchange', readFragment);
+  readFragment();
+  return () => browser.removeEventListener('hashchange', readFragment);
+}
+
 /** Maps host pairing failures to the short, non-technical tablet copy. */
 export function pairErrorMessage(error: unknown): string {
   if (!(error instanceof ApiRequestError)) return PAIR_NETWORK_MESSAGE;
-  if (error.status === 400) return PAIR_INVALID_MESSAGE;
-  if (error.status === 409) {
-    return error.code === 'invitation_used' ? PAIR_USED_MESSAGE : PAIR_GENERIC_MESSAGE;
-  }
-  if (error.status === 410) return PAIR_EXPIRED_MESSAGE;
+  if (isInvitationRejection(error)) return PAIR_INVALID_MESSAGE;
   if (error.status === 429) return PAIR_RATE_LIMITED_MESSAGE;
   return PAIR_GENERIC_MESSAGE;
 }
@@ -88,10 +97,8 @@ export function canWriteDeviceTokenStorage(): boolean {
   }
 }
 
-/** 409 invitation_used and 410 leave the invitation unusable, so retrying is pointless. */
-function requiresFreshInvitation(error: unknown): boolean {
-  if (!(error instanceof ApiRequestError)) return false;
-  return error.status === 410 || (error.status === 409 && error.code === 'invitation_used');
+export function isInvitationRejection(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.status === 400 && error.code === 'invalid_invitation';
 }
 
 export interface PairingSubmission {
@@ -106,7 +113,11 @@ export interface PairingSubmission {
  * token. The token is written only to TOKEN_STORAGE_KEY and never logged. Storage
  * is probed first so an unwritable browser never redeems the invitation.
  */
-export async function submitPairing(input: PairingSubmission): Promise<PairCompleteResponse> {
+export async function submitPairing(
+  input: PairingSubmission,
+  priorInvitationRejections = 0,
+  signal?: AbortSignal,
+): Promise<PairCompleteResponse> {
   if (!canWriteDeviceTokenStorage()) throw new Error(TOKEN_STORAGE_FAILED_MESSAGE);
   const request: PairCompleteRequest = {
     code: input.secret,
@@ -115,9 +126,15 @@ export async function submitPairing(input: PairingSubmission): Promise<PairCompl
   };
   const result = await completePairing(request).catch((error: unknown) => {
     const message = pairErrorMessage(error);
-    if (requiresFreshInvitation(error)) throw new PairingRestartError(message);
+    if (isInvitationRejection(error) && priorInvitationRejections + 1 >= MAX_INVITATION_REJECTIONS) {
+      throw new PairingRestartError(message);
+    }
+    if (error instanceof ApiRequestError) {
+      throw new ApiRequestError(error.status, { code: error.code, message });
+    }
     throw new Error(message);
   });
+  signal?.throwIfAborted();
   try {
     saveDeviceToken(result.deviceToken);
   } catch {

@@ -1,11 +1,15 @@
 import fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
+import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type {
   Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload,
   Connection, ConnectionOptions, DashboardSnapshot, RuntimeSession, WorkSession,
 } from '@aidash/contracts';
 import { registerIntegrationRoutes } from '../../src/app/routes/integrations.js';
+import { buildApp as buildHost } from '../../src/app.js';
 import { AdapterRegistry } from '../../src/adapters/registry.js';
 import { EventBus } from '../../src/events/EventBus.js';
 import { EventStore } from '../../src/events/EventStore.js';
@@ -70,6 +74,95 @@ function buildApp(connections: readonly Connection[]) {
 }
 
 describe('authoritative integration enablement', () => {
+  it('drops pending events immediately even if the integration is re-enabled before flush', () => {
+    const enablement = new IntegrationEnablement();
+    const delivered = vi.fn();
+    const keep = enablement.acceptsEvent.bind(enablement);
+    const bus = new EventBus((_id, event) => keep(event), delivered);
+    const event = (integrationId: string) => adapterEvent('agent.started', {
+      name: integrationId, status: 'active', statusProvenance: statusProvenance(),
+    }, { integrationId });
+
+    expect(bus.enqueue(event('claude-code'))).toBe('queued');
+    expect(bus.enqueue(event('codex'))).toBe('queued');
+    enablement.record('claude', false, null);
+    bus.discardPending(keep);
+    expect(bus.enqueue(event('demo-claude-code'))).toBe('inactive');
+    enablement.record('claude', true, null);
+    bus.flush();
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered).toHaveBeenCalledWith(expect.objectContaining({
+      source: expect.objectContaining({ integrationId: 'codex' }),
+    }));
+  });
+
+  it('lists and disables an automatically supervised tool when discovery is unavailable', async () => {
+    const app = fastify({ logger: false });
+    const enablement = new IntegrationEnablement();
+    const detect = vi.fn(async () => { throw new Error('Discovery failed'); });
+    registerIntegrationRoutes(app, () => snapshotWith([]), {
+      detect, enablement,
+      automaticConnection: (id) => id === 'opencode' ? opencodeConnection : null,
+    });
+    try {
+      const before = await app.inject({ method: 'GET', url: '/api/v1/integrations' });
+      expect(before.json()).toMatchObject({
+        integrations: expect.arrayContaining([expect.objectContaining({ id: 'opencode', name: 'OpenCode' })]),
+        connections: [opencodeConnection],
+        discovery: 'degraded',
+      });
+      detect.mockClear();
+      const disable = (integrationId: string) => app.inject({
+        method: 'POST', url: '/api/v1/integrations/connect',
+        payload: { integrationId, enabled: false, approved: true },
+      });
+      expect((await disable('opencode')).statusCode).toBe(200);
+      expect((await disable('unknown')).statusCode).toBe(404);
+      expect(detect).not.toHaveBeenCalled();
+      expect(enablement.isDisabled('opencode')).toBe(true);
+      const after = await app.inject({ method: 'GET', url: '/api/v1/integrations' });
+      expect(after.json()).toMatchObject({ connections: [], health: { opencode: { status: 'disconnected' } } });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('filters disabled demo tools from retained events and from a new WorkSession', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'aidash-demo-toggle-'));
+    const app = await buildHost({ mode: 'demo', demoScenario: 'founder', dataDir });
+    try {
+      const snapshot = async () => (await app.inject('/api/v1/snapshot')).json<DashboardSnapshot>();
+      const first = await snapshot();
+      expect(first.recentEvents.some((event) => event.source.integrationId === 'demo-claude-code')).toBe(true);
+      const response = await app.inject({
+        method: 'POST', url: '/api/v1/integrations/connect',
+        payload: { integrationId: 'claude', enabled: false, approved: true },
+      });
+      expect(response.statusCode).toBe(200);
+      expect((await snapshot()).recentEvents.every((event) => event.source.integrationId !== 'demo-claude-code')).toBe(true);
+      const replay = (await app.inject('/api/v1/events')).json<{ events: DashboardSnapshot['recentEvents'] }>();
+      expect(replay.events.some((event) => event.source.integrationId === 'demo-opencode')).toBe(true);
+      expect(replay.events.every((event) => event.source.integrationId !== 'demo-claude-code')).toBe(true);
+
+      const ended = await app.inject({
+        method: 'POST', url: '/api/v1/work-sessions/end',
+        payload: { workSessionId: first.workSession?.id, confirm: 'DELETE' },
+      });
+      expect(ended.statusCode).toBe(200);
+      const restarted = await app.inject({ method: 'POST', url: '/api/v1/work-sessions/start', payload: {} });
+      expect(restarted.statusCode).toBe(201);
+      const second = await snapshot();
+      expect(second.workSession?.id).not.toBe(first.workSession?.id);
+      expect(second.recentEvents.some((event) => event.source.integrationId === 'demo-opencode')).toBe(true);
+      expect(second.recentEvents.every((event) => event.source.integrationId !== 'demo-claude-code')).toBe(true);
+      expect(second.agents.some((agent) => agent.name === 'Claude Code orchestrator')).toBe(false);
+    } finally {
+      await app.close();
+      for (const file of ['devices.json', 'settings.json']) rmSync(join(dataDir, file), { force: true });
+      rmdirSync(dataDir);
+    }
+  });
+
   it('hides a disabled snapshot connection so the switch does not flip back after refresh', async () => {
     const app = buildApp([opencodeConnection]);
     const disabled = await app.inject({
@@ -234,6 +327,33 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 describe('integration supervision', () => {
+  it('keeps the enable-time OpenCode boundary across a failed connection and retry', async () => {
+    const enablement = new IntegrationEnablement();
+    const registry = new AdapterRegistry(() => undefined);
+    const boundaries: string[] = [];
+    registry.register('opencode', () => {
+      const adapter = new FakeAdapter('opencode');
+      vi.spyOn(adapter, 'connect').mockImplementation(async (options) => {
+        boundaries.push(options.boundary.startedAt);
+        if (boundaries.length === 1) throw new Error('Open failed');
+      });
+      return adapter;
+    });
+    const supervisor = new IntegrationSupervisor(registry, enablement, () => undefined);
+    const source = new AbortController();
+    enablement.record('opencode', false, null);
+    supervisor.startSession({ id: 'ws-1', startedAt: '2026-11-28T09:00:00.000Z', captureContent: false }, source.signal);
+    const enabledAt = '2026-11-28T10:00:00.000Z';
+    try {
+      enablement.record('opencode', true, null);
+      supervisor.start('opencode', enabledAt);
+      await vi.waitFor(() => expect(boundaries).toEqual([enabledAt, enabledAt]), { timeout: 3000 });
+    } finally {
+      source.abort();
+      supervisor.stopAll();
+    }
+  });
+
   it('stops delivering events after disable, resumes on enable, and survives a WorkSession', async () => {
     const enablement = new IntegrationEnablement();
     const registry = new AdapterRegistry(() => undefined);
