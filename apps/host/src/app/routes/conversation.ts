@@ -87,6 +87,8 @@ function toEntry(message: ConversationMessage): ConversationRouteEntry {
  * active boundary, and every page is re-checked before it is merged. The candidate
  * set is bounded to the `limit` newest by parsed time with an id tie-break, so a
  * large runtime buffer never grows the response set beyond the requested page.
+ * The page is returned in chronological order (oldest first, id ascending on a
+ * tie): the newest `limit` entries read top to bottom like the conversation itself.
  */
 function readEntries(
   content: ContentStore,
@@ -122,7 +124,9 @@ function readEntries(
       if (!cursor) break;
     }
   }
-  return ranked.map((candidate) => candidate.entry);
+  // `ranked` stays newest-first only while it is bounded, because dropping the
+  // last entry must drop the oldest. Reverse the bounded page for the response.
+  return ranked.map((candidate) => candidate.entry).reverse();
 }
 
 export function registerConversationRoutes(app: FastifyInstance, deps: ConversationRouteDeps): void {

@@ -91,12 +91,15 @@ describe('GET /api/v1/agents/:id/conversation', () => {
 
     const capped = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation?limit=100` });
     expect(capped.statusCode).toBe(200);
-    const body = capped.json() as { captureEnabled: boolean; entries: { id: string; role: string }[] };
+    const body = capped.json() as { captureEnabled: boolean; entries: { id: string; role: string; at: string }[] };
     expect(body.captureEnabled).toBe(true);
     expect(body.entries).toHaveLength(50);
+    // The newest 50 entries, oldest first: the page reads like the conversation.
     expect(body.entries[0]?.id).toBe('m11');
     expect(body.entries[49]?.id).toBe('m60');
     expect(body.entries[49]?.role).toBe('response');
+    const times = body.entries.map((entry) => Date.parse(entry.at));
+    expect(times.every((value, index) => index === 0 || value >= times[index - 1]!)).toBe(true);
 
     const small = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation?limit=3` });
     const smallBody = small.json() as { entries: { id: string }[] };
@@ -201,7 +204,8 @@ describe('GET /api/v1/agents/:id/conversation', () => {
 
     const all = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation?limit=10` });
     const allBody = all.json() as { entries: { id: string }[] };
-    expect(allBody.entries.map((entry) => entry.id)).toEqual(['dup-b', 'dup-a', 'zulu', 'plus-two']);
+    // The page is chronological, so the parsed-time order and the id tie-break are visible.
+    expect(allBody.entries.map((entry) => entry.id)).toEqual(['plus-two', 'zulu', 'dup-a', 'dup-b']);
     await app.close();
   });
 });

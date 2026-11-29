@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type {
   AgentGroup, AgentInstance, DashboardSnapshot, NormalizedEvent, Project, Task, Worktree,
@@ -18,7 +18,21 @@ import { contextPercentSeries, milestoneProgress, parseTab, toolLogRows } from '
 import {
   agentPseudonymIndex, buildPseudonymIndex, groupPseudonymIndex, projectPseudonymIndex,
 } from '../../src/lib/pseudonyms';
-import { useDashboard } from '../../src/store';
+
+/**
+ * The drilldown screens subscribe through `useDashboard`; server rendering cannot
+ * seed a zustand store, so this suite renders from a fixed store state and still
+ * exercises the real masking and selectors.
+ */
+const holder = vi.hoisted(() => ({ state: {} as Record<string, unknown> }));
+
+vi.mock('../../src/store', () => ({
+  useDashboard: (selector: (state: unknown) => unknown) => selector(holder.state),
+}));
+
+beforeEach(() => {
+  holder.state = {};
+});
 
 function entry(id: string, text: string): ConversationEntry {
   return { id, role: 'response', at: '2026-11-28T11:00:00.000Z', text, truncated: false, state: 'complete' };
@@ -169,10 +183,6 @@ function snapshot(overrides: Partial<Record<string, unknown>> = {}): DashboardSn
 }
 
 describe('shared pseudonyms and privacy masking', () => {
-  beforeEach(() => {
-    useDashboard.setState({ snapshot: null, privacyMode: false, events: [] });
-  });
-
   it('derives one stable index per entity from snapshot order', () => {
     const index = buildPseudonymIndex(snapshot({ agents: [AGENT, { ...AGENT, id: 'a2', name: 'Second' }] }));
     expect(agentPseudonymIndex(index, 'a1')).toBe(0);
@@ -184,24 +194,25 @@ describe('shared pseudonyms and privacy masking', () => {
   });
 
   it('masks the group overview tag with the shared group index', () => {
-    useDashboard.setState({ snapshot: snapshot({ groups: [GROUP] }), privacyMode: true });
+    holder.state = { snapshot: snapshot({ groups: [GROUP] }), events: [], privacyMode: true };
     const html = renderToStaticMarkup(<OverviewTab agent={null} group={GROUP} members={[]} />);
     expect(html).toContain('Agent 1');
     expect(html).not.toContain('Core Squad');
   });
 
   it('masks the task owner with the agent global index', () => {
-    useDashboard.setState({ snapshot: snapshot(), privacyMode: true });
+    holder.state = { snapshot: snapshot(), events: [], privacyMode: true };
     const html = renderToStaticMarkup(<TaskTab agent={AGENT} />);
     expect(html).toContain('Agent 1');
     expect(html).not.toContain('Claude Real');
   });
 
   it('masks project names and branch labels in the Git tab and cards', () => {
-    useDashboard.setState({
+    holder.state = {
       snapshot: snapshot({ projects: [PROJECT], worktrees: [WORKTREE] }),
+      events: [],
       privacyMode: true,
-    });
+    };
     const git = renderToStaticMarkup(<GitTab agent={AGENT} />);
     expect(git).toContain('Project 1');
     expect(git).not.toContain('Secret Project');
