@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Activity } from 'lucide-react';
-import type { DashboardSettings, ReducedMotionPreference, WorkSession } from '@aidash/contracts';
+import type { ReducedMotionPreference, SettingsResponse, WorkSession } from '@aidash/contracts';
 import {
   ConfirmDialog, EmptyState, MeasuredValue, Panel, Tag, formatClock, formatDuration,
 } from '../../../components/ui';
@@ -27,9 +27,9 @@ const MOTION_OPTIONS: readonly { value: ReducedMotionPreference; label: string }
 ];
 
 export interface SessionCardProps {
-  settings: DashboardSettings;
+  settings: SettingsResponse;
   snapshotSession: WorkSession | null;
-  onSaved: (settings: DashboardSettings) => void;
+  onSaved: (settings: SettingsResponse) => void;
 }
 
 export function SessionCard({ settings, snapshotSession, onSaved }: SessionCardProps) {

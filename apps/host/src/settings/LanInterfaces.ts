@@ -17,7 +17,7 @@ export function listLanInterfaces(): LanInterface[] {
   const result: LanInterface[] = [];
   for (const [name, entries] of Object.entries(networkInterfaces())) {
     for (const entry of entries ?? []) {
-      if (entry.family !== 'IPv4' || entry.internal) continue;
+      if (entry.family !== 'IPv4' || entry.internal || !isLanAddress(entry.address)) continue;
       result.push({
         name,
         address: entry.address,

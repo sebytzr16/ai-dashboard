@@ -4,7 +4,7 @@
 | --- | --- | --- | --- |
 | Sensitive text leaks through payloads, URLs, or logging | High | Metadata allowlists and size caps; test malformed content and ensure logs, caches and durable rows omit it | W1, W8 |
 | Late callbacks or a source rescan resurrect deleted data | High | Check session fence at enqueue and delivery, enforce source watermark, test close/retry/restart/replay | W1, W8 |
-| V1 plain HTTP exposes LAN bearer tokens and metadata to network observers | High | LAN is opt-in and metadata-only by default. Content requires explicit user opt-in. Pairing, revocation, Origin and Host validation, and rate limits control access. TLS is planned for a later release. | W2 |
+| V1 plain HTTP exposes LAN bearer tokens and metadata to network observers | High | LAN access is opt-in and metadata-only. Both conversation endpoints serve captured content only over admitted loopback connections and require explicit capture consent. Pairing, revocation, Origin and Host validation, and rate limits control access. TLS is planned for a later release. | W2 |
 | XSS on the dashboard origin or a browser extension with page access can read the bearer token from `localStorage` | High | Known limitation. Device tokens have no TTL. The host operator can revoke or rotate an exposed token, which also closes its streams. | W2 |
 | Usage is counted more than once | High | Reconcile semantic request IDs, counter epochs and descendant coverage; replay duplicate and overlap fixtures | W1, W8 |
 | Source APIs or file formats change | High | Verify supported versions, keep fixture-based compatibility tests and surface capability downgrade | W8 |

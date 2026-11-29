@@ -1,5 +1,5 @@
 import type {
-  AdapterCapabilities, DashboardSettings, IntegrationsResponse, ToolIntegration,
+  AdapterCapabilities, IntegrationsResponse, SettingsResponse, ToolIntegration,
 } from '@aidash/contracts';
 
 export function capabilities(overrides: Partial<AdapterCapabilities> = {}): AdapterCapabilities {
@@ -36,7 +36,8 @@ export const claudeTool: ToolIntegration = {
   capabilities: capabilities(),
 };
 
-export const settingsFixture: DashboardSettings = {
+export const settingsFixture: SettingsResponse = {
+  lanInterfaces: [],
   lanEnabled: false,
   lanInterface: null,
   port: 4317,

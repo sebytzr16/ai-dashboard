@@ -1,5 +1,7 @@
 import type { ConversationResponse } from '@aidash/contracts';
 import type { FastifyInstance } from 'fastify';
+import { admittedTransport } from '../../auth/AuthService.js';
+import { LOOPBACK_CONTENT_REASON } from '../../privacy/ContentStore.js';
 import type { ContentStore } from '../../privacy/ContentStore.js';
 import type { WorkSessionManager } from '../../privacy/WorkSessionManager.js';
 
@@ -26,6 +28,9 @@ export function registerConversationRoutes(
       if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
         reply.code(400);
         return { messages: [], nextCursor: null, availability: 'unsupported' };
+      }
+      if (admittedTransport(request) !== 'loopback') {
+        return { messages: [], nextCursor: null, availability: 'unsupported', reason: LOOPBACK_CONTENT_REASON };
       }
       const current = sessions?.current() ?? null;
       if (!content || !current) {

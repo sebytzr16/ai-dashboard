@@ -1,9 +1,15 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import fastify from 'fastify';
 import type { AgentInstance, ConversationMessage, DashboardSnapshot } from '@aidash/contracts';
 import { ContentStore } from '../../src/privacy/ContentStore.js';
 import { WorkSessionManager } from '../../src/privacy/WorkSessionManager.js';
 import { registerConversationRoutes } from '../../src/app/routes/conversation.js';
+import { registerConversationRoutes as registerRuntimeConversationRoutes } from '../../src/app/routes/conversations.js';
+import { AuthService, requireAuth } from '../../src/auth/AuthService.js';
 
 const AGENT_ID = 'agent-1';
 const RUNTIME_ID = 'runtime-1';
@@ -32,6 +38,7 @@ function harness(options: {
   maxMessages?: number;
   maxMessageBytes?: number;
   snapshotFor?: (workSessionId: string) => DashboardSnapshot;
+  auth?: AuthService;
 }) {
   const sessions = new WorkSessionManager();
   // Membership-only store gate: content can be seeded even when capture is off,
@@ -44,6 +51,9 @@ function harness(options: {
   );
   const session = sessions.start({ captureContent: options.captureContent });
   const app = fastify({ logger: false });
+  const auth = options.auth ?? new AuthService([], { dataDir: join(tmpdir(), `aidash-${randomUUID()}`) });
+  app.addHook('onRequest', requireAuth(auth));
+  registerRuntimeConversationRoutes(app, content, sessions);
   registerConversationRoutes(app, {
     content,
     sessions,
@@ -56,6 +66,46 @@ function harness(options: {
 }
 
 describe('GET /api/v1/agents/:id/conversation', () => {
+  it('serves captured content only on admitted loopback transport for both routes', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'aidash-conversation-'));
+    const lanAddress = '203.0.113.10';
+    const tablet = '203.0.113.20';
+    const auth = new AuthService([], { dataDir, lanAddress: () => lanAddress });
+    const { app, content, session } = harness({ captureContent: true, auth });
+    const prompt = 'test prompt for local display';
+    content.append(session.id, RUNTIME_ID, message('m1', prompt, '2026-11-28T10:00:00.000Z', 'prompt'));
+    try {
+      const invitation = await auth.begin();
+      const { deviceToken } = await auth.complete({
+        code: new URL(invitation.pairingUrl).hash.slice(1), confirmationCode: invitation.code, deviceName: 'Tablet',
+      }, tablet);
+      for (const [url, expected] of [
+        [`/api/v1/agents/${AGENT_ID}/conversation`, { captureEnabled: false, entries: [] }],
+        [`/api/v1/conversations/${RUNTIME_ID}`, { availability: 'unsupported', messages: [], nextCursor: null }],
+      ] as const) {
+        const loopback = await app.inject(url);
+        expect(loopback.statusCode).toBe(200);
+        expect(loopback.body).toContain(prompt);
+
+        const localWithToken = await app.inject({ url, headers: { authorization: `Bearer ${deviceToken}` } });
+        expect(localWithToken.statusCode).toBe(200);
+        expect(localWithToken.body).toContain(prompt);
+
+        const lan = await app.inject({
+          url, remoteAddress: tablet, headers: { host: `${lanAddress}:4317`, authorization: `Bearer ${deviceToken}` },
+        });
+        expect(lan.statusCode).toBe(200);
+        expect(lan.json()).toMatchObject({ ...expected, reason: expect.stringMatching(/loopback/) });
+        expect(lan.body).not.toContain(prompt);
+      }
+    } finally {
+      await app.close();
+      await auth.flush();
+      rmSync(auth.filePath, { force: true });
+      rmdirSync(dataDir);
+    }
+  });
+
   it('reports capture disabled with no entries and no-store', async () => {
     const { app, content, session } = harness({ captureContent: false });
     content.append(session.id, RUNTIME_ID, message('m1', 'secret', '2026-11-28T10:00:00.000Z'));

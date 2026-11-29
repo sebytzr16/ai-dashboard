@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
-import type { DashboardSettings, NotificationSettings } from '@aidash/contracts';
+import { useEffect, useRef, useState } from 'react';
+import type { NotificationSettings, SettingsResponse } from '@aidash/contracts';
 import { Panel, Tag } from '../../../components/ui';
-import { notificationPatch, thresholdPatch } from '../logic';
+import { isHostDevice, notificationPatch, thresholdPatch } from '../logic';
 import { useSettingsSave } from '../useSettingsSave';
 import { CheckRow, SavingStatus, SettingsError } from '../ui';
 
@@ -14,28 +14,36 @@ const CHECKBOXES: readonly { key: keyof NotificationSettings; label: string; hel
 ];
 
 export interface NotificationsCardProps {
-  settings: DashboardSettings;
-  onSaved: (settings: DashboardSettings) => void;
+  settings: SettingsResponse;
+  hostname: string;
+  onSaved: (settings: SettingsResponse) => void;
 }
 
-export function NotificationsCard({ settings, onSaved }: NotificationsCardProps) {
+export function NotificationsCard({ settings, hostname, onSaved }: NotificationsCardProps) {
   const { savingKey, error, save } = useSettingsSave(settings, onSaved);
+  const host = isHostDevice(hostname);
   const [contextDraft, setContextDraft] = useState(() => String(settings.thresholds.contextWarnPct));
+  const confirmedContextWarn = useRef(settings.thresholds.contextWarnPct);
   const [inputError, setInputError] = useState<string | null>(null);
 
   useEffect(() => {
+    confirmedContextWarn.current = settings.thresholds.contextWarnPct;
     setContextDraft(String(settings.thresholds.contextWarnPct));
   }, [settings.thresholds.contextWarnPct]);
 
-  function commitContextWarn(): void {
+  async function commitContextWarn(): Promise<void> {
+    if (!host || savingKey !== null) return;
     const parsed = Number(contextDraft);
     if (!Number.isFinite(parsed) || parsed < 1 || parsed > 100) {
       setInputError('Enter a percentage between 1 and 100.');
+      setContextDraft(String(settings.thresholds.contextWarnPct));
       return;
     }
     setInputError(null);
     if (parsed === settings.thresholds.contextWarnPct) return;
-    void save('contextWarnPct', thresholdPatch(settings, { contextWarnPct: parsed }));
+    if (!await save('contextWarnPct', thresholdPatch(settings, { contextWarnPct: parsed }))) {
+      setContextDraft(String(confirmedContextWarn.current));
+    }
   }
 
   return (
@@ -51,7 +59,7 @@ export function NotificationsCard({ settings, onSaved }: NotificationsCardProps)
               label={label}
               {...(help === undefined ? {} : { help })}
               checked={settings.notifications[key]}
-              disabled={savingKey !== null}
+              disabled={!host || savingKey !== null}
               busy={savingKey === `notifications.${key}`}
               onChange={(next) => { void save(`notifications.${key}`, notificationPatch(settings, key, next)); }}
             />
@@ -69,16 +77,18 @@ export function NotificationsCard({ settings, onSaved }: NotificationsCardProps)
               step={1}
               inputMode="numeric"
               value={contextDraft}
-              disabled={savingKey !== null}
+              disabled={!host || savingKey !== null}
               onChange={(event) => setContextDraft(event.target.value)}
-              onBlur={commitContextWarn}
+              onBlur={() => { void commitContextWarn(); }}
               onKeyDown={(event) => {
-                if (event.key === 'Enter') commitContextWarn();
+                if (event.key === 'Enter') void commitContextWarn();
               }}
             />
             <span className="muted" aria-hidden="true">%</span>
           </div>
-          <span className="settings-row-help">Warn when a tool reports context usage at or above this percentage.</span>
+          <span className="settings-row-help">
+            {host ? 'Warn when a tool reports context usage at or above this percentage.' : 'Change this on the host PC'}
+          </span>
         </div>
         <p className="settings-info xs muted">
           <Tag tone="amber">Budget</Tag>

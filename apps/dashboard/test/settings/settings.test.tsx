@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { DashboardSettings, PairedDeviceSummary } from '@aidash/contracts';
 import { ApiRequestError } from '../../src/net/api';
 import { IntegrationsCard } from '../../src/screens/settings/cards/IntegrationsCard';
+import { NotificationsCard } from '../../src/screens/settings/cards/NotificationsCard';
 import { PairedDeviceRow, WifiCard } from '../../src/screens/settings/cards/WifiCard';
 import {
   IDLE_REVOKE_FLOW, applySettingsChange, autoDeleteOptions, buildIntegrationRows, capabilitySummary,
@@ -116,10 +117,48 @@ describe('pairing is host-only', () => {
     expect(loopback).not.toContain('LAN enabled');
 
     const lan = renderToStaticMarkup(
-      <WifiCard settings={{ ...settingsFixture, lanEnabled: true }} hostname="127.0.0.1" onSaved={noop} />,
+      <WifiCard
+        settings={{ ...settingsFixture, lanEnabled: true, lanInterfaces: [{ name: 'Wi-Fi', address: '192.168.1.42' }] }}
+        hostname="127.0.0.1"
+        onSaved={noop}
+      />,
     );
     expect(lan).toContain('LAN enabled');
     expect(lan).not.toContain('Status: Connected');
+  });
+
+  it('offers available interfaces before LAN is enabled and labels a missing saved address', () => {
+    const html = renderToStaticMarkup(
+      <WifiCard
+        settings={{
+          ...settingsFixture,
+          lanInterface: '192.168.1.25',
+          lanInterfaces: [{ name: 'Wi-Fi', address: '192.168.1.42' }],
+        }}
+        hostname="127.0.0.1"
+        onSaved={noop}
+      />,
+    );
+    expect(html).toContain('Automatic (primary interface)');
+    expect(html).toContain('<option value="192.168.1.42">Wi-Fi (192.168.1.42)</option>');
+    expect(html).toContain('192.168.1.25 (unavailable)');
+    expect(html).not.toMatch(/<select[^>]*disabled/);
+  });
+});
+
+describe('host alert settings', () => {
+  it('shows the stored threshold and disables alert controls on paired devices', () => {
+    const paired = renderToStaticMarkup(
+      <NotificationsCard settings={settingsFixture} hostname="192.168.1.42" onSaved={noop} />,
+    );
+    expect(paired).toContain('Change this on the host PC');
+    expect(paired).toMatch(/<input(?=[^>]*id="settings-context-warn")(?=[^>]*disabled)(?=[^>]*value="85")/);
+    expect(paired.match(/<input(?=[^>]*type="checkbox")(?=[^>]*disabled)/g)).toHaveLength(5);
+
+    const host = renderToStaticMarkup(
+      <NotificationsCard settings={settingsFixture} hostname="localhost" onSaved={noop} />,
+    );
+    expect(host).not.toMatch(/<input(?=[^>]*id="settings-context-warn")(?=[^>]*disabled)/);
   });
 });
 

@@ -1,18 +1,26 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fastify from 'fastify';
 import type { FastifyInstance } from 'fastify';
 import type { DashboardSnapshot } from '@aidash/contracts';
 import { AuthService } from '../../src/auth/AuthService.js';
 import { SettingsService } from '../../src/settings/SettingsService.js';
 import { registerSettingsRoutes } from '../../src/app/routes/settings.js';
+import { resolveLanAddress } from '../../src/app/config.js';
+import { listLanInterfaces, primaryLanAddress } from '../../src/settings/LanInterfaces.js';
 
 const FAKE_LAN = '203.0.113.10';
 const LOOPBACK_HOST = '127.0.0.1:4317';
 const LAN_HOST = `${FAKE_LAN}:4317`;
 const cleanup: Array<() => Promise<void> | void> = [];
+
+vi.mock('../../src/settings/LanInterfaces.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/settings/LanInterfaces.js')>(),
+  listLanInterfaces: vi.fn(),
+  primaryLanAddress: vi.fn(),
+}));
 
 afterEach(async () => {
   while (cleanup.length > 0) await cleanup.pop()?.();
@@ -41,6 +49,10 @@ async function makeApp(): Promise<{
     rmSync(settings.filePath, { force: true });
     rmdirSync(dataDir);
   });
+  vi.mocked(listLanInterfaces).mockReturnValue([
+    { name: 'Wi-Fi', address: FAKE_LAN, family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '00:00:00:00:00:00' },
+  ]);
+  vi.mocked(primaryLanAddress).mockReturnValue(FAKE_LAN);
   return { app, settings, auth, settingsFile: join(dataDir, 'settings.json') };
 }
 
@@ -109,13 +121,15 @@ describe('settings routes', () => {
     expect(settings.read()).toMatchObject({ lanEnabled: false, captureContent: false, maxContentMB: 64 });
   });
 
-  it('requires the local role to change host alert rules and thresholds', async () => {
+  it('requires the local role to change host alert policy', async () => {
     const { app, auth, settings, settingsFile } = await makeApp();
     const token = await pairToken(auth);
     const original = settings.read();
     const thresholds = { stallMinutes: 10, contextWarnPct: 90 };
     const suppressedAlertRules = ['adapter_health'];
-    for (const payload of [{ suppressedAlertRules }, { thresholds, theme: 'dark' }]) {
+    const notifications = { ...original.notifications, agentErrors: false };
+    const alertSound = !original.alertSound;
+    for (const payload of [{ suppressedAlertRules }, { thresholds, theme: 'dark' }, { notifications }, { alertSound }]) {
       for (const [remoteAddress, host] of [[FAKE_LAN, LAN_HOST], ['127.0.0.1', LOOPBACK_HOST]] as const) {
         const denied = await app.inject({
           method: 'PATCH', url: '/api/v1/settings', remoteAddress,
@@ -128,10 +142,37 @@ describe('settings routes', () => {
     expect(existsSync(settingsFile)).toBe(false);
     const local = await app.inject({
       method: 'PATCH', url: '/api/v1/settings', headers: { host: LOOPBACK_HOST },
-      payload: { suppressedAlertRules, thresholds },
+      payload: { suppressedAlertRules, thresholds, notifications, alertSound },
     });
     expect(local.statusCode).toBe(200);
-    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject({ suppressedAlertRules, thresholds });
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject({
+      suppressedAlertRules, thresholds, notifications: { ...notifications, sound: alertSound }, alertSound,
+    });
+  });
+
+  it('lists LAN choices and resolves Automatic to the primary address', async () => {
+    const { app, settings } = await makeApp();
+    expect((await app.inject('/api/v1/settings')).json()).toMatchObject({
+      lanInterfaces: [{ name: 'Wi-Fi', address: FAKE_LAN }],
+    });
+    const response = await app.inject({ method: 'PATCH', url: '/api/v1/settings', payload: { lanEnabled: true } });
+    expect(response.statusCode).toBe(200);
+    expect(resolveLanAddress(settings.read())).toBe(FAKE_LAN);
+  });
+
+  it('rejects enabling LAN without an available interface', async () => {
+    const { app, settings, settingsFile } = await makeApp();
+    vi.mocked(listLanInterfaces).mockReturnValue([]);
+    expect(resolveLanAddress({ ...settings.read(), lanEnabled: true, lanInterface: FAKE_LAN })).toBeNull();
+    for (const lanInterface of [null, FAKE_LAN]) {
+      const response = await app.inject({
+        method: 'PATCH', url: '/api/v1/settings', payload: { lanEnabled: true, lanInterface },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ code: 'lan_unavailable', message: expect.stringMatching(/LAN interface/) });
+    }
+    expect(settings.read().lanEnabled).toBe(false);
+    expect(existsSync(settingsFile)).toBe(false);
   });
 
   it.each([

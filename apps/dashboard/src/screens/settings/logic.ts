@@ -3,7 +3,7 @@ import type {
   PairedDeviceSummary, ThresholdSettings, Timestamp, ToolIntegration, UpdateSettingsRequest, WorkSession,
 } from '@aidash/contracts';
 import QRCode from 'qrcode';
-import { ApiRequestError } from '../../net/api';
+import { ApiRequestError, readDeviceToken } from '../../net/api';
 
 /** Only the browser-side setup flag is stored locally; nothing else is persisted by this screen. */
 export const SETUP_DONE_KEY = 'aidash.setupDone';
@@ -14,7 +14,7 @@ const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 /** Pairing may only be started from the host's own loopback browser session. */
 export function isHostDevice(hostname: string): boolean {
-  return LOOPBACK_HOSTNAMES.has(hostname.trim().toLowerCase());
+  return LOOPBACK_HOSTNAMES.has(hostname.trim().toLowerCase()) && readDeviceToken() === null;
 }
 
 export function currentHostname(): string {
@@ -47,8 +47,8 @@ export function markSetupDone(storage: Storage | null = currentStorage()): void 
   }
 }
 
-export interface SettingsChangeResult {
-  settings: DashboardSettings;
+export interface SettingsChangeResult<T extends DashboardSettings> {
+  settings: T;
   error: string | null;
 }
 
@@ -64,11 +64,11 @@ export function errorText(error: unknown, fallback = 'The host rejected the chan
  * Applies a settings patch only after the host confirms it. The previous document is
  * returned untouched on failure so a rejected toggle never looks applied.
  */
-export async function applySettingsChange(
-  current: DashboardSettings,
+export async function applySettingsChange<T extends DashboardSettings>(
+  current: T,
   patch: UpdateSettingsRequest,
-  save: (patch: UpdateSettingsRequest) => Promise<DashboardSettings>,
-): Promise<SettingsChangeResult> {
+  save: (patch: UpdateSettingsRequest) => Promise<T>,
+): Promise<SettingsChangeResult<T>> {
   try {
     const next = await save(patch);
     return { settings: next, error: null };

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { DashboardSettings } from '@aidash/contracts';
+import type { SettingsResponse } from '@aidash/contracts';
 import { ConfirmDialog, Panel } from '../../../components/ui';
 import { useDashboard } from '../../../store';
 import { requiresCaptureConfirmation } from '../logic';
@@ -11,8 +11,8 @@ const CAPTURE_CONFIRMATION = 'Conversation capture stores prompts, responses and
   + 'The host service keeps capturing while this device is offline. Enable capture only if you accept that content stays in host RAM until then.';
 
 export interface PrivacyCardProps {
-  settings: DashboardSettings;
-  onSaved: (settings: DashboardSettings) => void;
+  settings: SettingsResponse;
+  onSaved: (settings: SettingsResponse) => void;
 }
 
 export function PrivacyCard({ settings, onSaved }: PrivacyCardProps) {

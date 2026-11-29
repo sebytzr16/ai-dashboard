@@ -3,6 +3,7 @@ import {
   SettingsValidationError, defaultSettings, sanitizePersistedSettings, validateSettingsPatch,
 } from './schema.js';
 import type { HostSettings } from './schema.js';
+import { listLanInterfaces } from './LanInterfaces.js';
 import { readJsonIfExists, resolveDataDir, writeJsonAtomic } from './storage.js';
 
 export { listLanInterfaces, primaryLanAddress } from './LanInterfaces.js';
@@ -15,6 +16,12 @@ export interface SettingsChange {
 }
 
 export type SettingsChangeListener = (change: SettingsChange) => void;
+
+export class LanUnavailableError extends Error {
+  constructor() {
+    super('No available LAN interface matches this setting. Connect to a network and select an available interface.');
+  }
+}
 
 /** Runtime-validated patch; the index signature lets new typed fields be added without a contract release. */
 export type SettingsPatch = Partial<HostSettings> & Record<string, unknown>;
@@ -66,6 +73,10 @@ export class SettingsService {
   private async apply(patch: Partial<HostSettings>): Promise<HostSettings> {
     const previous = this.current;
     const next = Object.assign(structuredClone(previous), patch);
+    if (next.lanEnabled && (patch.lanEnabled !== undefined || patch.lanInterface !== undefined) &&
+        !listLanInterfaces().some(({ address }) => next.lanInterface === null || address === next.lanInterface)) {
+      throw new LanUnavailableError();
+    }
     // The legacy contract fields mirror the canonical values.
     if (patch.notifications !== undefined) next.alertSound = next.notifications.sound;
     if (patch.alertSound !== undefined) next.notifications = { ...next.notifications, sound: patch.alertSound };

@@ -1,6 +1,6 @@
 import { Sparkles } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { DashboardSettings, IntegrationsResponse, ToolIntegration, WorkSession } from '@aidash/contracts';
+import type { IntegrationsResponse, SettingsResponse, ToolIntegration, WorkSession } from '@aidash/contracts';
 import { EmptyState, SkeletonPanel } from '../../components/ui';
 import { useDashboard } from '../../store';
 import { loadIntegrations, loadSettings } from './api';
@@ -25,7 +25,7 @@ export function DashboardSettingsScreen() {
   const session = useDashboard((state): WorkSession | null => state.snapshot?.workSession ?? null);
   const mode = useDashboard((state) => state.snapshot?.mode ?? null);
 
-  const [settings, setSettings] = useState<DashboardSettings | null>(null);
+  const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [settingsLoading, setSettingsLoading] = useState(true);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationsResponse | null>(null);
@@ -171,7 +171,7 @@ export function DashboardSettingsScreen() {
         />
         <WifiCard settings={settings} hostname={hostname} onSaved={setSettings} />
         <PrivacyCard settings={settings} onSaved={setSettings} />
-        <NotificationsCard settings={settings} onSaved={setSettings} />
+        <NotificationsCard settings={settings} hostname={hostname} onSaved={setSettings} />
         <ConversationsCard settings={settings} onSaved={setSettings} />
         <SessionCard settings={settings} snapshotSession={session} onSaved={setSettings} />
       </div>

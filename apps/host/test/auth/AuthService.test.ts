@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { AuthService } from '../../src/auth/AuthService.js';
 import type { AuthServiceOptions } from '../../src/auth/AuthService.js';
@@ -91,6 +91,31 @@ describe('pairing invitations', () => {
     expect(url.hash.length).toBeGreaterThan(20);
     expect(invitation.code).toMatch(/^\d{6}$/);
     expect(new Date(invitation.expiresAt).getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it('expires a reservation while the device store write is pending', async () => {
+    let now = 0;
+    const auth = makeAuth({ now: () => now, invitationTtlMs: 100, maxInvitations: 1 });
+    const invitation = await auth.begin();
+    now = 50;
+    let failWrite!: (error: Error) => void;
+    const write = new Promise<void>((_resolve, reject) => { failWrite = reject; });
+    const deviceStore = auth as unknown as { writeDevices(): Promise<void> };
+    vi.spyOn(deviceStore, 'writeDevices').mockReturnValueOnce(write);
+    const pending = auth.complete({
+      code: secretFrom(invitation.pairingUrl), confirmationCode: invitation.code, deviceName: 'Tablet',
+    }, FAKE_LAN);
+    const rejected = expect(pending).rejects.toThrow('Write failed');
+    try {
+      now = 149;
+      await expect(auth.begin()).rejects.toMatchObject({ code: 'invitation_limit' });
+      now = 150;
+      await expect(auth.begin()).resolves.toHaveProperty('pairingUrl');
+    } finally {
+      failWrite(new Error('Write failed'));
+      await rejected;
+    }
+    expect(auth.listDevices()).toEqual([]);
   });
 
   it('rejects an expired invitation', async () => {
@@ -219,7 +244,7 @@ describe('device tokens', () => {
 
   it('reloads devices from disk with the same token', async () => {
     const dataDir = tempDir();
-    const auth = new AuthService([], { dataDir });
+    const auth = new AuthService([], { dataDir, lanAddress: () => FAKE_LAN });
     services.push(auth);
     const { deviceToken } = await pair(auth);
     const reloaded = new AuthService([], { dataDir });

@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import type { DashboardSnapshot, PairBeginResponse, PairCompleteResponse, ServerMessage } from '@aidash/contracts';
 import { buildApp } from '../src/app.js';
@@ -18,6 +18,13 @@ let base: string;
 let dataDir: string;
 let settings: SettingsService;
 const sockets = new Set<WebSocket>();
+
+vi.mock('../src/settings/LanInterfaces.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/settings/LanInterfaces.js')>(),
+  listLanInterfaces: () => [
+    { name: 'Test LAN', address: '203.0.113.10', family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '' },
+  ],
+}));
 
 beforeAll(async () => {
   dataDir = mkdtempSync(join(tmpdir(), 'aidash-app-'));
@@ -79,6 +86,7 @@ describe('loopback demo', () => {
   it('serves health and the seeded snapshot', async () => {
     const health = await fetch(`${base}/api/v1/health`);
     expect(health.status).toBe(200);
+    expect(health.headers.get('x-content-type-options')).toBe('nosniff');
     expect(await health.json()).toMatchObject({ status: 'ok', schemaVersion: 1 });
     const snapshot = await fetch(`${base}/api/v1/snapshot`);
     expect(snapshot.headers.get('cache-control')).toBe('no-store');
@@ -338,6 +346,27 @@ it('closes an active stream and a stalled HTTP connection during host shutdown',
 });
 
 const localLan = primaryLanAddress();
+it.each([false, true])('gates Vite origins on dev=%s and refuses pairing without LAN', async (dev) => {
+  const directory = mkdtempSync(join(tmpdir(), 'aidash-dev-origins-'));
+  const host = await buildApp({ mode: 'demo', dataDir: directory, dev, bindAddress: null });
+  try {
+    for (const origin of [allowedOrigin, 'http://localhost:5173', 'http://127.0.0.1:4317']) {
+      const response = await host.inject({
+        url: '/api/v1/settings', headers: { host: '127.0.0.1:4317', origin },
+      });
+      expect(response.statusCode).toBe(dev || origin.endsWith(':4317') ? 200 : 403);
+      expect(response.headers['x-content-type-options']).toBe('nosniff');
+    }
+    const begin = await host.inject({ method: 'POST', url: '/api/v1/pair/begin', payload: {} });
+    expect(begin.statusCode).toBe(409);
+    expect(begin.json()).toMatchObject({ code: 'lan_unavailable' });
+    expect(begin.json()).not.toHaveProperty('pairingUrl');
+  } finally {
+    await host.close();
+    removeDataDir(directory);
+  }
+});
+
 it.skipIf(localLan === null)('serves the pairing URL on the bound LAN interface', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'aidash-listen-'));
   const host = await buildApp({ mode: 'demo', dataDir: directory, port: 0, bindAddress: localLan });

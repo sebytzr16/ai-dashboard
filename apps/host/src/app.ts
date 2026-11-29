@@ -56,10 +56,9 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   const lanAddress = resolveLanAddress(currentSettings, config.bindAddress);
   const listeners = createHostListeners(app, lanAddress);
   let hub: RealtimeHub | null = null;
-  const auth = new AuthService(config.allowedOrigins ?? [
-    `http://127.0.0.1:${port}`, `http://localhost:${port}`,
-    'http://127.0.0.1:5173', 'http://localhost:5173',
-  ], {
+  const auth = new AuthService(config.allowedOrigins ?? (config.dev
+    ? ['http://127.0.0.1:5173', 'http://localhost:5173']
+    : []), {
     ...(config.dataDir !== undefined ? { dataDir: config.dataDir } : {}),
     port: () => {
       const listening = app.server.address();
@@ -344,10 +343,10 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     // Let the plugin identify upgrades before auth can send an HTTP rejection.
     app.addHook('onRequest', authorizeRequest);
     app.addHook('onSend', async (request, reply, payload) => {
+      reply.header('X-Content-Type-Options', 'nosniff');
       if (!request.routeOptions.url?.startsWith('/api/')) {
         reply.header('X-Frame-Options', 'DENY');
         reply.header('Content-Security-Policy', "frame-ancestors 'none'");
-        reply.header('X-Content-Type-Options', 'nosniff');
       }
       return payload;
     });
