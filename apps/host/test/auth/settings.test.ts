@@ -1,0 +1,120 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import fastify from 'fastify';
+import type { FastifyInstance } from 'fastify';
+import type { DashboardSnapshot } from '@aidash/contracts';
+import { AuthService } from '../../src/auth/AuthService.js';
+import { SettingsService } from '../../src/settings/SettingsService.js';
+import { registerSettingsRoutes } from '../../src/app/routes/settings.js';
+
+const FAKE_LAN = '203.0.113.10';
+const LOOPBACK_HOST = '127.0.0.1:4317';
+const LAN_HOST = `${FAKE_LAN}:4317`;
+const cleanup: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanup.length > 0) await cleanup.pop()?.();
+});
+
+async function makeApp(): Promise<{
+  app: FastifyInstance;
+  settings: SettingsService;
+  auth: AuthService;
+  settingsFile: string;
+}> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'aidash-settings-route-'));
+  const settings = new SettingsService({ dataDir });
+  const auth = new AuthService([], { dataDir, allowedHostnames: [FAKE_LAN] });
+  const app = fastify({ logger: false });
+  registerSettingsRoutes(
+    app,
+    () => ({ panels: [] } as unknown as DashboardSnapshot),
+    { settings, auth },
+  );
+  await app.ready();
+  cleanup.push(async () => {
+    await app.close();
+    await auth.flush();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  return { app, settings, auth, settingsFile: join(dataDir, 'settings.json') };
+}
+
+async function pairToken(auth: AuthService): Promise<string> {
+  const invitation = await auth.begin({}, '127.0.0.1');
+  const secret = new URL(invitation.pairingUrl).hash.replace(/^#/, '');
+  const { deviceToken } = await auth.complete({ code: secret, deviceName: 'Tablet' }, FAKE_LAN);
+  return deviceToken;
+}
+
+describe('settings routes', () => {
+  it('serves settings to loopback without a token', async () => {
+    const { app } = await makeApp();
+    const response = await app.inject({
+      method: 'GET', url: '/api/v1/settings', remoteAddress: '127.0.0.1',
+      headers: { host: LOOPBACK_HOST },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.json()).toMatchObject({ port: 4317, allowLoopbackWithoutToken: true });
+  });
+
+  it('requires a token from a LAN client and accepts a paired device token', async () => {
+    const { app, auth } = await makeApp();
+    const denied = await app.inject({
+      method: 'GET', url: '/api/v1/settings', remoteAddress: FAKE_LAN,
+      headers: { host: LAN_HOST, origin: `http://${LAN_HOST}` },
+    });
+    expect(denied.statusCode).toBe(401);
+
+    const token = await pairToken(auth);
+    const allowed = await app.inject({
+      method: 'GET', url: '/api/v1/settings', remoteAddress: FAKE_LAN,
+      headers: { host: LAN_HOST, origin: `http://${LAN_HOST}`, authorization: `Bearer ${token}` },
+    });
+    expect(allowed.statusCode).toBe(200);
+  });
+
+  it('applies a valid patch and persists valid JSON', async () => {
+    const { app, settingsFile } = await makeApp();
+    const response = await app.inject({
+      method: 'PATCH', url: '/api/v1/settings', remoteAddress: '127.0.0.1',
+      headers: { host: LOOPBACK_HOST }, payload: { privacyMode: true, maxContentMB: 128 },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ privacyMode: true, maxContentMB: 128 });
+    expect(existsSync(settingsFile)).toBe(true);
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject({ privacyMode: true, maxContentMB: 128 });
+  });
+
+  it('rejects unknown keys, bad types and unnamed bodies without writing', async () => {
+    const { app, settingsFile } = await makeApp();
+    for (const payload of [
+      { unknownKey: true },
+      { port: 'four thousand' },
+      { thresholds: { stallMinutes: 'five', contextWarnPct: 85 } },
+      { panels: 'none' },
+    ]) {
+      const response = await app.inject({
+        method: 'PATCH', url: '/api/v1/settings', remoteAddress: '127.0.0.1',
+        headers: { host: LOOPBACK_HOST }, payload,
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ code: 'invalid_settings' });
+    }
+    expect(existsSync(settingsFile)).toBe(false);
+  });
+
+  it('rejects cross-origin writes from loopback', async () => {
+    const { app, settingsFile } = await makeApp();
+    const response = await app.inject({
+      method: 'PATCH', url: '/api/v1/settings', remoteAddress: '127.0.0.1',
+      headers: { host: LOOPBACK_HOST, origin: 'https://evil.example' },
+      payload: { privacyMode: true },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(existsSync(settingsFile)).toBe(false);
+  });
+});

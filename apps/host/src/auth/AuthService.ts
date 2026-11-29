@@ -1,5 +1,20 @@
-import type { FastifyRequest } from 'fastify';
-import type { PairBeginRequest, PairBeginResponse, PairCompleteRequest, PairCompleteResponse, PairRevokeRequest, PairRevokeResponse } from '@aidash/contracts';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { join } from 'node:path';
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import type {
+  Id, PairBeginRequest, PairBeginResponse, PairCompleteRequest, PairCompleteResponse,
+  PairRevokeRequest, PairRevokeResponse, Timestamp,
+} from '@aidash/contracts';
+import { primaryLanAddress } from '../settings/LanInterfaces.js';
+import { readJsonIfExists, resolveDataDir, writeJsonAtomic } from '../settings/storage.js';
+import { AuthError } from './errors.js';
+import { SlidingWindowLimiter } from './rateLimit.js';
+import {
+  WS_SUBPROTOCOL, formatUrlHost, isLocalHost, isLoopbackAddress, isLoopbackHostname,
+  normalizeRemoteAddress, offersWebSocketProtocol, originMatchesHost, parseHostHeader, readBearerToken,
+  readUpgradeToken,
+} from './request.js';
+import type { ParsedHost } from './request.js';
 
 export interface AuthContext {
   role: 'local' | 'device';
@@ -7,36 +22,503 @@ export interface AuthContext {
   deviceId?: string;
 }
 
-/** Owns pairing credentials, device identities, and request admission for HTTP and WS. */
+export interface AuthServiceOptions {
+  /** Private data directory; defaults to %APPDATA%/ai-dashboard or ~/.config/ai-dashboard. */
+  dataDir?: string;
+  /** Port advertised in the pairing URL (the listener port). */
+  port?: number;
+  /** Invitation lifetime; 120 s by default. */
+  invitationTtlMs?: number;
+  /** Upper bound on concurrently pending invitations. */
+  maxInvitations?: number;
+  /** Upper bound on paired devices. */
+  maxDevices?: number;
+  /** Read live settings so the loopback exemption follows settings.allowLoopbackWithoutToken. */
+  allowLoopbackWithoutToken?: () => boolean;
+  /** Address advertised for pairing; must be the LAN interface the host binds to. */
+  lanAddress?: () => string | null;
+  /** Extra hostnames accepted in the Host header (custom LAN names). */
+  allowedHostnames?: readonly string[];
+  /** Clock override for tests. */
+  now?: () => number;
+}
+
+export interface PairedDeviceSummary {
+  deviceId: Id;
+  name: string;
+  createdAt: Timestamp;
+  lastSeen: Timestamp | null;
+}
+
+export interface RotateDeviceResponse {
+  deviceId: Id;
+  deviceToken: string;
+}
+
+/** The contract names the fragment credential `code`; the task/spec calls it `secret`. */
+export type CompletePairingInput = PairCompleteRequest | { secret: string; deviceName: string };
+
+export type Admission =
+  | { ok: true; context: AuthContext }
+  | { ok: false; status: 401 | 403 | 429 };
+
+interface Invitation {
+  digestHex: string;
+  confirmationCode: string;
+  label: string | null;
+  createdAt: Timestamp;
+  expiresAtMs: number;
+  used: boolean;
+}
+
+interface StoredDevice {
+  deviceId: string;
+  name: string;
+  tokenDigest: string;
+  createdAt: Timestamp;
+  lastSeen: Timestamp | null;
+}
+
+interface DevicesFile {
+  version: 1;
+  devices: StoredDevice[];
+}
+
+const DEFAULT_INVITATION_TTL_MS = 120_000;
+const DEFAULT_MAX_INVITATIONS = 32;
+const DEFAULT_MAX_DEVICES = 32;
+const PAIRING_LIMIT = 5;
+const PAIRING_WINDOW_MS = 60_000;
+const AUTH_FAILURE_LIMIT = 10;
+const AUTH_FAILURE_WINDOW_MS = 60_000;
+const LAST_SEEN_PERSIST_MS = 5_000;
+const SECRET_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+const DIGEST_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const DEV_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'] as const;
+
+function sha256(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validText(value: unknown, maxLength: number): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= maxLength &&
+    !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function normalizeOrigin(origin: string): string | null {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Owns pairing credentials, device identities, and request admission for HTTP and WS.
+ *
+ * At rest only SHA-256 token digests are persisted; plaintext tokens are returned
+ * once to the pairing client. The invitation secret lives in the QR URL fragment
+ * (never a query string) and is held in memory for at most two minutes.
+ */
 export class AuthService {
-  constructor(private readonly allowedOrigins: readonly string[]) {}
+  readonly filePath: string;
+  private readonly options: AuthServiceOptions;
+  private readonly allowedOrigins: ReadonlySet<string>;
+  private readonly allowedHostnames: readonly string[];
+  private readonly invitationTtlMs: number;
+  private readonly maxInvitations: number;
+  private readonly maxDevices: number;
+  private readonly now: () => number;
+  private readonly pairingLimiter: SlidingWindowLimiter;
+  private readonly failureLimiter: SlidingWindowLimiter;
+  private readonly invitations = new Map<string, Invitation>();
+  private devices = new Map<string, StoredDevice>();
+  private mutationChain: Promise<void> = Promise.resolve();
+  private lastSeenTimer: NodeJS.Timeout | undefined;
 
+  constructor(allowedOrigins: readonly string[] = [], options: AuthServiceOptions = {}) {
+    this.options = options;
+    this.allowedOrigins = new Set(
+      [...DEV_ORIGINS, ...allowedOrigins]
+        .map((origin) => normalizeOrigin(origin))
+        .filter((origin): origin is string => origin !== null),
+    );
+    this.allowedHostnames = (options.allowedHostnames ?? []).map((name) => name.toLowerCase());
+    this.invitationTtlMs = Math.min(Math.max(options.invitationTtlMs ?? DEFAULT_INVITATION_TTL_MS, 0), 600_000);
+    this.maxInvitations = Math.max(1, options.maxInvitations ?? DEFAULT_MAX_INVITATIONS);
+    this.maxDevices = Math.max(1, options.maxDevices ?? DEFAULT_MAX_DEVICES);
+    this.now = options.now ?? Date.now;
+    this.pairingLimiter = new SlidingWindowLimiter(PAIRING_LIMIT, PAIRING_WINDOW_MS, 1024, this.now);
+    this.failureLimiter = new SlidingWindowLimiter(AUTH_FAILURE_LIMIT, AUTH_FAILURE_WINDOW_MS, 1024, this.now);
+    const dataDir = resolveDataDir(options.dataDir);
+    this.filePath = join(dataDir, 'devices.json');
+    this.devices = this.loadDevices();
+  }
+
+  /** Exact allowlist membership, kept for callers that only need an Origin decision. */
   checkOrigin(origin: string | undefined): boolean {
-    return origin !== undefined && this.allowedOrigins.includes(origin);
+    if (origin === undefined) return false;
+    const normalized = normalizeOrigin(origin);
+    return normalized !== null && this.allowedOrigins.has(normalized);
   }
 
-  /** Foundation admission uses the direct socket and loopback Host, with an exact Origin check for browser writes and WS. */
-  authorize(request: FastifyRequest): AuthContext | null {
-    const ip = request.socket.remoteAddress;
-    const local = ip === '127.0.0.1' || ip === '::ffff:127.0.0.1' || ip === '::1';
-    if (!local || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(request.headers.host ?? '')) return null;
+  /**
+   * A local operator creates one single-use invitation. Loopback-only is
+   * enforced here as defense in depth and again in the route.
+   */
+  async begin(request: PairBeginRequest = {}, remoteAddress?: string): Promise<PairBeginResponse> {
+    if (remoteAddress !== undefined && !isLoopbackAddress(remoteAddress)) {
+      throw new AuthError('loopback_only', 403, 'Pairing may only be started from the host');
+    }
+    if (request.label !== undefined && !validText(request.label, 64)) {
+      throw new AuthError('invalid_request', 400, 'label must be 1-64 characters without control characters');
+    }
+    const now = this.now();
+    this.purgeExpiredInvitations(now);
+    while (this.invitations.size >= this.maxInvitations) {
+      const oldest = this.invitations.keys().next();
+      if (oldest.done) break;
+      this.invitations.delete(oldest.value);
+    }
+    const secret = randomBytes(16).toString('base64url');
+    const digestHex = sha256Hex(secret);
+    const expiresAtMs = now + this.invitationTtlMs;
+    const invitation: Invitation = {
+      digestHex,
+      confirmationCode: randomInt(0, 1_000_000).toString().padStart(6, '0'),
+      label: request.label?.trim() ?? null,
+      createdAt: new Date(now).toISOString(),
+      expiresAtMs,
+      used: false,
+    };
+    this.invitations.set(digestHex, invitation);
+    const port = this.options.port ?? 4317;
+    const lanAddress = this.options.lanAddress?.() ?? primaryLanAddress() ?? '127.0.0.1';
+    // The secret travels only in the fragment; fragments are never sent to servers or logged.
+    const pairingUrl = `http://${formatUrlHost(lanAddress)}:${port}/pair#${secret}`;
+    return { code: invitation.confirmationCode, pairingUrl, expiresAt: new Date(expiresAtMs).toISOString() };
+  }
+
+  /**
+   * Redeem an invitation from the tablet. `code` (or the `secret` alias) is the
+   * URL fragment secret from the QR code; it is compared through its SHA-256
+   * digest. The invitation is marked used before any await so a concurrent
+   * replay loses.
+   */
+  async complete(request: CompletePairingInput, remoteAddress: string): Promise<PairCompleteResponse> {
+    const address = normalizeRemoteAddress(remoteAddress);
+    if (!this.pairingLimiter.consume(address)) {
+      throw new AuthError('rate_limited', 429, 'Too many pairing attempts; try again later');
+    }
+    const code = 'code' in request ? request.code : request.secret;
+    if (typeof code !== 'string' || !SECRET_PATTERN.test(code)) {
+      throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
+    }
+    if (!validText(request.deviceName, 64)) {
+      throw new AuthError('invalid_request', 400, 'deviceName must be 1-64 characters without control characters');
+    }
+    const deviceName = request.deviceName.trim();
+    const digestHex = sha256Hex(code);
+    // Invitations are keyed by the SHA-256 digest, so the secret itself is never compared
+    // or retained; the lookup is a hash-table hit, not a byte comparison oracle.
+    const invitation = this.invitations.get(digestHex);
+    const now = this.now();
+    if (invitation === undefined) {
+      throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
+    }
+    if (invitation.used) throw new AuthError('invitation_used', 409, 'Pairing invitation was already used');
+    if (now >= invitation.expiresAtMs) {
+      this.invitations.delete(invitation.digestHex);
+      throw new AuthError('invitation_expired', 410, 'Pairing invitation has expired');
+    }
+    // Burn the invitation synchronously: a second concurrent request must not win.
+    invitation.used = true;
+    const deviceToken = randomBytes(32).toString('base64url');
+    const device: StoredDevice = {
+      deviceId: `dev_${randomBytes(12).toString('hex')}`,
+      name: deviceName,
+      tokenDigest: sha256Hex(deviceToken),
+      createdAt: new Date(now).toISOString(),
+      lastSeen: new Date(now).toISOString(),
+    };
+    return this.mutate(async () => {
+      if (this.devices.size >= this.maxDevices) {
+        throw new AuthError('device_limit', 409, 'The maximum number of paired devices is reached');
+      }
+      const next = new Map(this.devices);
+      next.set(device.deviceId, device);
+      await this.writeDevices(next);
+      this.devices = next;
+      this.invitations.delete(invitation.digestHex);
+      return { deviceId: device.deviceId, deviceToken };
+    });
+  }
+
+  /** Consume one pairing attempt (malformed requests count too). False means rate limited. */
+  consumePairingAttempt(remoteAddress: string): boolean {
+    return this.pairingLimiter.consume(normalizeRemoteAddress(remoteAddress));
+  }
+
+  /** Revoke a device; deleting an absent device is a successful no-op. */
+  revoke(deviceId: string): Promise<PairRevokeResponse>;
+  revoke(request: PairRevokeRequest): Promise<PairRevokeResponse>;
+  async revoke(target: PairRevokeRequest | string): Promise<PairRevokeResponse> {
+    const deviceId = typeof target === 'string' ? target : target.deviceId;
+    if (typeof deviceId !== 'string' || deviceId.length === 0 || deviceId.length > 64) {
+      throw new AuthError('invalid_request', 400, 'deviceId is invalid');
+    }
+    return this.mutate(async () => {
+      if (this.devices.has(deviceId)) {
+        const next = new Map(this.devices);
+        next.delete(deviceId);
+        await this.writeDevices(next);
+        this.devices = next;
+      }
+      return { deviceId, revoked: true };
+    });
+  }
+
+  /** Revoke every paired device and invalidate pending invitations. */
+  async revokeAll(): Promise<void> {
+    this.invitations.clear();
+    await this.mutate(async () => {
+      if (this.devices.size === 0) return;
+      await this.writeDevices(new Map());
+      this.devices = new Map();
+    });
+  }
+
+  /** Issue a fresh token for one device and invalidate the previous token. */
+  async rotate(deviceId: string): Promise<RotateDeviceResponse> {
+    if (typeof deviceId !== 'string' || deviceId.length === 0 || deviceId.length > 64) {
+      throw new AuthError('invalid_request', 400, 'deviceId is invalid');
+    }
+    return this.mutate(async () => {
+      const existing = this.devices.get(deviceId);
+      if (existing === undefined) throw new AuthError('unknown_device', 404, 'Device is not paired');
+      const deviceToken = randomBytes(32).toString('base64url');
+      const updated: StoredDevice = {
+        ...existing,
+        tokenDigest: sha256Hex(deviceToken),
+        lastSeen: new Date(this.now()).toISOString(),
+      };
+      const next = new Map(this.devices);
+      next.set(deviceId, updated);
+      await this.writeDevices(next);
+      this.devices = next;
+      return { deviceId, deviceToken };
+    });
+  }
+
+  /** Device summaries for the local operator; token digests are never returned. */
+  listDevices(): PairedDeviceSummary[] {
+    return [...this.devices.values()].map(({ deviceId, name, createdAt, lastSeen }) => ({
+      deviceId, name, createdAt, lastSeen,
+    }));
+  }
+
+  /** Constant-time digest comparison for an HTTP/WEB client bearer token. */
+  verifyToken(token: string): AuthContext | null {
+    if (typeof token !== 'string' || token.length === 0 || token.length > 512) return null;
+    const candidate = sha256(token);
+    let matched: StoredDevice | undefined;
+    for (const device of this.devices.values()) {
+      if (!DIGEST_HEX_PATTERN.test(device.tokenDigest)) continue;
+      const stored = Buffer.from(device.tokenDigest, 'hex');
+      // Equal-length (32 byte) digests; compare every record to avoid early-exit leakage.
+      if (stored.length === candidate.length && timingSafeEqual(stored, candidate)) matched = device;
+    }
+    if (matched === undefined) return null;
+    matched.lastSeen = new Date(this.now()).toISOString();
+    this.scheduleLastSeenPersist();
+    return { role: 'device', transport: 'lan-http', deviceId: matched.deviceId };
+  }
+
+  /**
+   * Host/Origin validation without requiring a credential. Used by the pairing
+   * completion endpoint, which is intentionally reachable before pairing.
+   */
+  checkRequestOrigin(request: FastifyRequest): boolean {
+    const local = isLoopbackAddress(request.socket.remoteAddress);
+    const host = parseHostHeader(request.headers.host, request.protocol === 'https');
+    if (host === null || !isLocalHost(host, this.allowedHostnames, this.now())) return false;
+    if (!local && isLoopbackHostname(host.hostname)) return false;
     const origin = request.headers.origin;
-    const needsOrigin = request.headers.upgrade === 'websocket' || !['GET', 'HEAD'].includes(request.method);
-    if ((needsOrigin || origin !== undefined) && !this.checkOrigin(origin)) return null;
-    return { role: 'local', transport: 'loopback' };
+    return origin === undefined || this.originAllowed(origin, host, local);
   }
 
-  /** Local operator only. Issue a cryptographically random, short-lived one-time invitation. */
-  begin(_request: PairBeginRequest): Promise<PairBeginResponse> { throw new Error('not implemented'); }
-
-  /** Rate-limit per IP and globally. Consume the invitation atomically before issuing the device token. */
-  complete(_request: PairCompleteRequest, _remoteAddress: string): Promise<PairCompleteResponse> {
-    throw new Error('not implemented');
+  /** HTTP admission. Returns null for denied requests; use `admit` when the status matters. */
+  authorize(request: FastifyRequest): AuthContext | null {
+    const result = this.admit(request);
+    return result.ok ? result.context : null;
   }
 
-  /** Delete the digest and invalidate active sockets and session-scoped grants. */
-  revoke(_request: PairRevokeRequest): Promise<PairRevokeResponse> { throw new Error('not implemented'); }
+  /** HTTP admission including the exact denial status (401/403/429). */
+  admit(request: FastifyRequest): Admission {
+    return this.evaluate(request, 'http');
+  }
 
-  /** Persist only SHA-256 digests and use timingSafeEqual on equal-length digest buffers. */
-  verifyToken(_token: string): AuthContext | null { return null; }
+  /**
+   * WebSocket admission. Authenticate with
+   * `Sec-WebSocket-Protocol: aidash.v1, token.<token>` (never a URL token) and
+   * echo `aidash.v1` in the upgrade response so the browser accepts the socket.
+   */
+  authorizeUpgrade(request: FastifyRequest): AuthContext | null {
+    const result = this.evaluate(request, 'upgrade');
+    return result.ok ? result.context : null;
+  }
+
+  /** Subprotocol the host should select when the client offered it. */
+  static isWebSocketProtocolOffered(request: FastifyRequest): boolean {
+    return offersWebSocketProtocol(request.headers['sec-websocket-protocol']);
+  }
+
+  static subprotocol(): string {
+    return WS_SUBPROTOCOL;
+  }
+
+  /** Flush any debounced lastSeen write; safe to call on shutdown. */
+  async flush(): Promise<void> {
+    if (this.lastSeenTimer !== undefined) {
+      clearTimeout(this.lastSeenTimer);
+      this.lastSeenTimer = undefined;
+    }
+    await this.mutate(() => this.writeDevices(this.devices));
+  }
+
+  private evaluate(request: FastifyRequest, source: 'http' | 'upgrade'): Admission {
+    const address = normalizeRemoteAddress(request.socket.remoteAddress);
+    if (this.failureLimiter.isBlocked(address)) return { ok: false, status: 429 };
+    const local = isLoopbackAddress(address);
+    const https = request.protocol === 'https';
+    const host = parseHostHeader(request.headers.host, https);
+    if (host === null || !isLocalHost(host, this.allowedHostnames, this.now())) return { ok: false, status: 403 };
+    // A LAN client must not address the host by a loopback name (DNS rebinding).
+    if (!local && isLoopbackHostname(host.hostname)) return { ok: false, status: 403 };
+    const origin = request.headers.origin;
+    if (origin !== undefined && !this.originAllowed(origin, host, local)) return { ok: false, status: 403 };
+
+    let token: string | null = null;
+    let tokenSupplied = false;
+    let malformed = false;
+    if (source === 'http') {
+      const bearer = readBearerToken(request.headers.authorization);
+      tokenSupplied = bearer.present;
+      token = bearer.token;
+      malformed = bearer.present && bearer.token === null;
+    } else {
+      token = readUpgradeToken(request.headers['sec-websocket-protocol']);
+      tokenSupplied = token !== null;
+    }
+
+    if (tokenSupplied) {
+      if (malformed || token === null) return this.recordFailure(address);
+      const context = this.verifyToken(token);
+      if (context === null) return this.recordFailure(address);
+      return { ok: true, context: { ...context, transport: local ? 'loopback' : https ? 'lan-tls' : 'lan-http' } };
+    }
+    if (local && (this.options.allowLoopbackWithoutToken?.() ?? true)) {
+      return { ok: true, context: { role: 'local', transport: 'loopback' } };
+    }
+    return this.recordFailure(address);
+  }
+
+  private originAllowed(origin: string, host: ParsedHost, local: boolean): boolean {
+    if (originMatchesHost(origin, host)) return true;
+    if (!local) return false;
+    const normalized = normalizeOrigin(origin);
+    return normalized !== null && this.allowedOrigins.has(normalized);
+  }
+
+  private recordFailure(address: string): Admission {
+    const withinBudget = this.failureLimiter.consume(address);
+    return { ok: false, status: withinBudget ? 401 : 429 };
+  }
+
+  private purgeExpiredInvitations(now: number): void {
+    for (const [digest, invitation] of this.invitations) {
+      if (now >= invitation.expiresAtMs) this.invitations.delete(digest);
+    }
+  }
+
+  private mutate<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.mutationChain.then(operation);
+    this.mutationChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async writeDevices(devices: ReadonlyMap<string, StoredDevice>): Promise<void> {
+    const file: DevicesFile = { version: 1, devices: [...devices.values()] };
+    await writeJsonAtomic(this.filePath, file);
+  }
+
+  private scheduleLastSeenPersist(): void {
+    if (this.lastSeenTimer !== undefined) return;
+    this.lastSeenTimer = setTimeout(() => {
+      this.lastSeenTimer = undefined;
+      void this.mutate(() => this.writeDevices(this.devices)).catch((error: unknown) => {
+        console.error('AI Dashboard could not persist device lastSeen:', error instanceof Error ? error.message : 'unknown error');
+      });
+    }, LAST_SEEN_PERSIST_MS);
+    this.lastSeenTimer.unref();
+  }
+
+  private loadDevices(): Map<string, StoredDevice> {
+    try {
+      const raw = readJsonIfExists(this.filePath);
+      if (raw === undefined) return new Map();
+      if (!isRecord(raw) || !Array.isArray(raw.devices)) return new Map();
+      const loaded = new Map<string, StoredDevice>();
+      for (const entry of raw.devices) {
+        if (loaded.size >= this.maxDevices) break;
+        if (!isRecord(entry)) continue;
+        const { deviceId, name, tokenDigest, createdAt, lastSeen } = entry;
+        if (typeof deviceId !== 'string' || !DEVICE_ID_PATTERN.test(deviceId)) continue;
+        if (!validText(name, 64)) continue;
+        if (typeof tokenDigest !== 'string' || !DIGEST_HEX_PATTERN.test(tokenDigest)) continue;
+        if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) continue;
+        if (lastSeen !== null && (typeof lastSeen !== 'string' || Number.isNaN(Date.parse(lastSeen)))) continue;
+        if (loaded.has(deviceId)) continue;
+        loaded.set(deviceId, {
+          deviceId,
+          name,
+          tokenDigest,
+          createdAt,
+          lastSeen: lastSeen ?? null,
+        });
+      }
+      return loaded;
+    } catch {
+      console.warn('AI Dashboard device store is unreadable; pairing starts empty');
+      return new Map();
+    }
+  }
+}
+
+/** Fastify preHandler exported for W1: reject unauthenticated HTTP requests. */
+export function requireAuth(auth: AuthService) {
+  return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    const result = auth.admit(request);
+    if (result.ok) return;
+    if (result.status === 429) {
+      await reply.code(429).send({ code: 'rate_limited', message: 'Too many failed attempts; try again later' });
+      return;
+    }
+    if (result.status === 401) {
+      await reply.code(401).send({ code: 'unauthorized', message: 'Authentication required' });
+      return;
+    }
+    await reply.code(403).send({ code: 'forbidden', message: 'Request not authorized' });
+  };
 }

@@ -1,0 +1,263 @@
+import type { DashboardPanel, Id, PanelTarget } from '@aidash/contracts';
+import { PANEL_TARGET_KINDS } from '@aidash/contracts';
+
+export const REDUCED_MOTION_VALUES = ['system', 'reduce', 'no-preference'] as const;
+export type ReducedMotionPreference = (typeof REDUCED_MOTION_VALUES)[number];
+
+export interface NotificationSettings {
+  agentErrors: boolean;
+  stalled: boolean;
+  taskCompleted: boolean;
+  contextWarnings: boolean;
+  budgetAlerts: boolean;
+  sound: boolean;
+}
+
+export interface ThresholdSettings {
+  /** Minutes without observed output before a running agent may be flagged. */
+  stallMinutes: number;
+  /** Context usage percentage that raises a warning. */
+  contextWarnPct: number;
+}
+
+/**
+ * Persisted host settings. Contains no secrets and no prompts. The four legacy
+ * fields at the end keep the existing `DashboardSettings` contract response
+ * shape (resourceSampling/alertSound/suppressedAlertRules) for older clients.
+ */
+export interface HostSettings {
+  lanEnabled: boolean;
+  lanInterface: string | null;
+  port: number;
+  allowLoopbackWithoutToken: boolean;
+  privacyMode: boolean;
+  hideProjectNames: boolean;
+  maskCode: boolean;
+  captureContent: boolean;
+  retainAnonymousAggregates: boolean;
+  autoDeleteHours: number | null;
+  maxContentMB: number;
+  theme: 'dark';
+  reducedMotion: ReducedMotionPreference;
+  notifications: NotificationSettings;
+  thresholds: ThresholdSettings;
+  panels: DashboardPanel[];
+  resourceSampling: boolean;
+  alertSound: boolean;
+  suppressedAlertRules: readonly Id[];
+}
+
+export function defaultSettings(): HostSettings {
+  return {
+    lanEnabled: false,
+    lanInterface: null,
+    port: 4317,
+    allowLoopbackWithoutToken: true,
+    privacyMode: false,
+    hideProjectNames: false,
+    maskCode: true,
+    captureContent: false,
+    retainAnonymousAggregates: false,
+    autoDeleteHours: null,
+    maxContentMB: 64,
+    theme: 'dark',
+    reducedMotion: 'system',
+    notifications: {
+      agentErrors: true,
+      stalled: true,
+      taskCompleted: true,
+      contextWarnings: true,
+      budgetAlerts: true,
+      sound: false,
+    },
+    thresholds: { stallMinutes: 5, contextWarnPct: 85 },
+    panels: [],
+    resourceSampling: false,
+    alertSound: false,
+    suppressedAlertRules: [],
+  };
+}
+
+/** Error raised for invalid user input; routes translate it to HTTP 400. */
+export class SettingsValidationError extends Error {
+  readonly code = 'invalid_settings';
+  readonly statusCode = 400;
+  constructor(readonly field: string, message: string) {
+    super(message);
+    this.name = 'SettingsValidationError';
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function fail(field: string, message: string): never {
+  throw new SettingsValidationError(field, message);
+}
+
+function readBoolean(value: unknown, field: string): boolean {
+  if (typeof value !== 'boolean') fail(field, `${field} must be a boolean`);
+  return value;
+}
+
+function readInteger(value: unknown, field: string, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    fail(field, `${field} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function readFiniteNumber(value: unknown, field: string, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    fail(field, `${field} must be a number between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function readLabel(value: unknown, field: string, maxLength: number): string {
+  if (typeof value !== 'string') fail(field, `${field} must be a string`);
+  const text = value.trim();
+  if (text.length === 0 || text.length > maxLength || /[\u0000-\u001f\u007f]/.test(text)) {
+    fail(field, `${field} must be 1-${maxLength} characters without control characters`);
+  }
+  return text;
+}
+
+const PANEL_KEYS = new Set(['id', 'slot', 'title', 'target']);
+const PANEL_TARGET_KIND_SET = new Set<string>(PANEL_TARGET_KINDS);
+
+function readPanelTarget(value: unknown, field: string): PanelTarget | null {
+  if (value === null) return null;
+  if (!isPlainObject(value)) fail(field, `${field} must be null or a panel target`);
+  for (const key of Object.keys(value)) {
+    if (key !== 'kind' && key !== 'id') fail(field, `${field} has an unknown key "${key}"`);
+  }
+  if (typeof value.kind !== 'string' || !PANEL_TARGET_KIND_SET.has(value.kind)) {
+    fail(`${field}.kind`, `${field}.kind is not a supported panel target`);
+  }
+  const id = readLabel(value.id, `${field}.id`, 128);
+  return { kind: value.kind as PanelTarget['kind'], id };
+}
+
+function readPanels(value: unknown): DashboardPanel[] {
+  if (!Array.isArray(value)) fail('panels', 'panels must be an array');
+  if (value.length > 4) fail('panels', 'panels may contain at most 4 entries');
+  const seenIds = new Set<string>();
+  const seenSlots = new Set<number>();
+  return value.map((entry, index) => {
+    const field = `panels[${index}]`;
+    if (!isPlainObject(entry)) fail(field, `${field} must be an object`);
+    for (const key of Object.keys(entry)) {
+      if (!PANEL_KEYS.has(key)) fail(field, `${field} has an unknown key "${key}"`);
+    }
+    const id = readLabel(entry.id, `${field}.id`, 64);
+    if (seenIds.has(id)) fail(field, `${field}.id is duplicated`);
+    seenIds.add(id);
+    const slot = readInteger(entry.slot, `${field}.slot`, 1, 4);
+    if (seenSlots.has(slot)) fail(field, `${field}.slot is duplicated`);
+    seenSlots.add(slot);
+    const panel: DashboardPanel = { id, slot: slot as DashboardPanel['slot'], target: readPanelTarget(entry.target, `${field}.target`) };
+    if (entry.title !== undefined) panel.title = readLabel(entry.title, `${field}.title`, 80);
+    return panel;
+  });
+}
+
+function readNotifications(value: unknown): NotificationSettings {
+  if (!isPlainObject(value)) fail('notifications', 'notifications must be an object');
+  const known = new Set(['agentErrors', 'stalled', 'taskCompleted', 'contextWarnings', 'budgetAlerts', 'sound']);
+  for (const key of Object.keys(value)) {
+    if (!known.has(key)) fail('notifications', `notifications has an unknown key "${key}"`);
+  }
+  return {
+    agentErrors: readBoolean(value.agentErrors, 'notifications.agentErrors'),
+    stalled: readBoolean(value.stalled, 'notifications.stalled'),
+    taskCompleted: readBoolean(value.taskCompleted, 'notifications.taskCompleted'),
+    contextWarnings: readBoolean(value.contextWarnings, 'notifications.contextWarnings'),
+    budgetAlerts: readBoolean(value.budgetAlerts, 'notifications.budgetAlerts'),
+    sound: readBoolean(value.sound, 'notifications.sound'),
+  };
+}
+
+function readThresholds(value: unknown): ThresholdSettings {
+  if (!isPlainObject(value)) fail('thresholds', 'thresholds must be an object');
+  for (const key of Object.keys(value)) {
+    if (key !== 'stallMinutes' && key !== 'contextWarnPct') {
+      fail('thresholds', `thresholds has an unknown key "${key}"`);
+    }
+  }
+  return {
+    stallMinutes: readInteger(value.stallMinutes, 'thresholds.stallMinutes', 1, 1440),
+    contextWarnPct: readFiniteNumber(value.contextWarnPct, 'thresholds.contextWarnPct', 1, 100),
+  };
+}
+
+/**
+ * Strictly validate a partial settings patch. Unknown keys, wrong types and
+ * out-of-range values are rejected instead of being merged or coerced.
+ */
+export function validateSettingsPatch(value: unknown): Partial<HostSettings> {
+  if (!isPlainObject(value)) fail('body', 'Settings body must be a JSON object');
+  const patch: Partial<HostSettings> = {};
+  for (const key of Object.keys(value)) {
+    const fieldValue = value[key];
+    switch (key) {
+      case 'lanEnabled': patch.lanEnabled = readBoolean(fieldValue, key); break;
+      case 'lanInterface':
+        patch.lanInterface = fieldValue === null ? null : readLabel(fieldValue, key, 128);
+        break;
+      case 'port': patch.port = readInteger(fieldValue, key, 1, 65535); break;
+      case 'allowLoopbackWithoutToken': patch.allowLoopbackWithoutToken = readBoolean(fieldValue, key); break;
+      case 'privacyMode': patch.privacyMode = readBoolean(fieldValue, key); break;
+      case 'hideProjectNames': patch.hideProjectNames = readBoolean(fieldValue, key); break;
+      case 'maskCode': patch.maskCode = readBoolean(fieldValue, key); break;
+      case 'captureContent': patch.captureContent = readBoolean(fieldValue, key); break;
+      case 'retainAnonymousAggregates': patch.retainAnonymousAggregates = readBoolean(fieldValue, key); break;
+      case 'autoDeleteHours':
+        patch.autoDeleteHours = fieldValue === null ? null : readInteger(fieldValue, key, 1, 8760);
+        break;
+      case 'maxContentMB': patch.maxContentMB = readInteger(fieldValue, key, 1, 4096); break;
+      case 'theme':
+        if (fieldValue !== 'dark') fail(key, 'theme must be "dark"');
+        patch.theme = 'dark';
+        break;
+      case 'reducedMotion':
+        if (typeof fieldValue !== 'string' || !(REDUCED_MOTION_VALUES as readonly string[]).includes(fieldValue)) {
+          fail(key, `reducedMotion must be one of ${REDUCED_MOTION_VALUES.join(', ')}`);
+        }
+        patch.reducedMotion = fieldValue as ReducedMotionPreference;
+        break;
+      case 'notifications': patch.notifications = readNotifications(fieldValue); break;
+      case 'thresholds': patch.thresholds = readThresholds(fieldValue); break;
+      case 'panels': patch.panels = readPanels(fieldValue); break;
+      case 'resourceSampling': patch.resourceSampling = readBoolean(fieldValue, key); break;
+      case 'alertSound': patch.alertSound = readBoolean(fieldValue, key); break;
+      case 'suppressedAlertRules': {
+        if (!Array.isArray(fieldValue)) fail(key, 'suppressedAlertRules must be an array');
+        if (fieldValue.length > 64) fail(key, 'suppressedAlertRules may contain at most 64 entries');
+        const rules: Id[] = fieldValue.map((entry, index) => readLabel(entry, `suppressedAlertRules[${index}]`, 64));
+        if (new Set(rules).size !== rules.length) fail(key, 'suppressedAlertRules must not contain duplicates');
+        patch.suppressedAlertRules = rules;
+        break;
+      }
+      default:
+        fail(key, `Unknown setting "${key.length > 64 ? `${key.slice(0, 64)}...` : key}"`);
+    }
+  }
+  return patch;
+}
+
+/** Rebuild a complete settings object from persisted data, defaulting bad fields. */
+export function sanitizePersistedSettings(value: unknown): HostSettings {
+  const settings = defaultSettings();
+  if (!isPlainObject(value)) return settings;
+  for (const key of Object.keys(value)) {
+    try {
+      const patch = validateSettingsPatch({ [key]: value[key] });
+      Object.assign(settings, patch);
+    } catch {
+      // A corrupted field falls back to its default; other fields remain usable.
+    }
+  }
+  return settings;
+}
