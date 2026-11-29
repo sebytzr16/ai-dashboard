@@ -63,7 +63,7 @@ export function canEnterFullscreen(): boolean {
 }
 
 /**
- * True when the page already runs as an installed PWA, where a fullscreen button is noise.
+ * True when the page already runs as a fullscreen installed PWA, where a fullscreen button is noise.
  * Chrome also reports `(display-mode: fullscreen)` while an element is fullscreen through the
  * Fullscreen API; that state still needs the top-bar Exit button, so it only counts as an
  * installed display while no element is fullscreen.
@@ -71,7 +71,8 @@ export function canEnterFullscreen(): boolean {
 export function isInstalledDisplay(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
   try {
-    if (window.matchMedia('(display-mode: standalone)').matches) return true;
+    // A standalone app window (desktop shortcut, installed PWA in a window) still has a title
+    // bar and taskbar, so it keeps the button; only an app already running fullscreen hides it.
     return window.matchMedia('(display-mode: fullscreen)').matches && !isFullscreenActive();
   } catch {
     return false;

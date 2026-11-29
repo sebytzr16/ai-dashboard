@@ -175,11 +175,11 @@ describe('fullscreen toggle', () => {
     expect(container.querySelector('button')).toBeNull();
   });
 
-  it('is hidden when the page already runs as an installed app', async () => {
+  it('is shown in a standalone app window, which still has a title bar', async () => {
     installFullscreen(true);
     installMatchMedia((query) => query === '(display-mode: standalone)');
     await render(<FullscreenButton />);
-    expect(container.querySelector('button')).toBeNull();
+    expect(buttonByLabel('Enter full screen')).not.toBeNull();
   });
 
   it('is hidden when Chrome reports display-mode fullscreen without an element fullscreen', async () => {
