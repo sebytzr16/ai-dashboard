@@ -1,16 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type {
-  AgentInstance, DashboardSnapshot, Measured, MetricRollup, MetricSample, NormalizedEvent,
+  AgentInstance, DashboardSnapshot, Measured, MetricRollup, MetricSample, NormalizedEvent, Project,
 } from '@aidash/contracts';
+import { useDashboard } from '../../src/store';
 import { METRIC_NAMES, seriesKey } from '../../src/store/metrics';
 import type { MetricPoint } from '../../src/store/metrics';
+import { Performance } from '../../src/screens/performance';
 import { LatencyPanel, PerformanceKpiRow, QuotaPanel } from '../../src/screens/performance/parts';
 import { BarBreakdown } from '../../src/components/charts/BarBreakdown';
 import {
-  EMPTY_FILTERS, OTHERS_SERIES_ID, contextRows, filterAgents, historyRetentionOn, latestResources,
-  performanceTotals, projectScopedAgents, quotaRows, rateMeasurement, selectResourceEvents, speedSeries,
-  timingValues, uniqueSorted,
+  EMPTY_FILTERS, OTHERS_SERIES_ID, contextRows, costSampleForScope, filterAgents, historyRetentionOn,
+  latestResources, performanceTotals, projectOptionLabel, projectScopedAgents, quotaRows, rateMeasurement,
+  selectResourceEvents, speedSeries, timingValues, uniqueSorted,
 } from '../../src/screens/performance/helpers';
 
 const WORK_SESSION = {
@@ -90,12 +92,12 @@ function rollup(scopeId: string, overrides: Partial<MetricRollup> = {}): MetricR
 }
 
 function resourceEvent(
-  pid: number,
+  pid: number | null,
   observedTimestamp: string,
   quality: NormalizedEvent['quality'] = 'exact',
 ): NormalizedEvent<'process.resource'> {
   return {
-    eventId: `event:resource:${pid}:${observedTimestamp}`,
+    eventId: `event:resource:${pid ?? 'unknown'}:${observedTimestamp}`,
     schemaVersion: 1,
     type: 'process.resource',
     source: {
@@ -111,13 +113,39 @@ function resourceEvent(
     containsSensitiveContent: false,
     workSessionId: 'ws1',
     payload: {
-      pid,
+      ...(pid === null ? {} : { pid }),
       cpuPercent: 10,
       ramBytes: 1_048_576,
       gpuPercent: null,
       vramBytes: null,
     },
     hostSequence: 1,
+  };
+}
+
+function statusEvent(sequence: number): NormalizedEvent<'agent.status'> {
+  return {
+    eventId: `event:status:${sequence}`,
+    schemaVersion: 1,
+    type: 'agent.status',
+    source: {
+      integrationId: 'integration:1',
+      sourceVersion: null,
+      connectionId: 'connection:1',
+      sourceSessionId: null,
+      method: 'synthetic',
+    },
+    observedTimestamp: '2026-11-28T09:59:00.000Z',
+    severity: 'info',
+    quality: 'exact',
+    containsSensitiveContent: false,
+    workSessionId: 'ws1',
+    agentId: 'a1',
+    payload: {
+      status: 'active',
+      statusProvenance: { quality: 'exact', method: 'reported' },
+    },
+    hostSequence: sequence,
   };
 }
 
@@ -218,7 +246,9 @@ describe('performance totals', () => {
       <PerformanceKpiRow totals={totals} rate={rateMeasurement(totals.rate, false)} />,
     );
     expect(html).toContain('—');
-    expect(html).not.toMatch(/>0</);
+    expect(html).toContain('Error counts are not reported');
+    expect(html).toContain('requests not reported');
+    expect(html).not.toContain('0 requests');
   });
 
   it('marks an estimated cost with the est. badge', () => {
@@ -255,6 +285,87 @@ describe('performance totals', () => {
     expect(rateMeasurement({ value: 10, quality: 'exact' }, true)).toBe('streaming');
     expect(rateMeasurement({ value: 10, quality: 'derived' }, false)).toBe('average');
     expect(rateMeasurement({ value: null, quality: 'unavailable' }, true)).toBe('absent');
+  });
+});
+
+describe('performance scoping', () => {
+  const project: Project = { id: 'p1', name: 'Alpha', provenance: { quality: 'exact', method: 'reported' } };
+
+  function projectRollup(overrides: Partial<MetricRollup> = {}): MetricRollup {
+    return { ...rollup('p1', overrides), scope: { kind: 'project', id: 'p1' } };
+  }
+
+  it('reads the host project rollup instead of double counting inclusive parents', () => {
+    const parent = agent('parent', { projectId: 'p1', provider: 'anthropic' });
+    const child = agent('child', { projectId: 'p1', provider: 'anthropic', parentAgentId: 'parent' });
+    const snapshot = makeSnapshot({
+      agents: [parent, child],
+      projects: [project],
+      rollups: [
+        rollup('parent', { totalTokens: measured(300) }),
+        rollup('child', { totalTokens: measured(100) }),
+        projectRollup({ totalTokens: measured(200), tokensPerSecond: measured(7) }),
+      ],
+    });
+    const totals = performanceTotals(snapshot, [parent, child], EMPTY_FILTERS, 'p1');
+    expect(totals.total.value).toBe(200);
+    expect(totals.rate.value).toBe(7);
+  });
+
+  it('keeps project totals unknown when the host project rollup is missing', () => {
+    const only = agent('a1', { projectId: 'p1' });
+    const snapshot = makeSnapshot({
+      agents: [only],
+      projects: [project],
+      rollups: [rollup('a1', { totalTokens: measured(50) })],
+    });
+    const totals = performanceTotals(snapshot, [only], EMPTY_FILTERS, 'p1');
+    expect(totals.total.value).toBeNull();
+    expect(totals.total.quality).toBe('unavailable');
+  });
+
+  it('labels a filtered subset unknown when an in-scope agent has no rollup', () => {
+    const snapshot = makeSnapshot({
+      agents: [agents[0] as AgentInstance, agents[1] as AgentInstance],
+      rollups: [rollup('a1', { totalTokens: measured(10) })],
+    });
+    const totals = performanceTotals(
+      snapshot,
+      [agents[0] as AgentInstance, agents[1] as AgentInstance],
+      EMPTY_FILTERS,
+      null,
+    );
+    expect(totals.total.value).toBeNull();
+    expect(totals.total.quality).toBe('unavailable');
+  });
+
+  it('suppresses the WorkSession cost estimate once the view is project scoped', () => {
+    const scopedAgent = agent('a1', { projectId: 'p1' });
+    useDashboard.getState().reset();
+    useDashboard.getState().applySnapshot(makeSnapshot({
+      agents: [scopedAgent],
+      projects: [project],
+      rollups: [
+        rollup('a1', { totalTokens: measured(1000) }),
+        projectRollup({ totalTokens: measured(1000) }),
+      ],
+      samples: [costSample(1.5)],
+    }));
+
+    const unscoped = renderToStaticMarkup(<Performance />);
+    expect(unscoped).toContain('$1.50');
+
+    useDashboard.getState().selectProject('p1');
+    const scoped = renderToStaticMarkup(<Performance />);
+    expect(scoped).not.toContain('$1.50');
+  });
+
+  it('does not borrow another project pseudonym for a missing project entry', () => {
+    expect(projectOptionLabel('p1', [project], true)).toBe('Project 1');
+    expect(projectOptionLabel('ghost', [project], true)).toBe('Hidden');
+    expect(projectOptionLabel('ghost', [project], false)).toBe('ghost');
+    expect(costSampleForScope(true, costSample(2))).toBeNull();
+    expect(costSampleForScope(false, costSample(2))?.measurement.value).toBe(2);
   });
 });
 
@@ -324,9 +435,10 @@ describe('context and quota panels data', () => {
     const html = renderToStaticMarkup(
       <LatencyPanel firstTokenMs={values.firstTokenMs} responseDurationMs={values.responseDurationMs} />,
     );
-    expect(html).toContain('Request duration samples');
+    expect(html).toContain('400–900');
+    expect(html).toContain('One value per agent, not a sample distribution');
+    expect(html).not.toContain('Request duration samples');
     expect(html).toContain('First-token latency not reported');
-    expect(html).not.toContain('Latency / request duration');
   });
 
   it('renders an empty state for each timing metric the host does not emit', () => {
@@ -348,11 +460,19 @@ describe('resource events', () => {
       resourceEvent(3, '2026-11-28T09:58:20.000Z'),
       resourceEvent(4, '2026-11-28T09:58:30.000Z'),
       resourceEvent(5, '2026-11-28T09:58:40.000Z'),
+      resourceEvent(null, '2026-11-28T09:58:45.000Z'),
       resourceEvent(6, '2026-11-28T09:40:00.000Z'),
     ];
     const rows = latestResources(events, 4, undefined, now);
-    expect(rows.map((row) => row.pid)).toEqual([5, 4, 3, 2]);
-    expect(rows[0]?.observedTimestamp).toBe('2026-11-28T09:58:40.000Z');
+    expect(rows.map((row) => row.pid)).toEqual([null, 5, 4, 3]);
+    expect(rows[0]?.key).toBe('process:unknown');
+    expect(rows[0]?.observedTimestamp).toBe('2026-11-28T09:58:45.000Z');
+  });
+
+  it('re-evaluates freshness against the supplied clock, not the event batch', () => {
+    const events = [resourceEvent(1, '2026-11-28T09:58:00.000Z')];
+    expect(latestResources(events, 4, undefined, now)).toHaveLength(1);
+    expect(latestResources(events, 4, undefined, now + 6 * 60 * 1000)).toHaveLength(0);
   });
 
   it('drops rows older than the freshness window and keeps event quality', () => {
@@ -365,14 +485,17 @@ describe('resource events', () => {
     expect(rows[0]?.quality).toBe('derived');
   });
 
-  it('caches the resource-event selection per event batch', () => {
+  it('keeps the resource selection identity when a batch carries no resource event', () => {
     const events = [resourceEvent(1, '2026-11-28T09:58:00.000Z')];
     const first = selectResourceEvents({ events });
     expect(first).toHaveLength(1);
     expect(selectResourceEvents({ events })).toBe(first);
 
+    const withStatus = selectResourceEvents({ events: [...events, statusEvent(2)] });
+    expect(withStatus).toBe(first);
+
     const next = selectResourceEvents({
-      events: [...events, resourceEvent(2, '2026-11-28T09:59:00.000Z')],
+      events: [...events, statusEvent(2), resourceEvent(2, '2026-11-28T09:59:00.000Z')],
     });
     expect(next).toHaveLength(2);
     expect(next).not.toBe(first);

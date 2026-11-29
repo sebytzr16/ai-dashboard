@@ -1,16 +1,18 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type {
-  AgentInstance, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Task, Worktree,
+  AgentInstance, Alert, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Task, Worktree,
 } from '@aidash/contracts';
 import { useDashboard } from '../../src/store';
 import { PRIVACY_PLACEHOLDER } from '../../src/store/privacy';
+import { Workflow } from '../../src/screens/workflow';
 import {
-  agentMaskIndex, bottleneck, countStages, currentTaskFor, eventRows, gitView, maskedAgentName,
-  pickBusiestAgent, relationshipTree, seriesDelta, stageOf, tasksInStage, workflowTotals,
+  agentMaskIndex, bottleneck, bottleneckFromTimes, countStages, currentTaskFor, eventRows, gitView,
+  inProjectScope, maskTaskTitle, maskedAgentName, pickBusiestAgent, relationshipTree,
+  selectBlockedTaskTimes, seriesDelta, stageOf, tasksInStage, workflowTotals,
 } from '../../src/screens/workflow/helpers';
 import {
-  AgentContextSummary, GitPanel, WorkflowProgress,
+  AgentContextSummary, GitPanel, WorkflowProgress, WorkflowTaskList,
 } from '../../src/screens/workflow/parts';
 
 const WORK_SESSION = {
@@ -68,6 +70,21 @@ function task(id: string, status: Task['status'], overrides: Partial<Task> = {})
     title: `Task ${id}`,
     status,
     ...overrides,
+  };
+}
+
+function alert(id: string, projectId?: string): Alert {
+  return {
+    id,
+    ruleId: 'rule:1',
+    title: `Alert ${id}`,
+    severity: 'warning',
+    state: 'active',
+    raisedAt: '2026-11-28T09:59:00.000Z',
+    acknowledged: false,
+    suppressed: false,
+    workSessionId: 'ws1',
+    ...(projectId === undefined ? {} : { projectId }),
   };
 }
 
@@ -309,17 +326,23 @@ describe('workflow hints and selection', () => {
 });
 
 describe('workflow KPI totals', () => {
-  it('sums project-filtered agent rollups instead of the all-project session rollup', () => {
+  it('reads the host project rollup so inclusive parent usage is counted once', () => {
     const session: MetricRollup = {
       ...agentRollup('ws1', 99),
       scope: { kind: 'workSession', id: 'ws1' },
       totalTokens: measured(9_999),
+    };
+    const project: MetricRollup = {
+      ...agentRollup('p1', 7),
+      scope: { kind: 'project', id: 'p1' },
+      totalTokens: measured(250),
     };
     const snapshot = makeSnapshot({
       rollups: [
         { ...agentRollup('a1', 10), totalTokens: measured(100) },
         { ...agentRollup('a2', 20), totalTokens: measured(200) },
         { ...agentRollup('a3', 50), totalTokens: measured(500) },
+        project,
         session,
       ],
     });
@@ -329,13 +352,29 @@ describe('workflow KPI totals', () => {
       agent('a3', 'active', { projectId: 'p2' }),
     ];
     const scoped = workflowTotals(snapshot, all.filter((entry) => entry.projectId === 'p1'), 'p1');
-    expect(scoped.totalTokens.value).toBe(300);
-    expect(scoped.tokensPerSecond.value).toBe(30);
-    expect(scoped.totalTokens.quality).toBe('derived');
+    expect(scoped.totalTokens.value).toBe(250);
+    expect(scoped.tokensPerSecond.value).toBe(7);
 
     const unscoped = workflowTotals(snapshot, all, null);
     expect(unscoped.totalTokens.value).toBe(9_999);
     expect(unscoped.tokensPerSecond.value).toBe(99);
+  });
+
+  it('keeps totals unknown without a project rollup and when an agent rollup is missing', () => {
+    const all = [
+      agent('a1', 'active', { projectId: 'p1' }),
+      agent('a2', 'active', { projectId: 'p1' }),
+    ];
+    const withoutProject = makeSnapshot({
+      rollups: [{ ...agentRollup('a1', 10), totalTokens: measured(100) }],
+    });
+    const scoped = workflowTotals(withoutProject, all, 'p1');
+    expect(scoped.totalTokens.value).toBeNull();
+    expect(scoped.totalTokens.quality).toBe('unavailable');
+
+    const unscoped = workflowTotals(withoutProject, all, null);
+    expect(unscoped.totalTokens.value).toBeNull();
+    expect(unscoped.tokensPerSecond.value).toBeNull();
   });
 });
 
@@ -363,6 +402,108 @@ describe('workflow event privacy', () => {
     expect(visibleText).toContain('Secret task title');
     expect(visibleText).toContain('feature/secret');
     expect(visibleText).toContain('Secret review summary');
+  });
+});
+
+describe('workflow task title privacy', () => {
+  const sensitive = 'Rotate prod auth tokens';
+
+  it('masks task titles in the task list and the selected-agent card', () => {
+    const listHtml = renderToStaticMarkup(
+      <WorkflowTaskList
+        tasks={[task('t1', 'active', { title: sensitive, ownerAgentId: 'a1' })]}
+        agents={[agent('a1')]}
+        worktrees={[]}
+        privacyMode
+        maskIndex={new Map([['a1', 0]])}
+        selectedAgentId={null}
+        stage={null}
+        onSelectAgent={() => {}}
+        onClearStage={() => {}}
+      />,
+    );
+    expect(listHtml).not.toContain(sensitive);
+    expect(listHtml).toContain(PRIVACY_PLACEHOLDER);
+    expect(maskTaskTitle(sensitive, false)).toBe(sensitive);
+
+    useDashboard.getState().reset();
+    useDashboard.getState().applySnapshot(makeSnapshot({
+      agents: [agent('a1')],
+      tasks: [task('t1', 'active', { title: sensitive, ownerAgentId: 'a1' })],
+    }));
+    useDashboard.getState().setPrivacyMode(true);
+    const page = renderToStaticMarkup(<Workflow />);
+    expect(page).not.toContain(sensitive);
+    expect(page).not.toContain(`title="${sensitive}"`);
+  });
+
+  it('uses the snapshot worktree position for git pseudonyms in the feed', () => {
+    const gitEvent: NormalizedEvent = {
+      ...feedEvent('git.changed', {
+        branch: 'feature/secret', dirty: true, changedFiles: 1, insertions: 2, deletions: 3,
+      }, 9),
+      worktreeId: 'worktree:2',
+    };
+    const worktreeIndex = new Map([['worktree:0', 0], ['worktree:2', 2]]);
+    const hidden = eventRows([gitEvent], 'a1', [agent('a1')], true, 'all', worktreeIndex);
+    const text = `${hidden[0]?.text} ${hidden[0]?.detail ?? ''}`;
+    expect(text).toContain('worktree-3');
+    expect(text).not.toContain('worktree-1');
+
+    const fallback = eventRows([gitEvent], 'a1', [agent('a1')], true, 'all');
+    expect(`${fallback[0]?.text} ${fallback[0]?.detail ?? ''}`).toContain('worktree-1');
+  });
+});
+
+describe('workflow git unknown state', () => {
+  it('renders an em dash when the uncommitted state is unknown', () => {
+    const view = gitView({ ...worktree, dirty: { value: null, quality: 'unavailable' } }, false, 0);
+    const html = renderToStaticMarkup(<GitPanel data={view} />);
+    expect(html).toContain('—');
+    expect(html).toContain('Uncommitted state not reported');
+  });
+});
+
+describe('workflow project scope', () => {
+  it('keeps unattributed tasks and alerts in a project-scoped view', () => {
+    expect(inProjectScope(undefined, 'p1')).toBe(true);
+    expect(inProjectScope('project:unknown', 'p1')).toBe(true);
+    expect(inProjectScope('p1', 'p1')).toBe(true);
+    expect(inProjectScope('p2', 'p1')).toBe(false);
+    expect(inProjectScope('p2', null)).toBe(true);
+
+    useDashboard.getState().reset();
+    useDashboard.getState().setPrivacyMode(false);
+    useDashboard.getState().applySnapshot(makeSnapshot({
+      agents: [agent('a1', 'active', { projectId: 'p1' })],
+      tasks: [
+        task('t1', 'active', { title: 'Unattributed task' }),
+        task('t2', 'active', { title: 'Other project task', projectId: 'p2' }),
+      ],
+      alerts: [alert('unattributed'), alert('other', 'p2')],
+    }));
+    useDashboard.getState().selectProject('p1');
+    const html = renderToStaticMarkup(<Workflow />);
+    expect(html).toContain('Unattributed task');
+    expect(html).not.toContain('Other project task');
+    expect(html).toContain('1 warning');
+  });
+
+  it('caches block times per event batch and derives hints from them', () => {
+    const events = [blockedEvent('b1', '2026-11-28T10:05:00.000Z')];
+    const first = selectBlockedTaskTimes({ events });
+    expect(first.b1).toBe(Date.parse('2026-11-28T10:05:00.000Z'));
+    expect(selectBlockedTaskTimes({ events })).toBe(first);
+
+    const next = [...events, blockedEvent('b2', '2026-11-28T10:10:00.000Z')];
+    const second = selectBlockedTaskTimes({ events: next });
+    expect(second).not.toBe(first);
+    expect(second.b2).toBe(Date.parse('2026-11-28T10:10:00.000Z'));
+    expect(bottleneckFromTimes(
+      [task('b1', 'blocked')],
+      first,
+      Date.parse('2026-11-28T10:20:00.000Z'),
+    )).toBe('1 task blocked for more than 10 minutes');
   });
 });
 

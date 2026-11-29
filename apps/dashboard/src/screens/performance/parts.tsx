@@ -63,13 +63,13 @@ export function FilterChips({ label, options, value, allLabel = 'All', onChange 
 }
 
 export interface PeriodSelectorProps {
-  snapshot: DashboardSnapshot;
+  workSession: DashboardSnapshot['workSession'];
   period: Period;
   onChange: (period: Period) => void;
 }
 
-export function PeriodSelector({ snapshot, period, onChange }: PeriodSelectorProps) {
-  const retention = historyRetentionOn(snapshot);
+export function PeriodSelector({ workSession, period, onChange }: PeriodSelectorProps) {
+  const retention = historyRetentionOn({ workSession });
   const retentionHint = retention ? 'Show retained aggregate history' : 'History retention off';
   return (
     <div className="perf-filter perf-period" role="group" aria-label="Time period">
@@ -344,26 +344,39 @@ export interface LatencyPanelProps {
   responseDurationMs: readonly number[];
 }
 
+/**
+ * The host reports only the latest completed response duration per agent, so these
+ * values are a per-agent snapshot, not a request sample distribution.
+ */
+function durationSummary(values: readonly number[]): { min: number; max: number; count: number } | null {
+  const known = values.filter((value) => Number.isFinite(value));
+  if (!known.length) return null;
+  return { min: Math.min(...known), max: Math.max(...known), count: known.length };
+}
+
 export function LatencyPanel({ firstTokenMs, responseDurationMs }: LatencyPanelProps) {
+  const summary = durationSummary(responseDurationMs);
   return (
-    <Panel title="Timing" subtitle="Per-metric timing; the host reports request duration only">
+    <Panel title="Timing" subtitle="Per-metric timing; the host reports one latest request duration per agent">
       <div className="perf-timing">
         <div className="perf-timing-metric">
           <h3 className="perf-subhead">Request duration</h3>
-          {responseDurationMs.length === 0 ? (
+          {summary === null ? (
             <EmptyState
               title="No request duration reported"
-              description="The host publishes response duration on the agent rollup once a response completes."
+              description="The host publishes the latest response duration on the agent rollup once a response completes."
               icon={<Timer size={20} />}
             />
           ) : (
-            <Histogram
-              values={responseDurationMs}
-              label="Request duration samples"
-              unit="ms"
-              tone="cyan"
-              buckets={10}
-            />
+            <div className="perf-timing-latest">
+              <span className="bold tabular">
+                {formatNumber(summary.min)}–{formatNumber(summary.max)} <span className="xs muted">ms</span>
+              </span>
+              <span className="xs muted">
+                Latest reported duration for {summary.count} agent{summary.count === 1 ? '' : 's'}.
+                {' '}One value per agent, not a sample distribution.
+              </span>
+            </div>
           )}
         </div>
         <div className="perf-timing-metric">

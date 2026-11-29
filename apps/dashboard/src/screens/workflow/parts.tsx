@@ -13,7 +13,7 @@ import {
 import type { NormalizedEvent } from '@aidash/contracts';
 import {
   EVENT_CATEGORIES, EVENT_TAG_TONE, PIPELINE_STAGES, STAGE_LABEL, TASK_STATUS_LABEL, TASK_STATUS_TONE,
-  eventRows, maskedAgentName, tasksInStage,
+  eventRows, maskTaskTitle, maskedAgentName, tasksInStage,
 } from './helpers';
 import type {
   EventRow, GitView, RelationshipNode, StageCounts, StageKey,
@@ -172,7 +172,7 @@ export function WorkflowTaskList({
                 disabled={!selectable}
                 title={selectable ? `Select ${name}` : 'No owner agent reported'}
               >
-                <span className="wf-task-title truncate">{task.title}</span>
+                <span className="wf-task-title truncate">{maskTaskTitle(task.title, privacyMode)}</span>
                 <span className="wf-task-agent truncate">{name}</span>
                 <span className="wf-task-worktree">
                   {worktreeLabel ? <Tag>{worktreeLabel}</Tag> : <span className="faint">—</span>}
@@ -239,7 +239,9 @@ export function GitPanel({ data }: GitPanelProps) {
         <div className="wf-git-body">
           <div className="row">
             {data.branch ? <Tag tone="iris"><GitBranch size={12} aria-hidden="true" />{data.branch}</Tag> : <span className="faint">Branch not reported</span>}
-            {data.dirty.value === null ? null : (
+            {data.dirty.value === null ? (
+              <span className="faint" data-unknown="true" title="Uncommitted state not reported">—</span>
+            ) : (
               <>
                 <Tag tone={data.dirty.value ? 'amber' : 'mint'}>{data.dirty.value ? 'Uncommitted changes' : 'Clean'}</Tag>
                 <QualityBadge
@@ -382,18 +384,23 @@ export interface AgentEventsPanelProps {
   events: readonly NormalizedEvent[];
   agentId: string;
   agents: readonly AgentInstance[];
+  worktrees?: readonly Worktree[];
   privacyMode: boolean;
   maskIndex: ReadonlyMap<string, number>;
   connected: boolean;
 }
 
 export function AgentEventsPanel({
-  events, agentId, agents, privacyMode, maskIndex, connected,
+  events, agentId, agents, worktrees = [], privacyMode, maskIndex, connected,
 }: AgentEventsPanelProps) {
   const [category, setCategory] = useState<TimelineCategory | 'all'>('all');
+  const worktreeIndex = useMemo(
+    () => new Map(worktrees.map((worktree, index) => [worktree.id, index])),
+    [worktrees],
+  );
   const rows = useMemo(
-    () => eventRows(events, agentId, agents, privacyMode, category),
-    [events, agentId, agents, privacyMode, category],
+    () => eventRows(events, agentId, agents, privacyMode, category, worktreeIndex),
+    [events, agentId, agents, privacyMode, category, worktreeIndex],
   );
   const agent = agents.find((candidate) => candidate.id === agentId);
   const name = agent ? maskedAgentName(agent, maskIndex, privacyMode) : 'this agent';

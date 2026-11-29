@@ -214,6 +214,24 @@ export interface WorkflowTotals {
 
 const UNKNOWN_MEASURED: Measured<number> = { value: null, quality: 'unavailable' };
 
+/** Host sentinel for agents/tasks whose source never reported a project. */
+const UNKNOWN_PROJECT_ID = 'project:unknown';
+
+/**
+ * Tasks and alerts stay visible under a project filter when they carry no project
+ * (or the host's unknown sentinel): hiding unattributed rows would make them vanish
+ * entirely, and overview keeps them visible too.
+ */
+export function inProjectScope(projectId: string | undefined, globalProjectId: string | null): boolean {
+  if (globalProjectId === null) return true;
+  return projectId === undefined || projectId === UNKNOWN_PROJECT_ID || projectId === globalProjectId;
+}
+
+/** Privacy mode hides free-text task titles at render time only. */
+export function maskTaskTitle(title: string, privacyMode: boolean): string {
+  return privacyMode ? PRIVACY_PLACEHOLDER : title;
+}
+
 function sumMeasured(
   rollups: readonly MetricRollup[],
   pick: (rollup: MetricRollup) => Measured<number>,
@@ -239,32 +257,51 @@ function sumMeasured(
 }
 
 /**
- * KPI totals for the agents currently in scope. A project-filtered view sums the
- * filtered agent rollups; an unfiltered view keeps the reconciled WorkSession rollup.
+ * KPI totals for the agents currently in scope. An unfiltered view keeps the
+ * reconciled WorkSession rollup; a project-filtered view reads the host's project
+ * rollup, which already resolves inclusive parent/child usage. When any in-scope
+ * agent has no rollup every total stays unknown rather than becoming a partial sum.
  */
 export function workflowTotals(
-  snapshot: DashboardSnapshot,
+  snapshot: Pick<DashboardSnapshot, 'rollups' | 'workSession'>,
   agents: readonly AgentInstance[],
   globalProjectId: string | null,
 ): WorkflowTotals {
-  if (globalProjectId === null) {
-    const workSessionId = snapshot.workSession?.id ?? null;
-    const sessionRollup = workSessionId === null
-      ? undefined
-      : snapshot.rollups.find(
-          (rollup) => rollup.scope.kind === 'workSession' && rollup.scope.id === workSessionId,
-        );
-    if (sessionRollup) {
+  if (globalProjectId !== null) {
+    const projectRollup = snapshot.rollups.find(
+      (rollup) => rollup.scope.kind === 'project' && rollup.scope.id === globalProjectId,
+    );
+    if (projectRollup) {
       return {
-        totalTokens: sessionRollup.totalTokens,
-        tokensPerSecond: sessionRollup.tokensPerSecond,
+        totalTokens: projectRollup.totalTokens,
+        tokensPerSecond: projectRollup.tokensPerSecond,
       };
     }
+    return { totalTokens: UNKNOWN_MEASURED, tokensPerSecond: UNKNOWN_MEASURED };
   }
-  const ids = new Set(agents.map((agent) => agent.id));
-  const agentRollups = snapshot.rollups.filter(
-    (rollup) => rollup.scope.kind === 'agent' && ids.has(rollup.scope.id),
+  const workSessionId = snapshot.workSession?.id ?? null;
+  const sessionRollup = workSessionId === null
+    ? undefined
+    : snapshot.rollups.find(
+      (rollup) => rollup.scope.kind === 'workSession' && rollup.scope.id === workSessionId,
+    );
+  if (sessionRollup) {
+    return {
+      totalTokens: sessionRollup.totalTokens,
+      tokensPerSecond: sessionRollup.tokensPerSecond,
+    };
+  }
+  const byId = new Map(
+    snapshot.rollups
+      .filter((rollup) => rollup.scope.kind === 'agent')
+      .map((rollup) => [rollup.scope.id, rollup]),
   );
+  const agentRollups: MetricRollup[] = [];
+  for (const agent of agents) {
+    const rollup = byId.get(agent.id);
+    if (!rollup) return { totalTokens: UNKNOWN_MEASURED, tokensPerSecond: UNKNOWN_MEASURED };
+    agentRollups.push(rollup);
+  }
   return {
     totalTokens: sumMeasured(agentRollups, (rollup) => rollup.totalTokens),
     tokensPerSecond: sumMeasured(agentRollups, (rollup) => rollup.tokensPerSecond),
@@ -418,26 +455,46 @@ export function reviewerIds(tasks: readonly Task[]): ReadonlySet<string> {
 }
 
 const BLOCKED_HINT_MS = 10 * 60 * 1000;
+const EMPTY_BLOCK_TIMES: Readonly<Record<string, number>> = {};
+
+let cachedBlockEvents: readonly NormalizedEvent[] | null = null;
+let cachedBlockTimes: Readonly<Record<string, number>> = EMPTY_BLOCK_TIMES;
+
+/**
+ * Latest `task.blocked` observation time per task, cached by event-batch identity so
+ * a re-render never rescans the bounded event ring for the same batch.
+ */
+export function blockedTaskTimes(events: readonly NormalizedEvent[]): Readonly<Record<string, number>> {
+  if (events === cachedBlockEvents) return cachedBlockTimes;
+  cachedBlockEvents = events;
+  const times: Record<string, number> = {};
+  for (const event of events) {
+    if (event.type !== 'task.blocked' || !event.taskId) continue;
+    const parsed = Date.parse(event.observedTimestamp);
+    if (!Number.isFinite(parsed)) continue;
+    if (parsed > (times[event.taskId] ?? 0)) times[event.taskId] = parsed;
+  }
+  cachedBlockTimes = times;
+  return times;
+}
+
+/** Store selector: shallow-compareable block times; unrelated batches keep the values. */
+export function selectBlockedTaskTimes(state: { events: readonly NormalizedEvent[] }): Readonly<Record<string, number>> {
+  return blockedTaskTimes(state.events);
+}
 
 /** Bottleneck hints only from real counts or reported block timestamps. */
-export function bottleneck(
+export function bottleneckFromTimes(
   tasks: readonly Task[],
-  events: readonly NormalizedEvent[],
+  blockTimes: Readonly<Record<string, number>>,
   now = Date.now(),
 ): string | null {
   const reviewing = tasks.filter((task) => task.status === 'reviewing').length;
   if (reviewing >= 3) return `${reviewing} tasks waiting for review`;
 
-  const blockedAt = new Map<string, number>();
-  for (const event of events) {
-    if (event.type !== 'task.blocked' || !event.taskId) continue;
-    const parsed = Date.parse(event.observedTimestamp);
-    if (!Number.isFinite(parsed)) continue;
-    if (parsed > (blockedAt.get(event.taskId) ?? 0)) blockedAt.set(event.taskId, parsed);
-  }
   const longBlocked = tasks.filter((task) => {
     if (task.status !== 'blocked') return false;
-    const since = blockedAt.get(task.id);
+    const since = blockTimes[task.id];
     return since !== undefined && now - since > BLOCKED_HINT_MS;
   }).length;
   if (longBlocked > 0) {
@@ -446,8 +503,32 @@ export function bottleneck(
   return null;
 }
 
+export function bottleneck(
+  tasks: readonly Task[],
+  events: readonly NormalizedEvent[],
+  now = Date.now(),
+): string | null {
+  return bottleneckFromTimes(tasks, blockedTaskTimes(events), now);
+}
+
+/**
+ * Worktree pseudonym index: the worktree's position in snapshot.worktrees, matching
+ * the task list and Git panel. An event with no resolvable worktree falls back to 0.
+ */
+function worktreePosition(
+  event: NormalizedEvent,
+  worktreeIndex?: ReadonlyMap<string, number>,
+): number {
+  if (!event.worktreeId || !worktreeIndex) return 0;
+  return worktreeIndex.get(event.worktreeId) ?? 0;
+}
+
 /** Metadata-only detail line; prompts, responses and tool output never appear here. */
-export function eventDetail(event: NormalizedEvent, privacyMode = false): string | null {
+export function eventDetail(
+  event: NormalizedEvent,
+  privacyMode = false,
+  worktreeIndex?: ReadonlyMap<string, number>,
+): string | null {
   switch (event.type) {
     case 'tool.started':
     case 'tool.completed':
@@ -481,7 +562,11 @@ export function eventDetail(event: NormalizedEvent, privacyMode = false): string
     }
     case 'git.changed': {
       const parts: string[] = [];
-      const branch = maskWorktreeLabel(event.payload.branch, 0, privacyMode);
+      const branch = maskWorktreeLabel(
+        event.payload.branch,
+        worktreePosition(event, worktreeIndex),
+        privacyMode,
+      );
       if (branch) parts.push(branch);
       if (event.payload.changedFiles !== null) parts.push(`${event.payload.changedFiles} files`);
       if (event.payload.insertions !== null) parts.push(`+${event.payload.insertions}`);
@@ -512,7 +597,10 @@ export function eventDetail(event: NormalizedEvent, privacyMode = false): string
  * Privacy mode must hide free-text task titles and review summaries from the feed,
  * and mask git branches the same way the Git panel does.
  */
-function redactEvent(event: NormalizedEvent): NormalizedEvent {
+function redactEvent(
+  event: NormalizedEvent,
+  worktreeIndex?: ReadonlyMap<string, number>,
+): NormalizedEvent {
   switch (event.type) {
     case 'task.assigned':
     case 'task.started':
@@ -532,7 +620,14 @@ function redactEvent(event: NormalizedEvent): NormalizedEvent {
     case 'git.changed': {
       return {
         ...event,
-        payload: { ...event.payload, branch: maskWorktreeLabel(event.payload.branch, 0, true) },
+        payload: {
+          ...event.payload,
+          branch: maskWorktreeLabel(
+            event.payload.branch,
+            worktreePosition(event, worktreeIndex),
+            true,
+          ),
+        },
       };
     }
     case 'alert.raised': {
@@ -558,6 +653,7 @@ export function eventRows(
   agents: readonly AgentInstance[],
   privacyMode: boolean,
   category: TimelineCategory | 'all',
+  worktreeIndex?: ReadonlyMap<string, number>,
   limit = 30,
 ): EventRow[] {
   const index = new Map(agents.map((agent, position) => [agent.id, { agent, index: position }]));
@@ -567,14 +663,14 @@ export function eventRows(
     .slice(-limit)
     .reverse()
     .map((event) => {
-      const display = privacyMode ? redactEvent(event) : event;
+      const display = privacyMode ? redactEvent(event, worktreeIndex) : event;
       return {
         id: event.eventId,
         time: eventTime(event),
         text: eventSummary(display, index, privacyMode),
         category: eventCategory(event.type),
         tag: eventTag(event),
-        detail: eventDetail(event, privacyMode),
+        detail: eventDetail(event, privacyMode, worktreeIndex),
       };
     });
 }
