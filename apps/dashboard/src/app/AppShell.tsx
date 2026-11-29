@@ -1,5 +1,5 @@
 import {
-  Activity, Bell, Circle, Clock3, Eye, EyeOff, GitFork, LayoutGrid, Loader2, Settings, Wifi, WifiOff,
+  Activity, Bell, Circle, Clock3, Eye, EyeOff, GitFork, LayoutGrid, Loader2, Maximize2, Minimize2, Settings, Wifi, WifiOff,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { MouseEvent, ReactNode } from 'react';
@@ -15,6 +15,7 @@ import { useDashboard } from '../store';
 import { connectionPill, projectDisplayName } from '../store/selectors';
 import type { ConnectionPillStatus } from '../store/selectors';
 import { postJson, getJson } from '../net/api';
+import { useFullscreen, useKeepAwakePreference, useWakeLock } from '../lib/kiosk';
 import { ConfirmDialog, EmptyState, IconButton } from '../components/ui';
 import { agentIdFromPath, isPairingPath, navigate, useCurrentPath } from './router';
 
@@ -51,6 +52,23 @@ function DoneButton({ disabled, onClick }: { disabled: boolean; onClick: () => v
       <span className="done-label-full">Done Working for Today</span>
       <span className="done-label-short">Done for today</span>
     </button>
+  );
+}
+
+/**
+ * Top-bar kiosk toggle. Hidden when the browser cannot enter fullscreen or the page already
+ * runs as an installed app, so the wall tablet shows only actions that do something.
+ */
+export function FullscreenButton() {
+  const { supported, active, toggle } = useFullscreen();
+  if (!supported) return null;
+  return (
+    <IconButton
+      label={active ? 'Exit full screen' : 'Enter full screen'}
+      onClick={toggle}
+    >
+      {active ? <Minimize2 size={19} aria-hidden="true" /> : <Maximize2 size={19} aria-hidden="true" />}
+    </IconButton>
   );
 }
 
@@ -94,6 +112,10 @@ export function AppShell() {
   const [ending, setEnding] = useState(false);
   const [endError, setEndError] = useState<string | null>(null);
   const [endSuccess, setEndSuccess] = useState<string | null>(null);
+
+  // Kiosk behaviour: keep the tablet awake (shared preference) while this shell is mounted.
+  const keepAwake = useKeepAwakePreference();
+  useWakeLock(keepAwake.enabled);
 
   const workSessionId = snapshot?.workSession?.id ?? null;
   const pill = connectionPill(connection, snapshot?.mode);
@@ -207,6 +229,7 @@ export function AppShell() {
             <ConnectionIcon status={pill.status} />
             {pill.label}
           </span>
+          <FullscreenButton />
           <IconButton
             label={privacyMode ? 'Privacy mode on' : 'Privacy mode off'}
             pressed={privacyMode}
