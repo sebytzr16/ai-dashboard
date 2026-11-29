@@ -1,3 +1,165 @@
-export function Agent(_props: { agentId: string }) {
-  return null;
+import { ArrowLeft, Bot, Users } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import type { AgentInstance } from '@aidash/contracts';
+import { useDashboard } from '../../store';
+import { maskAgentName } from '../../store/privacy';
+import { EmptyState, Panel, StatusChip, Tag } from '../../components/ui';
+import { navigate } from '../../app/router';
+import { AgentsSidebar } from './AgentsSidebar';
+import { ChatTab } from './ChatTab';
+import { EventsTab } from './EventsTab';
+import { GitTab } from './GitTab';
+import { LogsTab } from './LogsTab';
+import { OverviewTab } from './OverviewTab';
+import { ResourcesTab } from './ResourcesTab';
+import { TaskTab } from './TaskTab';
+import {
+  AGENT_TABS, childAgents, groupMembers, parseTab, readTabFromLocation, toolLabel, writeTabToLocation,
+} from './helpers';
+import type { AgentTab } from './helpers';
+import './agent.css';
+
+const EMPTY_AGENTS: readonly AgentInstance[] = [];
+
+function TabUnavailable({ label }: { label: string }) {
+  return (
+    <Panel title={label}>
+      <EmptyState
+        title="Not available for this group"
+        description="Open an individual agent from the list to inspect this tab."
+      />
+    </Panel>
+  );
+}
+
+export function Agent({ agentId }: { agentId: string }) {
+  const snapshot = useDashboard((state) => state.snapshot);
+  const privacyMode = useDashboard((state) => state.privacyMode);
+  const [tab, setTab] = useState<AgentTab>(() => readTabFromLocation());
+
+  useEffect(() => {
+    setTab(readTabFromLocation());
+  }, [agentId]);
+
+  useEffect(() => {
+    const sync = (): void => setTab(parseTab(
+      typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('tab'),
+    ));
+    window.addEventListener('popstate', sync);
+    return () => window.removeEventListener('popstate', sync);
+  }, []);
+
+  const agents = snapshot?.agents ?? EMPTY_AGENTS;
+  const agent = agents.find((candidate) => candidate.id === agentId) ?? null;
+  const group = agent ? null : snapshot?.groups.find((candidate) => candidate.id === agentId) ?? null;
+  const agentIndex = agents.findIndex((candidate) => candidate.id === agentId);
+  const members = group ? groupMembers(snapshot, group) : agent ? childAgents(snapshot, agent.id) : [];
+
+  function selectTab(next: AgentTab): void {
+    setTab(next);
+    writeTabToLocation(agentId, next);
+  }
+
+  if (!agent && !group) {
+    return (
+      <div className="page">
+        <EmptyState
+          title="Agent unavailable"
+          description="This agent is not part of the active WorkSession. It may have been observed in a previous session that was deleted."
+          action={<a className="btn" href="/overview">Back to overview</a>}
+        />
+      </div>
+    );
+  }
+
+  const name = agent
+    ? maskAgentName(agent.name, Math.max(agentIndex, 0), privacyMode)
+    : maskAgentName(group?.name ?? 'Agent group', 0, privacyMode);
+  const tool = agent && snapshot ? toolLabel(snapshot, agent) : 'Agent group';
+  const role = agent?.role ?? agent?.model ?? agent?.provider ?? `${members.length} agents`;
+  const groupBusy = members.filter((member) => member.status === 'active' || member.status === 'awaiting_tool' ||
+    member.status === 'awaiting_other_agent').length;
+  const active = agent ?? null;
+
+  return (
+    <div className="page dr-page">
+      <a
+        className="btn dr-back"
+        href="/overview"
+        onClick={(event) => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          navigate('/overview');
+        }}
+      >
+        <ArrowLeft size={15} aria-hidden="true" /> All agents
+      </a>
+
+      <div className="dr-layout">
+        <aside className="dr-sidebar" aria-label="Agent list">
+          <AgentsSidebar activeId={agentId} />
+        </aside>
+
+        <div className="dr-main">
+          <header className="dr-header">
+            <span className="dr-avatar" aria-hidden="true">
+              {group ? <Users size={22} /> : <Bot size={22} />}
+            </span>
+            <div className="dr-identity">
+              <h1 className="dr-name">{name}</h1>
+              <span className="dr-subtitle">
+                {tool} • {role}
+              </span>
+            </div>
+            <div className="dr-header-status">
+              {active ? (
+                <StatusChip status={active.status} />
+              ) : (
+                <Tag tone={groupBusy > 0 ? 'mint' : 'neutral'}>
+                  {groupBusy} subagents active
+                </Tag>
+              )}
+              {group ? <span className="xs faint">{members.length} agents in group</span> : null}
+            </div>
+          </header>
+
+          <div className="dr-tabs" role="tablist" aria-label="Agent detail tabs">
+            {AGENT_TABS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                id={`dr-tab-${item.id}`}
+                aria-selected={tab === item.id}
+                aria-controls={`dr-panel-${item.id}`}
+                className="dr-tab"
+                onClick={() => selectTab(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          <div id={`dr-panel-${tab}`} role="tabpanel" aria-labelledby={`dr-tab-${tab}`} className="dr-panel">
+            {tab === 'overview' ? <OverviewTab agent={active} group={group} members={members} /> : null}
+            {tab === 'task' ? (active ? <TaskTab agent={active} /> : <TabUnavailable label="Task" />) : null}
+            {tab === 'git' ? (active ? <GitTab agent={active} /> : <TabUnavailable label="Git" />) : null}
+            {tab === 'logs' ? (active ? <LogsTab agentId={active.id} /> : <TabUnavailable label="Logs" />) : null}
+            {tab === 'resources' ? (active ? <ResourcesTab agentId={active.id} /> : <TabUnavailable label="Resources" />) : null}
+            {tab === 'events' ? (
+              <EventsTab
+                agentId={agentId}
+                {...(group ? { memberIds: members.map((member) => member.id) } : {})}
+              />
+            ) : null}
+            {tab === 'chat' ? (active ? <ChatTab agentId={active.id} /> : <TabUnavailable label="Chat" />) : null}
+          </div>
+
+          <p className="xs faint dr-readonly-note">
+            This dashboard is read-only. It never sends prompts or commands to agent tools.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
 }
