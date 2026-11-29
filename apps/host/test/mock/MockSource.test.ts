@@ -365,7 +365,7 @@ describe('synthetic usage realism', () => {
       for (let index = 1; index < events.length; index += 1) {
         const previous = events[index - 1]!;
         const current = events[index]!;
-        const seconds = (Date.parse(current.sourceTimestamp) - Date.parse(previous.sourceTimestamp)) / 1000;
+        const seconds = (Date.parse(current.sourceTimestamp ?? "") - Date.parse(previous.sourceTimestamp ?? "")) / 1000;
         if (seconds <= 0) continue;
         rates.push((total(current) - total(previous)) / seconds);
       }
@@ -378,7 +378,7 @@ describe('synthetic usage realism', () => {
 
       const first = events[0]!;
       const last = events[events.length - 1]!;
-      const span = (Date.parse(last.sourceTimestamp) - Date.parse(first.sourceTimestamp)) / 1000;
+      const span = (Date.parse(last.sourceTimestamp ?? "") - Date.parse(first.sourceTimestamp ?? "")) / 1000;
       expect(span).toBeGreaterThan(1);
       const average = (total(last) - total(first)) / span;
       for (const rate of rates) {

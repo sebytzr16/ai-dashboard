@@ -503,7 +503,7 @@ async function withLiveHost(
     return adapter;
   });
   const detection = vi.spyOn(DiscoveryService.prototype, 'detectDetailed').mockResolvedValue(
-    ['claude', 'claude-code', 'qwen'].map((integrationId) => ({ integrationId, found: true, lastSeen: null })),
+    ['claude', 'claude-code', 'qwen'].map((integrationId) => ({ integrationId, found: true, lastSeen: null, kind: 'directory' as const })),
   );
   const start = async () => {
     const host = await buildHost({ mode: 'live', dataDir });
