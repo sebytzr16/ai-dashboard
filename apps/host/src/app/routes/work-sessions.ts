@@ -1,7 +1,8 @@
 import type {
   CurrentWorkSessionResponse, EndWorkSessionRequest, StartWorkSessionRequest, StartWorkSessionResponse,
 } from '@aidash/contracts';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, onRequestHookHandler } from 'fastify';
+import { requireLoopback } from '../../auth/request.js';
 import type { WorkSessionManager } from '../../privacy/WorkSessionManager.js';
 
 interface StartBody {
@@ -16,6 +17,7 @@ interface EndBody {
 
 export interface WorkSessionRouteOptions {
   aggregateHistoryEnabled?: boolean;
+  localOnly?: onRequestHookHandler;
 }
 
 function isOptionalBoolean(value: unknown): value is boolean | undefined {
@@ -31,7 +33,7 @@ export function registerWorkSessionRoutes(
 ): void {
   app.get('/api/v1/work-sessions/current', (): CurrentWorkSessionResponse => ({ workSession: sessions.current() }));
 
-  app.post<{ Body: StartBody }>('/api/v1/work-sessions/start', async (request, reply) => {
+  app.post<{ Body: StartBody }>('/api/v1/work-sessions/start', { onRequest: options.localOnly ?? requireLoopback }, async (request, reply) => {
     if (sessions.current()) return reply.code(409).send({ code: 'session_exists', message: 'A WorkSession already exists' });
     const body = request.body ?? {};
     if (!isOptionalBoolean(body.captureContent) || !isOptionalBoolean(body.retainAnonymousAggregates)) {
@@ -61,7 +63,7 @@ export function registerWorkSessionRoutes(
     const body = request.body;
     // The destructive confirmation is bound to the exact session shown in the dialog.
     if (body?.confirm !== 'DELETE' || typeof body.workSessionId !== 'string' || body.workSessionId !== current.id) {
-      return reply.code(400).send({ code: 'invalid_confirmation', message: 'Send confirm:"DELETE" for the current WorkSession' });
+      return reply.code(400).send({ code: 'invalid_confirmation', message: 'WorkSession confirmation is invalid' });
     }
     const confirmation: EndWorkSessionRequest = { workSessionId: current.id, confirm: 'DELETE' };
     try {

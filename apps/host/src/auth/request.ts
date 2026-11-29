@@ -1,4 +1,5 @@
-import { isLocalHostname } from '../settings/LanInterfaces.js';
+import { isIP } from 'node:net';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 
 /** Header schemes: WebSocket clients cannot set Authorization in browsers. */
 export const WS_SUBPROTOCOL = 'aidash.v1';
@@ -16,11 +17,19 @@ export function normalizeRemoteAddress(raw: string | undefined | null): string {
 /** Direct socket loopback only: 127.0.0.0/8, ::1 and IPv4-mapped loopback. */
 export function isLoopbackAddress(raw: string | undefined | null): boolean {
   const address = normalizeRemoteAddress(raw);
-  return address === '::1' || address === '127.0.0.1' || address.startsWith('127.');
+  return address === '::1' || (isIP(address) === 4 && address.startsWith('127.')) ||
+    (raw !== undefined && raw !== null && /^::ffff:7f[\da-f]{2}:[\da-f]{1,4}$/i.test(raw));
+}
+
+export async function requireLoopback(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  if (!isLoopbackAddress(request.socket.remoteAddress)) {
+    await reply.code(403).send({ code: 'loopback_only', message: 'This operation is only available on the host' });
+  }
 }
 
 export interface ParsedHost {
   hostname: string;
+  protocol: 'http:' | 'https:';
   /** Effective port: explicit header port, else 80/443 by request scheme. */
   port: number;
 }
@@ -33,42 +42,42 @@ export function parseHostHeader(host: string | undefined, https: boolean): Parse
   if (value.length === 0 || value.length > 255) return null;
   const match = HOST_PATTERN.exec(value);
   if (match === null) return null;
-  const hostname = (match[1] ?? '').replace(/^\[|\]$/g, '').toLowerCase();
-  if (hostname === '') return null;
+  const literal = (match[1] ?? '').toLowerCase();
+  let hostname = literal;
+  if (literal.startsWith('[')) {
+    if (isIP(literal.slice(1, -1)) !== 6) return null;
+    hostname = new URL(`http://${literal}`).hostname.slice(1, -1);
+  }
+  const protocol = https ? 'https:' : 'http:';
   const explicit = match[2];
   if (explicit !== undefined) {
     const port = Number(explicit);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-    return { hostname, port };
+    return { hostname, port, protocol };
   }
-  return { hostname, port: https ? 443 : 80 };
+  return { hostname, port: https ? 443 : 80, protocol };
 }
 
-/** Exact host:port equality between an Origin header and the request Host. */
+export function normalizeOrigin(origin: string): string | null {
+  if (origin.length > 255) return null;
+  const match = /^(https?):\/\/([^\s]+)$/i.exec(origin);
+  if (!match) return null;
+  const host = parseHostHeader(match[2], match[1]?.toLowerCase() === 'https');
+  return host && serializeOrigin(host);
+}
+
+/** Match scheme, hostname and effective port, including the default port. */
 export function originMatchesHost(origin: string, host: ParsedHost): boolean {
-  if (origin === '' || origin.length > 255) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(origin);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-  if (parsed.username !== '' || parsed.password !== '') return false;
-  const port = parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port);
-  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return hostname === host.hostname && port === host.port;
+  return normalizeOrigin(origin) === serializeOrigin(host);
 }
 
-export function isLocalHost(host: ParsedHost, allowlist: readonly string[], now?: number): boolean {
-  if (allowlist.includes(host.hostname)) return true;
-  if (host.hostname.startsWith('127.')) return true;
-  return now === undefined ? isLocalHostname(host.hostname) : isLocalHostname(host.hostname, now);
+function serializeOrigin(host: ParsedHost): string {
+  const port = host.port === (host.protocol === 'https:' ? 443 : 80) ? '' : `:${host.port}`;
+  return `${host.protocol}//${formatUrlHost(host.hostname)}${port}`;
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '::1' ||
-    hostname === '127.0.0.1' || hostname.startsWith('127.');
+  return hostname === 'localhost' || (isIP(hostname) !== 0 && isLoopbackAddress(hostname));
 }
 
 export type BearerResult =
@@ -90,19 +99,18 @@ export function readBearerToken(header: string | string[] | undefined): BearerRe
  * Browsers can set this header through the WebSocket constructor, so no bearer
  * credential ever appears in a URL, access log or Referer.
  */
-export function readUpgradeToken(header: string | string[] | undefined): string | null {
-  if (header === undefined) return null;
+export function readUpgradeToken(header: string | string[] | undefined): BearerResult {
+  if (header === undefined) return { present: false };
   const values = Array.isArray(header) ? header : [header];
   for (const value of values) {
     for (const raw of value.split(',')) {
       const part = raw.trim();
       if (!part.startsWith(WS_TOKEN_PREFIX)) continue;
       const token = part.slice(WS_TOKEN_PREFIX.length);
-      if (/^[A-Za-z0-9_-]{1,512}$/.test(token)) return token;
-      return null;
+      return { present: true, token: /^[A-Za-z0-9_-]{1,512}$/.test(token) ? token : null };
     }
   }
-  return null;
+  return { present: false };
 }
 
 export function offersWebSocketProtocol(header: string | string[] | undefined): boolean {

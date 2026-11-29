@@ -1,10 +1,12 @@
 import type {
   AdapterHealthPayload, Connection, DashboardSnapshot, Id, IntegrationDetectionView, IntegrationsResponse,
 } from '@aidash/contracts';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, onRequestHookHandler } from 'fastify';
+import { requireLoopback } from '../../auth/request.js';
 import { DiscoveryService } from '../../discovery/DiscoveryService.js';
 
 export interface IntegrationRouteDeps {
+  localOnly?: onRequestHookHandler;
   /** Host-side discovery. Results are metadata only; absolute paths stay on the host. */
   detect?: (signal: AbortSignal) => Promise<readonly IntegrationDetectionView[]>;
   /** Enable/disable a detected integration without touching any tool configuration. */
@@ -121,9 +123,9 @@ export function registerIntegrationRoutes(
     };
   });
 
-  app.post('/api/v1/integrations/connect', async (request, reply) => {
+  app.post('/api/v1/integrations/connect', { onRequest: deps.localOnly ?? requireLoopback }, async (request, reply) => {
     const parsed = parseConnectRequest(request.body);
-    if (!parsed) return reply.code(400).send({ code: 'invalid_request', message: 'A detected integrationId and explicit approval are required' });
+    if (!parsed) return reply.code(400).send({ code: 'invalid_request', message: 'Integration request is invalid' });
 
     const detection = await detectEntries();
     if (detection.discovery !== 'ok') {

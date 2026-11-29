@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import fastify from 'fastify';
 import type { FastifyInstance } from 'fastify';
+import type { PairBeginResponse } from '@aidash/contracts';
 import { AuthService, requireAuth } from '../../src/auth/AuthService.js';
 import { registerPairingRoutes } from '../../src/app/routes/pairing.js';
 
@@ -19,7 +20,7 @@ afterEach(async () => {
 async function makeApp(): Promise<{ app: FastifyInstance; auth: AuthService; dataDir: string }> {
   const dataDir = mkdtempSync(join(tmpdir(), 'aidash-pair-'));
   const auth = new AuthService([], {
-    dataDir, port: 4317, lanAddress: () => '192.168.1.20', allowedHostnames: [FAKE_LAN],
+    dataDir, port: 4317, lanAddress: () => FAKE_LAN,
   });
   const app = fastify({ logger: false });
   registerPairingRoutes(app, { auth });
@@ -28,7 +29,8 @@ async function makeApp(): Promise<{ app: FastifyInstance; auth: AuthService; dat
   cleanup.push(async () => {
     await app.close();
     await auth.flush();
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(auth.filePath, { force: true });
+    rmdirSync(dataDir);
   });
   return { app, auth, dataDir };
 }
@@ -64,7 +66,7 @@ describe('pairing routes', () => {
     const complete = await app.inject({
       method: 'POST', url: '/api/v1/pair/complete', remoteAddress: FAKE_LAN,
       headers: { host: LAN_HOST, origin: `http://${LAN_HOST}` },
-      payload: { code: secret, deviceName: 'Galaxy Tab S5e' },
+      payload: { code: secret, confirmationCode: invitation.code, deviceName: 'Galaxy Tab S5e' },
     });
     expect(complete.statusCode).toBe(200);
     const paired = complete.json() as { deviceId: string; deviceToken: string };
@@ -106,27 +108,29 @@ describe('pairing routes', () => {
       method: 'POST', url: '/api/v1/pair/begin', remoteAddress: '127.0.0.1',
       headers: { host: LOOPBACK_HOST }, payload: {},
     });
-    const secret = secretFrom((begin.json() as { pairingUrl: string }).pairingUrl);
+    const invite = begin.json<PairBeginResponse>();
+    const secret = secretFrom(invite.pairingUrl);
     const wrong = await app.inject({
       method: 'POST', url: '/api/v1/pair/complete', remoteAddress: FAKE_LAN,
       headers: { host: LAN_HOST, origin: `http://${LAN_HOST}` },
-      payload: { code: `${secret.slice(0, -1)}${secret.endsWith('A') ? 'B' : 'A'}`, deviceName: 'Tab' },
+      payload: { code: `${secret.slice(0, -1)}${secret.endsWith('A') ? 'B' : 'A'}`, confirmationCode: invite.code, deviceName: 'Tab' },
     });
     expect(wrong.statusCode).toBe(400);
     expect(wrong.json()).toMatchObject({ code: 'invalid_invitation' });
   });
 
-  it('allows the tablet to revoke only itself', async () => {
+  it('restricts device administration to the host', async () => {
     const { app, auth } = await makeApp();
     const begin = await app.inject({
       method: 'POST', url: '/api/v1/pair/begin', remoteAddress: '127.0.0.1',
       headers: { host: LOOPBACK_HOST }, payload: {},
     });
-    const secret = secretFrom((begin.json() as { pairingUrl: string }).pairingUrl);
+    const invite = begin.json<PairBeginResponse>();
+    const secret = secretFrom(invite.pairingUrl);
     const complete = await app.inject({
       method: 'POST', url: '/api/v1/pair/complete', remoteAddress: FAKE_LAN,
       headers: { host: LAN_HOST, origin: `http://${LAN_HOST}` },
-      payload: { secret, deviceName: 'Tab' },
+      payload: { secret, confirmationCode: invite.code, deviceName: 'Tab' },
     });
     const paired = complete.json() as { deviceId: string; deviceToken: string };
     expect(auth.listDevices()).toHaveLength(1);
@@ -143,8 +147,46 @@ describe('pairing routes', () => {
       headers: { host: LAN_HOST, origin: `http://${LAN_HOST}`, authorization: `Bearer ${paired.deviceToken}` },
       payload: { deviceId: paired.deviceId },
     });
-    expect(self.statusCode).toBe(200);
+    expect(self.statusCode).toBe(403);
+    expect(self.json()).toMatchObject({ code: 'loopback_only' });
+    expect(auth.listDevices()).toHaveLength(1);
+  });
+
+  it('requires both credentials without an Origin and rejects mismatched Origins', async () => {
+    const { app, auth } = await makeApp();
+    const invitation = await auth.begin();
+    const body = { code: secretFrom(invitation.pairingUrl), deviceName: 'Tab' };
+    const complete = (payload: typeof body & { confirmationCode?: string }, origin?: string) => app.inject({
+      method: 'POST', url: '/api/v1/pair/complete', remoteAddress: FAKE_LAN,
+      headers: { host: LAN_HOST, ...(origin === undefined ? {} : { origin }) },
+      payload,
+    });
+    expect((await complete(body)).statusCode).toBe(400);
+    const wrongCode = invitation.code === '000000' ? '111111' : '000000';
+    expect((await complete({ ...body, confirmationCode: wrongCode })).json()).toMatchObject({ code: 'invalid_invitation' });
+    const valid = { ...body, confirmationCode: invitation.code };
+    expect((await complete(valid, `https://${LAN_HOST}`)).statusCode).toBe(403);
+    expect((await complete(valid, `http://${FAKE_LAN}:4318`)).statusCode).toBe(403);
     expect(auth.listDevices()).toHaveLength(0);
+    expect((await complete(valid)).statusCode).toBe(200);
+  });
+
+  it('returns a generic error when the device file cannot be written', async () => {
+    const { app, auth, dataDir } = await makeApp();
+    const invitation = await auth.begin();
+    mkdirSync(auth.filePath);
+    try {
+      const response = await app.inject({
+        method: 'POST', url: '/api/v1/pair/complete', remoteAddress: FAKE_LAN, headers: { host: LAN_HOST },
+        payload: { code: secretFrom(invitation.pairingUrl), confirmationCode: invitation.code, deviceName: 'Tab' },
+      });
+      expect(response.statusCode).toBe(500);
+      expect(response.json()).toEqual({ code: 'pairing_failed', message: 'Pairing operation failed' });
+      expect(response.body).not.toContain(dataDir);
+      expect(response.body).not.toContain('devices.json');
+    } finally {
+      rmdirSync(auth.filePath);
+    }
   });
 
   it('returns 429 after five pairing attempts in a minute', async () => {
@@ -153,14 +195,14 @@ describe('pairing routes', () => {
       const response = await app.inject({
         method: 'POST', url: '/api/v1/pair/complete', remoteAddress: FAKE_LAN,
         headers: { host: LAN_HOST, origin: `http://${LAN_HOST}` },
-        payload: { code: 'x'.repeat(22), deviceName: 'Tab' },
+        payload: { code: 'x'.repeat(22), confirmationCode: '123456', deviceName: 'Tab' },
       });
       expect(response.statusCode).toBe(400);
     }
     const limited = await app.inject({
       method: 'POST', url: '/api/v1/pair/complete', remoteAddress: FAKE_LAN,
       headers: { host: LAN_HOST, origin: `http://${LAN_HOST}` },
-      payload: { code: 'x'.repeat(22), deviceName: 'Tab' },
+      payload: { code: 'x'.repeat(22), confirmationCode: '123456', deviceName: 'Tab' },
     });
     expect(limited.statusCode).toBe(429);
     expect(limited.json()).toMatchObject({ code: 'rate_limited' });
@@ -173,6 +215,7 @@ describe('pairing routes', () => {
       headers: { host: LOOPBACK_HOST }, payload: { unexpected: true },
     });
     expect(unknown.statusCode).toBe(400);
+    expect(unknown.json()).toEqual({ code: 'invalid_request', message: 'Pairing request is invalid' });
 
     const devices = await app.inject({
       method: 'GET', url: '/api/v1/pair/devices', remoteAddress: FAKE_LAN,

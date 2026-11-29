@@ -1,4 +1,6 @@
+import type { DashboardSettings } from '@aidash/contracts';
 import type { MockScenario } from '../mock/MockSource.js';
+import { isLanAddress } from '../settings/LanInterfaces.js';
 import type { SettingsService } from '../settings/SettingsService.js';
 
 export type AppMode = 'demo' | 'live';
@@ -8,7 +10,7 @@ export interface AppConfig {
    * Optional extra listener address. LAN binding is normally driven by settings;
    * wildcard addresses (0.0.0.0 / ::) are always rejected.
    */
-  bindAddress?: string;
+  bindAddress?: string | null;
   port?: number;
   allowedOrigins?: readonly string[];
   staticRoot?: string;
@@ -36,3 +38,11 @@ export function resolveMode(value: string | undefined = process.env.AIDASH_MODE)
 
 export const DEFAULT_BIND_ADDRESS = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
+
+export function resolveLanAddress(settings: DashboardSettings, override?: string | null): string | null {
+  const address = override === undefined ? (settings.lanEnabled ? settings.lanInterface : null) : override;
+  if (address !== null && !isLanAddress(address)) {
+    throw new Error('The LAN listener requires a specific IPv4 interface address');
+  }
+  return address;
+}

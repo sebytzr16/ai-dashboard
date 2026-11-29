@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -26,7 +26,7 @@ async function makeApp(): Promise<{
 }> {
   const dataDir = mkdtempSync(join(tmpdir(), 'aidash-settings-route-'));
   const settings = new SettingsService({ dataDir });
-  const auth = new AuthService([], { dataDir, allowedHostnames: [FAKE_LAN] });
+  const auth = new AuthService([], { dataDir, lanAddress: () => FAKE_LAN });
   const app = fastify({ logger: false });
   registerSettingsRoutes(
     app,
@@ -37,7 +37,9 @@ async function makeApp(): Promise<{
   cleanup.push(async () => {
     await app.close();
     await auth.flush();
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(auth.filePath, { force: true });
+    rmSync(settings.filePath, { force: true });
+    rmdirSync(dataDir);
   });
   return { app, settings, auth, settingsFile: join(dataDir, 'settings.json') };
 }
@@ -45,7 +47,7 @@ async function makeApp(): Promise<{
 async function pairToken(auth: AuthService): Promise<string> {
   const invitation = await auth.begin({}, '127.0.0.1');
   const secret = new URL(invitation.pairingUrl).hash.replace(/^#/, '');
-  const { deviceToken } = await auth.complete({ code: secret, deviceName: 'Tablet' }, FAKE_LAN);
+  const { deviceToken } = await auth.complete({ code: secret, confirmationCode: invitation.code, deviceName: 'Tablet' }, FAKE_LAN);
   return deviceToken;
 }
 
@@ -89,6 +91,24 @@ describe('settings routes', () => {
     expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject({ privacyMode: true, maxContentMB: 128 });
   });
 
+  it('restricts sensitive changes to the host while accepting device preferences', async () => {
+    const { app, auth, settings } = await makeApp();
+    const token = await pairToken(auth);
+    const patch = (payload: Record<string, unknown>) => app.inject({
+      method: 'PATCH', url: '/api/v1/settings', remoteAddress: FAKE_LAN,
+      headers: { host: LAN_HOST, origin: `http://${LAN_HOST}`, authorization: `Bearer ${token}` }, payload,
+    });
+    for (const payload of [
+      { lanEnabled: true }, { lanInterface: FAKE_LAN }, { captureContent: true }, { maxContentMB: 128 },
+    ]) {
+      const denied = await patch(payload);
+      expect(denied.statusCode).toBe(403);
+      expect(denied.json()).toMatchObject({ code: 'loopback_only' });
+    }
+    expect((await patch({ reducedMotion: 'reduce' })).statusCode).toBe(200);
+    expect(settings.read()).toMatchObject({ lanEnabled: false, captureContent: false, maxContentMB: 64 });
+  });
+
   it('rejects unknown keys, bad types and unnamed bodies without writing', async () => {
     const { app, settingsFile } = await makeApp();
     for (const payload of [
@@ -96,13 +116,14 @@ describe('settings routes', () => {
       { port: 'four thousand' },
       { thresholds: { stallMinutes: 'five', contextWarnPct: 85 } },
       { panels: 'none' },
+      { lanInterface: '0.0.0.0' },
     ]) {
       const response = await app.inject({
         method: 'PATCH', url: '/api/v1/settings', remoteAddress: '127.0.0.1',
         headers: { host: LOOPBACK_HOST }, payload,
       });
       expect(response.statusCode).toBe(400);
-      expect(response.json()).toMatchObject({ code: 'invalid_settings' });
+      expect(response.json()).toEqual({ code: 'invalid_settings', message: 'Settings request is invalid' });
     }
     expect(existsSync(settingsFile)).toBe(false);
   });
