@@ -52,9 +52,14 @@ export class IntegrationEnablement {
     return false;
   }
 
+  /** True while the integration label (or an adapter that serves it) is enabled. */
+  acceptsIntegration(integrationId: Id): boolean {
+    const label = DEMO_INTEGRATIONS.get(integrationId) ?? integrationId;
+    return !this.isDisabled(label) && !this.isDisabledForAdapter(label);
+  }
+
   acceptsEvent(event: AdapterEvent): boolean {
-    const sourceId = event.source.integrationId;
-    return !this.isDisabledForAdapter(DEMO_INTEGRATIONS.get(sourceId) ?? sourceId);
+    return this.acceptsIntegration(event.source.integrationId);
   }
 
   /** Records a state change and notifies listeners only when enablement actually flips. */

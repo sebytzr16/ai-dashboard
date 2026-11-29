@@ -37,6 +37,8 @@ export interface ConversationRouteDeps {
   sessions: WorkSessionManager;
   /** Current projection snapshot used to resolve the agent and its runtime sessions. */
   snapshot: () => DashboardSnapshot;
+  /** False when the agent belongs to a locally disabled integration. */
+  acceptsAgent?: (agentId: Id) => boolean;
 }
 
 /** Returns null for out-of-range input so the route can answer 400 instead of guessing. */
@@ -150,7 +152,13 @@ export function registerConversationRoutes(app: FastifyInstance, deps: Conversat
       const workSession = deps.sessions.current();
       const snapshot = deps.snapshot();
       const agent = snapshot.agents.find((candidate) => candidate.id === agentId);
-      if (!workSession || !agent || agent.workSessionId !== workSession.id) {
+      // A disabled integration hides its agents from the snapshot; check the
+      // predicate too so a stale/full snapshot can never expose their content.
+      if (!workSession || !agent || agent.workSessionId !== workSession.id ||
+          (deps.acceptsAgent !== undefined && !deps.acceptsAgent(agentId))) {
+        if (workSession && deps.acceptsAgent && !deps.acceptsAgent(agentId)) {
+          return { agentId, captureEnabled: false, entries: [] };
+        }
         reply.code(404);
         return { code: 'not_found', message: 'Agent not found in the active WorkSession' };
       }

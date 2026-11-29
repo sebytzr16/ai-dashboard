@@ -16,19 +16,38 @@ interface PairFormProps {
   /** Fragment secret kept in memory for the current invitation. */
   secret: string;
   signal?: AbortSignal;
+  /** True while another invitation's request is already in flight. */
+  blocked?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   onPaired: () => void;
   /** Called when the invitation is spent or the token cannot be stored, so retry is pointless. */
   onRestartRequired?: (message: string) => void;
 }
 
 /** Presentational pairing form; exported so tests can render it without browser effects. */
-export function PairForm({ secret, signal, onPaired, onRestartRequired }: PairFormProps) {
+export function PairForm({ secret, signal, blocked = false, onBusyChange, onPaired, onRestartRequired }: PairFormProps) {
   const [deviceName, setDeviceName] = useState('Tablet');
   const [confirmationCode, setConfirmationCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [invitationRejections, setInvitationRejections] = useState(0);
   const [coolingDown, setCoolingDown] = useState(false);
+  /** Set just before the network request leaves; unmount may only cancel before this. */
+  const sent = useRef(false);
+  const active = useRef(true);
+
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      if (sent.current) return;
+      // Deferred so StrictMode's immediate re-mount can keep this invitation alive;
+      // aborting a request that already left would orphan a redeemed device.
+      queueMicrotask(() => {
+        if (!active.current) signal?.abort();
+      });
+    };
+  }, [signal]);
 
   useEffect(() => {
     if (!coolingDown) return;
@@ -41,16 +60,22 @@ export function PairForm({ secret, signal, onPaired, onRestartRequired }: PairFo
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (busy || coolingDown || signal?.aborted) return;
+    if (busy || blocked || coolingDown || signal?.aborted) return;
     const invalid = validatePairingForm({ deviceName, confirmationCode });
     if (invalid) {
       setError(invalid);
       return;
     }
     setBusy(true);
+    onBusyChange?.(true);
     setError(null);
     try {
-      await submitPairing({ secret, confirmationCode, deviceName }, invitationRejections, signal);
+      await submitPairing(
+        { secret, confirmationCode, deviceName },
+        invitationRejections,
+        signal,
+        () => { sent.current = true; },
+      );
       if (!signal?.aborted) onPaired();
     } catch (submissionError) {
       if (signal?.aborted) return;
@@ -63,6 +88,7 @@ export function PairForm({ secret, signal, onPaired, onRestartRequired }: PairFo
       setError(submissionError instanceof Error ? submissionError.message : 'Pairing failed; try again');
     } finally {
       if (!signal?.aborted) setBusy(false);
+      onBusyChange?.(false);
     }
   }
 
@@ -105,7 +131,7 @@ export function PairForm({ secret, signal, onPaired, onRestartRequired }: PairFo
         {invitationRejections > 0 ? <p className="pair-hint">{PAIR_FRESH_QR_MESSAGE}</p> : null}
 
         <div className="pair-actions">
-          <button className="btn btn-primary" type="submit" disabled={busy || coolingDown}>
+          <button className="btn btn-primary" type="submit" disabled={busy || blocked || coolingDown}>
             <Link2 size={16} aria-hidden="true" />
             {busy ? 'Pairing…' : 'Pair'}
           </button>
@@ -118,15 +144,15 @@ export function PairForm({ secret, signal, onPaired, onRestartRequired }: PairFo
 export function Pair() {
   const [phase, setPhase] = useState<Phase>('loading');
   const [invitation, setInvitation] = useState<{ secret: string; version: number; signal: AbortSignal } | null>(null);
-  const currentRequest = useRef<AbortController | null>(null);
+  const [pairingInFlight, setPairingInFlight] = useState(false);
   const invitationVersion = useRef(0);
   const [restartMessage, setRestartMessage] = useState<string>(PAIR_RESTART_MESSAGE);
 
   useLayoutEffect(() => {
     const stop = watchPairingLinks(window, (secret) => {
-      currentRequest.current?.abort();
+      // A request that already left is never cancelled: the host redeemed the
+      // invitation and the form unmounts only its own pre-send signal.
       const controller = new AbortController();
-      currentRequest.current = controller;
       setInvitation({ secret, version: ++invitationVersion.current, signal: controller.signal });
       setPhase('form');
     });
@@ -167,6 +193,8 @@ export function Pair() {
             key={invitation.version}
             secret={invitation.secret}
             signal={invitation.signal}
+            blocked={pairingInFlight}
+            onBusyChange={setPairingInFlight}
             onPaired={handlePaired}
             onRestartRequired={handleRestartRequired}
           />

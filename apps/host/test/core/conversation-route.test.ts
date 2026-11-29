@@ -39,6 +39,8 @@ function harness(options: {
   maxMessageBytes?: number;
   snapshotFor?: (workSessionId: string) => DashboardSnapshot;
   auth?: AuthService;
+  acceptsAgent?: (agentId: string) => boolean;
+  acceptsRuntimeSession?: (runtimeSessionId: string) => boolean;
 }) {
   const sessions = new WorkSessionManager();
   // Membership-only store gate: content can be seeded even when capture is off,
@@ -53,7 +55,7 @@ function harness(options: {
   const app = fastify({ logger: false });
   const auth = options.auth ?? new AuthService([], { dataDir: join(tmpdir(), `aidash-${randomUUID()}`) });
   app.addHook('onRequest', requireAuth(auth));
-  registerRuntimeConversationRoutes(app, content, sessions);
+  registerRuntimeConversationRoutes(app, content, sessions, options.acceptsRuntimeSession);
   registerConversationRoutes(app, {
     content,
     sessions,
@@ -61,6 +63,7 @@ function harness(options: {
       const workSessionId = sessions.current()?.id ?? session.id;
       return options.snapshotFor ? options.snapshotFor(workSessionId) : snapshotFor(workSessionId);
     },
+    ...(options.acceptsAgent ? { acceptsAgent: options.acceptsAgent } : {}),
   });
   return { app, sessions, content, session };
 }
@@ -202,6 +205,29 @@ describe('GET /api/v1/agents/:id/conversation', () => {
 
     release();
     await closing;
+    await app.close();
+  });
+
+  it('returns empty content for an agent whose integration is disabled', async () => {
+    const { app, content, session } = harness({
+      captureContent: true,
+      // A disabled integration hides its agents from the projection snapshot.
+      snapshotFor: () => ({ agents: [] } as unknown as DashboardSnapshot),
+      acceptsAgent: () => false,
+      acceptsRuntimeSession: () => false,
+    });
+    content.append(session.id, RUNTIME_ID, message('m1', 'hidden prompt', '2026-11-28T10:00:00.000Z', 'prompt'));
+    expect(content.count(session.id)).toBe(1);
+
+    const agentResponse = await app.inject({ method: 'GET', url: `/api/v1/agents/${AGENT_ID}/conversation` });
+    expect(agentResponse.statusCode).toBe(200);
+    expect(agentResponse.json()).toEqual({ agentId: AGENT_ID, captureEnabled: false, entries: [] });
+    expect(agentResponse.body).not.toContain('hidden prompt');
+
+    const runtimeResponse = await app.inject({ method: 'GET', url: `/api/v1/conversations/${RUNTIME_ID}` });
+    expect(runtimeResponse.statusCode).toBe(200);
+    expect(runtimeResponse.json()).toEqual({ messages: [], nextCursor: null, availability: 'unsupported' });
+    expect(runtimeResponse.body).not.toContain('hidden prompt');
     await app.close();
   });
 

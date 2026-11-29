@@ -139,6 +139,12 @@ describe('authoritative integration enablement', () => {
         payload: { integrationId: 'claude', enabled: false, approved: true },
       });
       expect(response.statusCode).toBe(200);
+      const hidden = await snapshot();
+      const claudeAgentId = first.agents.find((agent) => agent.name === 'Claude Code orchestrator')?.id;
+      expect(claudeAgentId).toBeDefined();
+      expect(hidden.agents.some((agent) => agent.id === claudeAgentId)).toBe(false);
+      expect(hidden.samples.some((sample) => sample.agentId === claudeAgentId)).toBe(false);
+      expect(hidden.rollups.some((rollup) => rollup.scope.kind === 'agent' && rollup.scope.id === claudeAgentId)).toBe(false);
       expect((await snapshot()).recentEvents.every((event) => event.source.integrationId !== 'demo-claude-code')).toBe(true);
       const replay = (await app.inject('/api/v1/events')).json<{ events: DashboardSnapshot['recentEvents'] }>();
       expect(replay.events.some((event) => event.source.integrationId === 'demo-opencode')).toBe(true);
@@ -156,6 +162,25 @@ describe('authoritative integration enablement', () => {
       expect(second.recentEvents.some((event) => event.source.integrationId === 'demo-opencode')).toBe(true);
       expect(second.recentEvents.every((event) => event.source.integrationId !== 'demo-claude-code')).toBe(true);
       expect(second.agents.some((agent) => agent.name === 'Claude Code orchestrator')).toBe(false);
+    } finally {
+      await app.close();
+      for (const file of ['devices.json', 'settings.json']) rmSync(join(dataDir, file), { force: true });
+      rmdirSync(dataDir);
+    }
+  });
+
+  it('does not report automatic connections before the user enables a tool', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'aidash-fresh-install-'));
+    const app = await buildHost({ mode: 'demo', demoScenario: 'solo', dataDir });
+    try {
+      const listed = (await app.inject('/api/v1/integrations')).json<{
+        connections: Connection[];
+        detected: { integrationId: string }[];
+      }>();
+      // Auto-supervised adapters must not count as user-enabled integrations, or
+      // the first-run setup wizard never opens on a fresh install.
+      expect(listed.connections).toEqual([]);
+      expect(listed.detected.length).toBeGreaterThan(0);
     } finally {
       await app.close();
       for (const file of ['devices.json', 'settings.json']) rmSync(join(dataDir, file), { force: true });

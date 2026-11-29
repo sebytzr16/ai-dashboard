@@ -34,6 +34,9 @@ export class RealtimeHub {
     private readonly heartbeatMs = 25_000,
     batchMs = 300,
     private readonly metrics: (() => readonly MetricSample[]) | null = null,
+    private readonly acceptsAgent: ((agentId: Id) => boolean) | null = null,
+    private readonly acceptsSample: ((sample: MetricSample) => boolean) | null = null,
+    private readonly acceptsAlert: ((alert: Alert) => boolean) | null = null,
   ) {
     this.flushTimer = setInterval(() => this.flush(), batchMs).unref();
     this.heartbeatTimer = setInterval(() => this.heartbeat(), heartbeatMs).unref();
@@ -112,16 +115,50 @@ export class RealtimeHub {
     }
   }
 
-  filterQueuedEvents(keep: (event: NormalizedEvent) => boolean): void {
+  filterQueuedEvents(
+    keepEvent: (event: NormalizedEvent) => boolean,
+    keepAgent?: (agentId: Id) => boolean,
+    keepSample?: (sample: MetricSample) => boolean,
+    keepAlert?: (alert: Alert) => boolean,
+  ): void {
+    const acceptsAgent = keepAgent ?? this.acceptsAgent ?? (() => true);
+    const acceptsSample = keepSample ?? this.acceptsSample ?? (() => true);
+    const acceptsAlert = keepAlert ?? this.acceptsAlert ?? (() => true);
     for (const peer of this.peers.values()) {
       peer.queue = peer.queue.flatMap((message): ServerMessage[] => {
         if (message.type === 'event.batch') {
-          const events = message.events.filter(keep);
+          const events = message.events.filter(keepEvent);
           return events.length ? [{ ...message, events }] : [];
         }
+        if (message.type === 'metric.batch') {
+          const samples = message.samples.filter(acceptsSample);
+          return samples.length ? [{ ...message, samples }] : [];
+        }
+        if (message.type === 'alert') {
+          return acceptsAlert(message.alert) ? [message] : [];
+        }
         if (message.type === 'snapshot') {
-          const recentEvents = message.snapshot.recentEvents.filter(keep);
-          return [{ ...message, snapshot: { ...message.snapshot, recentEvents } }];
+          const snapshot = message.snapshot;
+          const agents = snapshot.agents.filter((agent) => acceptsAgent(agent.id));
+          const visible = new Set(agents.map((agent) => agent.id));
+          const keepsAgent = (sample: MetricSample): boolean =>
+            (sample.scope.kind !== 'agent' || visible.has(sample.scope.id)) && acceptsSample(sample);
+          return [{
+            ...message,
+            snapshot: {
+              ...snapshot,
+              agents,
+              groups: snapshot.groups
+                .map((group) => ({ ...group, agentIds: group.agentIds.filter((id) => visible.has(id)) }))
+                .filter((group) => group.agentIds.length > 0),
+              recentEvents: snapshot.recentEvents.filter(keepEvent),
+              samples: snapshot.samples.filter(keepsAgent),
+              alerts: snapshot.alerts.filter(acceptsAlert),
+              notes: snapshot.notes.filter((note) => note.agentId === undefined || visible.has(note.agentId)),
+              rollups: snapshot.rollups.filter((rollup) =>
+                rollup.scope.kind !== 'agent' || visible.has(rollup.scope.id)),
+            },
+          }];
         }
         return [message];
       });
@@ -130,6 +167,7 @@ export class RealtimeHub {
 
   publishAlert(alert: Alert, hostSequence: number): void {
     if (this.isClosing()) return;
+    if (this.acceptsAlert && !this.acceptsAlert(alert)) return;
     for (const [socket, peer] of this.peers) {
       if (peer.cursor?.workSessionId === alert.workSessionId) this.send(socket, { type: 'alert', alert, hostSequence });
     }
@@ -212,7 +250,9 @@ export class RealtimeHub {
     }
     const current = peer.cursor.workSessionId;
     const fresh = samples.filter((sample) =>
-      sample.workSessionId === current && sample.periodEnd > peer.metricWatermark);
+      sample.workSessionId === current &&
+      sample.periodEnd > peer.metricWatermark &&
+      (!this.acceptsSample || this.acceptsSample(sample)));
     if (fresh.length === 0) return;
     let watermark = peer.metricWatermark;
     for (const sample of fresh) {

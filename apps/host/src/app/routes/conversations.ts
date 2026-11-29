@@ -9,6 +9,7 @@ export function registerConversationRoutes(
   app: FastifyInstance,
   content?: ContentStore,
   sessions?: WorkSessionManager,
+  acceptsRuntimeSession?: (runtimeSessionId: string) => boolean,
 ): void {
   app.get<{ Params: { id: string }; Querystring: { cursor?: string; limit?: string } }>(
     '/api/v1/conversations/:id',
@@ -34,6 +35,9 @@ export function registerConversationRoutes(
       }
       const current = sessions?.current() ?? null;
       if (!content || !current) {
+        return { messages: [], nextCursor: null, availability: 'unsupported' };
+      }
+      if (acceptsRuntimeSession && !acceptsRuntimeSession(id)) {
         return { messages: [], nextCursor: null, availability: 'unsupported' };
       }
       // Content reads are scoped to the active WorkSession; the store re-checks consent on read.

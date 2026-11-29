@@ -18,6 +18,7 @@ export interface EventBusStats {
 }
 
 interface UsageSemantic {
+  integrationId: string;
   mode: 'cumulative' | 'delta' | 'snapshot';
   fingerprint: string;
   total: number;
@@ -130,6 +131,17 @@ export class EventBus {
     this.stats.lateDiscarded += previousSize - this.queue.length;
   }
 
+  /**
+   * Forgets duplicate-detection watermarks whose integration is rejected by
+   * `keep`. After a disable, the next cumulative observation from that source
+   * must be accepted and re-baselined instead of being treated as a duplicate.
+   */
+  forgetUsage(keep: (integrationId: string) => boolean): void {
+    for (const [key, semantic] of [...this.usageSeen]) {
+      if (!keep(semantic.integrationId)) this.usageSeen.delete(key);
+    }
+  }
+
   /** Called after closing blocks ingestion and before a new session can start. */
   purge(): void {
     this.queue = [];
@@ -205,6 +217,7 @@ export class EventBus {
     return {
       key,
       value: {
+        integrationId: event.source.integrationId,
         mode: payload.usageMode,
         fingerprint: [payload.inputTokens, payload.outputTokens, payload.cacheReadTokens,
           payload.cacheWriteTokens, payload.reasoningTokens, payload.usageMode].join('|'),

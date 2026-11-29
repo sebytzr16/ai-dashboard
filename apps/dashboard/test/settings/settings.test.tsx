@@ -55,15 +55,20 @@ describe('integration rows', () => {
 });
 
 describe('integrations card', () => {
-  it('offers a disable switch for a host catalog tool running without discovery or snapshot tools', () => {
-    const data = { ...enabledFixture, detected: [], discovery: 'degraded' as const };
+  it('enables a known host catalog tool when discovery is degraded and nothing is connected', () => {
+    const data = { ...enabledFixture, connections: [], detected: [], discovery: 'degraded' as const };
+    const rows = buildIntegrationRows(data, []);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.enabled).toBe(false);
+    expect(rows[0]?.state).toBe('unknown');
+    expect(rows[0]?.canToggle).toBe(true);
+
     const html = renderToStaticMarkup(
       <IntegrationsCard data={data} fallback={[]} loading={false} error={null} onRefresh={noop} />,
     );
-    expect(html).toContain('aria-label="Disable Claude Code"');
-    expect(html).toContain('aria-checked="true"');
+    expect(html).toContain('aria-label="Enable Claude Code"');
+    expect(html).toContain('aria-checked="false"');
     expect(html).not.toContain('disabled=""');
-    expect(buildIntegrationRows({ ...data, connections: [] }, [])[0]?.canToggle).toBe(false);
   });
 
   it('offers Rescan and never an Add Coding Tool action that edits tool configs', () => {
