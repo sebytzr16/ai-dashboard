@@ -22,6 +22,23 @@ vi.mock('../../src/store', () => ({
 
 const overviewCss = readFileSync(new URL('../../src/screens/overview/overview.css', import.meta.url), 'utf8');
 
+/** Whole `@media (min-width: Npx)` block, braces included, or '' if absent. */
+function mediaBlock(minWidth: number): string {
+  const marker = `@media (min-width: ${minWidth}px)`;
+  const start = overviewCss.indexOf(marker);
+  if (start === -1) return '';
+  const open = overviewCss.indexOf('{', start);
+  let depth = 0;
+  for (let index = open; index < overviewCss.length; index += 1) {
+    if (overviewCss[index] === '{') depth += 1;
+    if (overviewCss[index] === '}') {
+      depth -= 1;
+      if (depth === 0) return overviewCss.slice(start, index + 1);
+    }
+  }
+  return overviewCss.slice(start);
+}
+
 const WORK_SESSION = {
   id: 'ws1',
   startedAt: '2026-11-28T09:00:00.000Z',
@@ -143,6 +160,28 @@ describe('fit-to-viewport root', () => {
   });
 });
 
+describe('landscape body row', () => {
+  it('puts the timeline in the right-hand column beside the panels at tablet width', () => {
+    const landscape = mediaBlock(1100);
+    expect(landscape).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\) minmax\(280px, 340px\)/);
+    expect(landscape).toMatch(/grid-template-rows:\s*auto minmax\(0, 1fr\)/);
+    // KPI row spans both columns; panels sit left of the timeline in the body row.
+    expect(landscape).toMatch(/grid-template-areas:\s*"stats stats"\s*"panels timeline"/);
+  });
+
+  it('assigns panels and the timeline to those body-row areas', () => {
+    expect(overviewCss).toMatch(/\.page\.overview-fit > \.overview-panels \{[^}]*grid-area: panels/);
+    expect(overviewCss).toMatch(/\.page\.overview-fit \.overview-timeline \{[^}]*grid-area: timeline/);
+    // FIT-3 regression: a later grid-row/grid-column on the strip moved it under
+    // the panels into an implicit row and squeezed every panel cell.
+    expect(overviewCss).not.toMatch(/\.overview-timeline[^{}]*\{[^}]*grid-(row|column):/);
+  });
+
+  it('keeps the portrait default stacking the strip under the panels', () => {
+    expect(overviewCss).toMatch(/\.page\.overview-fit \{[^}]*grid-template-areas:\s*"stats"\s*"panels"\s*"timeline"/);
+  });
+});
+
 describe('compact KPI tiles', () => {
   it('renders all six tiles in compact mode', () => {
     holder.state = storeState({
@@ -159,6 +198,20 @@ describe('compact KPI tiles', () => {
   it('keeps the default tile density for other screens', () => {
     holder.state = storeState();
     expect(renderToStaticMarkup(<StatRow />)).not.toContain('data-compact');
+  });
+
+  it('renders the compact sparkline at a fixed 56x28 box instead of a squashed strip', () => {
+    const base = Date.UTC(2026, 10, 28, 10, 0, 0);
+    holder.state = storeState({
+      series: {
+        'totalTokens|workSession:ws1': [{ t: base + 1000, v: 1000 }, { t: base + 2000, v: 5000 }],
+        'tokensPerSecond|workSession:ws1': [{ t: base + 1000, v: 4 }, { t: base + 2000, v: 9 }],
+      },
+    });
+    const html = renderToStaticMarkup(<StatRow compact />);
+    expect((html.match(/width="56"/g) ?? [])).toHaveLength(2);
+    expect((html.match(/height="28"/g) ?? [])).toHaveLength(2);
+    expect(overviewCss).toMatch(/\.stat-spark svg,[^}]*width: 56px;\s*height: 28px;/);
   });
 });
 
