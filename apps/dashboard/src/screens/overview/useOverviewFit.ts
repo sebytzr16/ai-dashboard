@@ -59,6 +59,7 @@ export function useOverviewFit<T extends HTMLElement>(): {
     // Observe the banners above the screen (demo/reconnect notices change the
     // available height); observing the root itself would feed its own resize back.
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    const main = root.parentElement;
     const banners = main?.querySelector<HTMLElement>('.shell-banners');
     observer?.observe(banners ?? main ?? root);
 
