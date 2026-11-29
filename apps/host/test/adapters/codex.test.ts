@@ -342,6 +342,26 @@ describe('CodexAdapter', () => {
     expect(JSON.stringify(events)).not.toContain('last_agent_message');
   });
 
+  it('announces a model switched back to an earlier one with distinct event ids', async () => {
+    const home = await makeHome('codex-model-switch-back');
+    const file = await emptyRollout(home);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    await appendFile(file, [
+      sessionMetaLine('2026-11-28T09:00:00.000Z'),
+      turnContextLine('m-1', '2026-11-28T09:00:01.000Z', 2),
+      turnContextLine('m-2', '2026-11-28T09:00:02.000Z', 3),
+      turnContextLine('m-1', '2026-11-28T09:00:03.000Z', 4),
+    ].map(jsonLine).join(''), 'utf8');
+
+    const statuses = eventsOfType(await adapter.collect(), 'agent.status');
+    expect(statuses.length).toBeGreaterThanOrEqual(2);
+    expect(statuses.map((event) => event.payload.model).at(-1)).toBe('m-1');
+    expect(new Set(statuses.map((event) => event.eventId)).size).toBe(statuses.length);
+  });
+
   it('ends a session discovered from a backfilled rollout at its completed status', async () => {
     const home = await makeHome('codex-turn-backfill');
     const { options } = makeConnection({ startedAt: BOUNDARY });

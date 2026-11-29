@@ -514,7 +514,7 @@ export class CodexAdapter implements Adapter {
         name: state.name,
         model: line.model,
       }, {
-        eventId: `agent:${runtimeSessionId}:model:${line.model}`,
+        eventId: `agent:${runtimeSessionId}:model:${line.model}:${timestamp}`,
         sourceTimestamp: timestamp,
         projectId: state.projectId,
         runtimeSessionId,
