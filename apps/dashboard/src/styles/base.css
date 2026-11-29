@@ -46,7 +46,12 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2) var(--space-3);
-  padding: var(--space-2) var(--space-4);
+  /* Safe areas: 0 in a normal tab, real insets when the tablet runs us fullscreen/standalone. */
+  padding:
+    max(var(--space-2), env(safe-area-inset-top))
+    max(var(--space-4), env(safe-area-inset-right))
+    var(--space-2)
+    max(var(--space-4), env(safe-area-inset-left));
   background: var(--canvas-raised);
   background: color-mix(in srgb, var(--canvas-raised) 92%, transparent);
   backdrop-filter: blur(10px);
@@ -71,8 +76,11 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  padding: var(--space-2) var(--space-3);
-  padding-bottom: max(var(--space-2), env(safe-area-inset-bottom));
+  padding:
+    var(--space-2)
+    max(var(--space-3), env(safe-area-inset-right))
+    max(var(--space-2), env(safe-area-inset-bottom))
+    max(var(--space-3), env(safe-area-inset-left));
   background: var(--canvas-raised);
   background: color-mix(in srgb, var(--canvas-raised) 94%, transparent);
   backdrop-filter: blur(10px);
@@ -161,7 +169,9 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   .shell-done-wide { display: inline-flex; }
   .shell-top {
     flex-wrap: nowrap;
-    padding-inline: var(--space-3);
+    padding-inline:
+      max(var(--space-3), env(safe-area-inset-left))
+      max(var(--space-3), env(safe-area-inset-right));
   }
   .shell-top .shell-project-select { max-width: 9.5rem; }
   .shell-tabs {

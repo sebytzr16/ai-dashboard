@@ -1,0 +1,272 @@
+// @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ReactElement } from 'react';
+import { act } from 'react-dom/test-utils';
+import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
+import { FullscreenButton } from '../../src/app/AppShell';
+import { useWakeLock } from '../../src/lib/kiosk';
+import { SessionCard } from '../../src/screens/settings/cards/SessionCard';
+import { settingsFixture } from '../settings/fixtures';
+
+vi.mock('../../src/screens/settings/api', () => ({
+  loadCurrentWorkSession: vi.fn(() => Promise.resolve({ workSession: null })),
+  endCurrentWorkSession: vi.fn(),
+  updateSettings: vi.fn(),
+}));
+
+interface FullscreenState {
+  requests: number;
+  exits: number;
+  element: Element | null;
+  options: FullscreenOptions | undefined;
+}
+
+function installFullscreen(enabled = true): FullscreenState {
+  const state: FullscreenState = { requests: 0, exits: 0, element: null, options: undefined };
+  Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, get: () => enabled });
+  Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => state.element });
+  Object.defineProperty(document.documentElement, 'requestFullscreen', {
+    configurable: true,
+    value: async (options?: FullscreenOptions) => {
+      state.requests += 1;
+      state.options = options;
+      state.element = document.documentElement;
+      document.dispatchEvent(new Event('fullscreenchange'));
+    },
+  });
+  Object.defineProperty(document, 'exitFullscreen', {
+    configurable: true,
+    value: async () => {
+      state.exits += 1;
+      state.element = null;
+      document.dispatchEvent(new Event('fullscreenchange'));
+    },
+  });
+  return state;
+}
+
+function installMatchMedia(matches: (query: string) => boolean = () => false): void {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: (query: string): MediaQueryList => ({
+      matches: matches(query),
+      media: query,
+      onchange: null,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => false,
+    }),
+  });
+}
+
+interface WakeLockMock {
+  request: ReturnType<typeof vi.fn>;
+  releaseHandlers: (() => void)[];
+}
+
+function installWakeLock(secure = true): WakeLockMock {
+  const releaseHandlers: (() => void)[] = [];
+  const sentinel = {
+    type: 'screen' as const,
+    released: false,
+    onrelease: null,
+    release: vi.fn(async () => undefined),
+    addEventListener: (type: string, listener: () => void): void => {
+      if (type === 'release') releaseHandlers.push(listener);
+    },
+    removeEventListener: () => undefined,
+    dispatchEvent: () => true,
+  };
+  const request = vi.fn(async () => sentinel);
+  Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: { request } });
+  Object.defineProperty(window, 'isSecureContext', { configurable: true, get: () => secure });
+  return { request, releaseHandlers };
+}
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeAll(() => {
+  // React 18 only enables act() when the test environment opts in.
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+});
+
+beforeEach(() => {
+  Reflect.deleteProperty(navigator, 'wakeLock');
+  Reflect.deleteProperty(document, 'fullscreenEnabled');
+  Reflect.deleteProperty(document, 'fullscreenElement');
+  Reflect.deleteProperty(document.documentElement, 'requestFullscreen');
+  Reflect.deleteProperty(document, 'exitFullscreen');
+  Object.defineProperty(window, 'isSecureContext', { configurable: true, get: () => false });
+
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  window.localStorage.clear();
+});
+
+afterEach(() => {
+  act(() => {
+    root.unmount();
+  });
+  container.remove();
+});
+
+async function render(node: ReactElement): Promise<void> {
+  await act(async () => {
+    root.render(node);
+  });
+}
+
+async function click(element: HTMLElement): Promise<void> {
+  await act(async () => {
+    element.click();
+  });
+}
+
+function buttonByLabel(label: string): HTMLElement | null {
+  return container.querySelector<HTMLElement>(`button[aria-label="${label}"]`);
+}
+
+describe('fullscreen toggle', () => {
+  it('enters fullscreen, flips its label and stores the choice', async () => {
+    const fs = installFullscreen(true);
+    installMatchMedia();
+    await render(<FullscreenButton />);
+
+    const enter = buttonByLabel('Enter full screen');
+    expect(enter).not.toBeNull();
+    await click(enter as HTMLElement);
+
+    expect(fs.requests).toBe(1);
+    expect(fs.options?.navigationUI).toBe('hide');
+    expect(window.localStorage.getItem('aidash.fullscreen')).toBe('1');
+
+    const exit = buttonByLabel('Exit full screen');
+    expect(exit).not.toBeNull();
+    await click(exit as HTMLElement);
+
+    expect(fs.exits).toBe(1);
+    expect(window.localStorage.getItem('aidash.fullscreen')).toBe('0');
+    expect(buttonByLabel('Enter full screen')).not.toBeNull();
+  });
+
+  it('is hidden when the browser reports no fullscreen support', async () => {
+    installFullscreen(false);
+    installMatchMedia();
+    await render(<FullscreenButton />);
+    expect(container.querySelector('button')).toBeNull();
+  });
+
+  it('is hidden when the page already runs as an installed app', async () => {
+    installFullscreen(true);
+    installMatchMedia((query) => query === '(display-mode: standalone)');
+    await render(<FullscreenButton />);
+    expect(container.querySelector('button')).toBeNull();
+  });
+
+  it('re-enters from the stored preference on the first pointerdown only', async () => {
+    const fs = installFullscreen(true);
+    installMatchMedia();
+    window.localStorage.setItem('aidash.fullscreen', '1');
+    await render(<FullscreenButton />);
+    expect(fs.requests).toBe(0);
+
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(fs.requests).toBe(1);
+
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(fs.requests).toBe(1);
+  });
+
+  it('does not re-enter when the stored preference is off', async () => {
+    const fs = installFullscreen(true);
+    installMatchMedia();
+    window.localStorage.setItem('aidash.fullscreen', '0');
+    await render(<FullscreenButton />);
+
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(fs.requests).toBe(0);
+  });
+});
+
+function WakeProbe({ enabled }: { enabled: boolean }) {
+  const status = useWakeLock(enabled);
+  return <output data-available={String(status.available)} data-active={String(status.active)} />;
+}
+
+describe('screen wake lock', () => {
+  it('requests the lock while visible and re-acquires it after the page becomes visible again', async () => {
+    const wake = installWakeLock(true);
+    let visibility: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+
+    await render(<WakeProbe enabled />);
+    expect(wake.request).toHaveBeenCalledTimes(1);
+    expect(wake.request).toHaveBeenCalledWith('screen');
+    expect(container.querySelector('output')?.dataset.active).toBe('true');
+
+    visibility = 'hidden';
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      for (const release of wake.releaseHandlers) release();
+    });
+
+    visibility = 'visible';
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(wake.request).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not request the lock when the preference is off', async () => {
+    const wake = installWakeLock(true);
+    await render(<WakeProbe enabled={false} />);
+    expect(wake.request).not.toHaveBeenCalled();
+  });
+});
+
+describe('settings display rows', () => {
+  it('shows the plain-HTTP note and the full screen instructions', async () => {
+    installMatchMedia();
+    await render(<SessionCard settings={settingsFixture} snapshotSession={null} onSaved={() => undefined} />);
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Keep screen on');
+    expect(text).toContain('Not available on plain HTTP');
+    expect(text).toContain('Add to Home screen');
+    expect(text).toContain('Install');
+  });
+
+  it('keeps the default on and persists the toggle', async () => {
+    installMatchMedia();
+    await render(<SessionCard settings={settingsFixture} snapshotSession={null} onSaved={() => undefined} />);
+
+    const toggle = container.querySelector<HTMLButtonElement>('button[aria-label="Keep screen on"]');
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute('aria-checked')).toBe('true');
+    await click(toggle as HTMLButtonElement);
+    expect(window.localStorage.getItem('aidash.keepAwake')).toBe('0');
+    expect(toggle?.getAttribute('aria-checked')).toBe('false');
+  });
+});
+
+describe('kiosk shell entry points', () => {
+  it('ships a manifest link and safe-area viewport in index.html', () => {
+    const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
+    expect(html).toContain('rel="manifest" href="/manifest.webmanifest"');
+    expect(html).toContain('name="mobile-web-app-capable" content="yes"');
+    expect(html).toContain('viewport-fit=cover');
+    expect(html).toContain('rel="apple-touch-icon"');
+  });
+});

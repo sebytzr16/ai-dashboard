@@ -5,6 +5,10 @@ import {
   ConfirmDialog, EmptyState, MeasuredValue, Panel, Tag, formatClock, formatDuration,
 } from '../../../components/ui';
 import { useDashboard } from '../../../store';
+import {
+  isWakeLockAvailable, useKeepAwakePreference, useWakeLockActive, wakeLockStatusText,
+} from '../../../lib/kiosk';
+import type { WakeLockStatus } from '../../../lib/kiosk';
 import { endCurrentWorkSession, loadCurrentWorkSession } from '../api';
 import { elapsedMs, workSessionStatusLabel } from '../logic';
 import { useNow } from '../useNow';
@@ -42,6 +46,10 @@ export function SessionCard({ settings, snapshotSession, onSaved }: SessionCardP
   const [ending, setEnding] = useState(false);
   const [endError, setEndError] = useState<string | null>(null);
   const [endSuccess, setEndSuccess] = useState<string | null>(null);
+
+  const keepAwake = useKeepAwakePreference();
+  const wakeLockActive = useWakeLockActive();
+  const wakeLockStatus: WakeLockStatus = { available: isWakeLockAvailable(), active: wakeLockActive };
 
   useEffect(() => {
     let cancelled = false;
@@ -181,6 +189,29 @@ export function SessionCard({ settings, snapshotSession, onSaved }: SessionCardP
           <p className="settings-info xs muted">
             Charts repaint at most once per second. This host stores no custom chart refresh rate, so the cadence stays fixed.
           </p>
+        </div>
+
+        <hr className="divider" />
+
+        <div className="session-display">
+          <span className="settings-row-title">Wall tablet</span>
+          <SettingToggle
+            title="Keep screen on"
+            help="Holds a screen wake lock while this page is visible so the dashboard tablet does not sleep. On by default."
+            checked={keepAwake.enabled}
+            onChange={keepAwake.setEnabled}
+          />
+          <p className={`settings-row-help${wakeLockStatus.available ? '' : ' settings-reason'}`} role="status">
+            {wakeLockStatusText(wakeLockStatus, keepAwake.enabled)}
+          </p>
+          <div className="settings-row">
+            <span className="settings-row-text">
+              <span className="settings-row-title">Full screen</span>
+              <span className="settings-row-help">
+                Tap ⤢ in the top bar, or install the app: Chrome menu › Add to Home screen › Install (works on localhost/HTTPS).
+              </span>
+            </span>
+          </div>
         </div>
         {sessionError && activeSession ? <p className="xs muted">{`Live session lookup failed: ${sessionError}`}</p> : null}
       </div>
