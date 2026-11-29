@@ -67,4 +67,25 @@ export class EventStore {
     }
     return events;
   }
+
+  /** Drops retained events for one session only; a stale or foreign id is a no-op. */
+  clear(workSessionId: string): void {
+    if (this.workSessionId !== workSessionId) return;
+    this.ring.fill(undefined);
+    this.size = 0;
+    this.next = 0;
+    this.evictedThrough = this.throughHostSequence;
+  }
+
+  count(): number {
+    return this.size;
+  }
+
+  oldestHostSequence(): number | null {
+    return this.recent(1)[0]?.hostSequence ?? null;
+  }
+
+  highWaterMark(): number {
+    return this.throughHostSequence;
+  }
 }

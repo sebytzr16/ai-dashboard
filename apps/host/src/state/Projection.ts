@@ -1,59 +1,928 @@
 import { SCHEMA_VERSION } from '@aidash/contracts';
-import type { AgentInstance, DashboardSnapshot, NormalizedEvent, WorkSession } from '@aidash/contracts';
+import type {
+  AgentGroup, AgentInstance, AgentPayload, Alert, DashboardSnapshot, EventPayloads, EventSource, Id,
+  Measured, MetricRollup, MetricSample, MetricScope, NormalizedEvent, Note, Project, Provenance, Quality,
+  Task, TaskReview, Timestamp, UsagePayload, WorkSession, Worktree,
+} from '@aidash/contracts';
+import { orderTimeline } from './Timeline.js';
 
+/** How long a value may go unrefreshed before it is labelled stale. */
+export const DEFAULT_STALENESS_MS = 120_000;
+const MAX_AGENTS = 256;
+const MAX_TASKS = 512;
+const MAX_WORKTREES = 256;
+const MAX_ALERTS = 128;
+const MAX_NOTES = 256;
+const MAX_SAMPLES = 512;
+const MAX_USAGE_KEYS = 16;
+
+interface Tokens {
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  reasoning: number | null;
+  quality: Quality;
+  asOf: Timestamp | null;
+}
+
+interface UsageRecord {
+  mode: 'cumulative' | 'delta' | 'snapshot';
+  epoch: string;
+  attribution: 'self' | 'includes_descendants' | 'unknown';
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  reasoning: number | null;
+  quality: Quality;
+  asOf: Timestamp;
+  source: EventSource;
+  model?: string;
+  provider?: string;
+}
+
+interface AgentMetrics {
+  usage: Map<string, UsageRecord>;
+  contextUsed: Measured<number> | null;
+  contextMax: Measured<number> | null;
+  throughput: Measured<number> | null;
+  responseDuration: Measured<number> | null;
+  requests: number;
+  errors: number;
+  streamStart: { atMs: number; outputAtStart: number } | null;
+  turnStartOutput: number;
+  source: EventSource | null;
+}
+
+const EMPTY_TOKENS: Tokens = {
+  input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null,
+  quality: 'unavailable', asOf: null,
+};
+
+function timestampMs(value: Timestamp | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function qualityRank(quality: Quality): number {
+  switch (quality) {
+    case 'exact': return 0;
+    case 'derived': return 1;
+    case 'estimated': return 2;
+    case 'stale': return 3;
+    default: return 4;
+  }
+}
+
+function worseQuality(left: Quality, right: Quality): Quality {
+  return qualityRank(left) >= qualityRank(right) ? left : right;
+}
+
+function combineQuality(qualities: readonly Quality[]): Quality {
+  if (qualities.length === 0) return 'unavailable';
+  return qualities.reduce<Quality>((acc, quality) => worseQuality(acc, quality), 'exact');
+}
+
+function latestTimestamps(values: readonly (Timestamp | null)[]): Timestamp | null {
+  let best: Timestamp | null = null;
+  let bestMs = Number.NEGATIVE_INFINITY;
+  for (const value of values) {
+    const ms = timestampMs(value ?? undefined);
+    if (ms !== null && ms > bestMs) {
+      bestMs = ms;
+      best = value;
+    }
+  }
+  return best;
+}
+
+function sumNullable(left: number | null, right: number | null): number | null {
+  if (left === null && right === null) return null;
+  return (left ?? 0) + (right ?? 0);
+}
+
+function maxNullable(left: number | null, right: number | null): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.max(left, right);
+}
+
+function addTokens(target: Tokens, record: UsageRecord): Tokens {
+  return {
+    input: sumNullable(target.input, record.input),
+    output: sumNullable(target.output, record.output),
+    cacheRead: sumNullable(target.cacheRead, record.cacheRead),
+    cacheWrite: sumNullable(target.cacheWrite, record.cacheWrite),
+    reasoning: sumNullable(target.reasoning, record.reasoning),
+    quality: target.quality === 'unavailable' ? record.quality : worseQuality(target.quality, record.quality),
+    asOf: latestTimestamps([target.asOf, record.asOf]),
+  };
+}
+
+function tokensFromUsage(payload: UsagePayload, previous: UsageRecord | null, event: NormalizedEvent): UsageRecord {
+  const epoch = payload.counterEpoch ?? '0';
+  const base: Omit<UsageRecord, 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'reasoning'> = {
+    mode: payload.usageMode,
+    epoch,
+    attribution: payload.attribution ?? 'self',
+    quality: event.quality,
+    asOf: event.observedTimestamp,
+    source: event.source,
+    ...(payload.model ? { model: payload.model } : {}),
+    ...(payload.provider ? { provider: payload.provider } : {}),
+  };
+
+  if (!previous || previous.epoch !== epoch) {
+    return {
+      ...base,
+      input: payload.inputTokens, output: payload.outputTokens, cacheRead: payload.cacheReadTokens,
+      cacheWrite: payload.cacheWriteTokens, reasoning: payload.reasoningTokens,
+    };
+  }
+
+  if (payload.usageMode === 'cumulative') {
+    // Cumulative snapshots are absolute; keep the highest watermark so replays never double count.
+    return {
+      ...base,
+      input: maxNullable(previous.input, payload.inputTokens),
+      output: maxNullable(previous.output, payload.outputTokens),
+      cacheRead: maxNullable(previous.cacheRead, payload.cacheReadTokens),
+      cacheWrite: maxNullable(previous.cacheWrite, payload.cacheWriteTokens),
+      reasoning: maxNullable(previous.reasoning, payload.reasoningTokens),
+      quality: worseQuality(previous.quality, event.quality),
+    };
+  }
+
+  if (payload.usageMode === 'delta') {
+    return {
+      ...base,
+      input: sumNullable(previous.input, payload.inputTokens),
+      output: sumNullable(previous.output, payload.outputTokens),
+      cacheRead: sumNullable(previous.cacheRead, payload.cacheReadTokens),
+      cacheWrite: sumNullable(previous.cacheWrite, payload.cacheWriteTokens),
+      reasoning: sumNullable(previous.reasoning, payload.reasoningTokens),
+      quality: worseQuality(previous.quality, event.quality),
+    };
+  }
+
+  return {
+    ...base,
+    input: payload.inputTokens, output: payload.outputTokens, cacheRead: payload.cacheReadTokens,
+    cacheWrite: payload.cacheWriteTokens, reasoning: payload.reasoningTokens,
+    quality: worseQuality(previous.quality, event.quality),
+  };
+}
+
+function measuredNumber(value: number | null, quality: Quality, asOf: Timestamp | null, note: string | undefined,
+  nowMs: number, stalenessMs: number): Measured<number> {
+  if (value === null) {
+    return note ? { value: null, quality: 'unavailable', note } : { value: null, quality: 'unavailable' };
+  }
+  const age = asOf ? nowMs - (timestampMs(asOf) ?? nowMs) : null;
+  const stale = age !== null && age > stalenessMs;
+  const effective = stale ? 'stale' : quality;
+  const effectiveNote = stale
+    ? `stale: ${Math.max(1, Math.round((age ?? 0) / 1000))}s since last observation`
+    : note;
+  return {
+    value, quality: effective,
+    ...(asOf ? { asOf } : {}),
+    ...(effectiveNote ? { note: effectiveNote } : {}),
+  };
+}
+
+function measuredString(value: string | null, quality: Quality, asOf: Timestamp,
+  note: string | undefined): Measured<string> {
+  if (value === null) {
+    return note ? { value: null, quality: 'unavailable', note } : { value: null, quality: 'unavailable' };
+  }
+  return { value, quality, ...(asOf ? { asOf } : {}), ...(note ? { note } : {}) };
+}
+
+function measuredBoolean(value: boolean | null, quality: Quality, asOf: Timestamp,
+  note: string | undefined): Measured<boolean> {
+  if (value === null) {
+    return note ? { value: null, quality: 'unavailable', note } : { value: null, quality: 'unavailable' };
+  }
+  return { value, quality, ...(asOf ? { asOf } : {}), ...(note ? { note } : {}) };
+}
+
+/** Projects normalized metadata into a consistent, bounded snapshot. */
 export class Projection {
-  private readonly agents = new Map<string, AgentInstance>();
+  private readonly agents = new Map<Id, AgentInstance>();
+  private readonly metrics = new Map<Id, AgentMetrics>();
+  private readonly tasks = new Map<Id, Task>();
+  private readonly worktrees = new Map<Id, Worktree>();
+  private readonly projects = new Map<Id, Project>();
+  private readonly alerts = new Map<Id, Alert>();
+  private readonly notes: Note[] = [];
   private throughHostSequence = 0;
   private workSessionId: string | null = null;
+  private mode: 'demo' | 'live' = 'demo';
 
-  /** Extend with usage reconciliation by semantic key/epoch and non-overlapping parent/child attribution. */
+  constructor(private readonly stalenessMs = DEFAULT_STALENESS_MS) {}
+
+  setMode(mode: 'demo' | 'live'): void {
+    this.mode = mode;
+  }
+
   apply(event: NormalizedEvent): void {
     if (event.workSessionId !== this.workSessionId || event.hostSequence <= this.throughHostSequence) return;
     this.throughHostSequence = event.hostSequence;
-    if (!event.agentId || !['agent.started', 'agent.status', 'agent.idle', 'agent.stopped'].includes(event.type)) return;
-    if (!('statusProvenance' in event.payload)) return;
 
-    const previous = this.agents.get(event.agentId);
-    if (!previous && this.agents.size >= 256) return;
-    const runtimeSessionIds = new Set(previous?.runtimeSessionIds);
-    if (event.runtimeSessionId && runtimeSessionIds.size < 32) runtimeSessionIds.add(event.runtimeSessionId);
-    this.agents.set(event.agentId, {
-      ...previous,
-      id: event.agentId,
-      workSessionId: event.workSessionId,
-      connectionId: event.source.connectionId,
-      name: event.payload.name ?? previous?.name ?? event.agentId,
-      runtimeSessionIds: [...runtimeSessionIds],
-      parentAgentId: event.parentAgentId ?? previous?.parentAgentId ?? null,
-      status: event.payload.status,
-      statusProvenance: event.payload.statusProvenance,
-      lastObservedAt: event.observedTimestamp,
-      ...(event.projectId ? { projectId: event.projectId } : {}),
-      ...(event.worktreeId ? { worktreeId: event.worktreeId } : {}),
-      ...(event.payload.role ? { role: event.payload.role } : {}),
-      ...(event.payload.model ? { model: event.payload.model } : {}),
-      ...(event.payload.provider ? { provider: event.payload.provider } : {}),
-    });
+    if (event.agentId) this.touchAgent(event);
+    if (event.projectId && !this.projects.has(event.projectId)) {
+      this.projects.set(event.projectId, {
+        id: event.projectId,
+        name: event.projectId,
+        provenance: { quality: 'derived', method: 'inferred', note: 'observed in normalized events', asOf: event.observedTimestamp },
+      });
+    }
+
+    switch (event.type) {
+      case 'agent.started':
+      case 'agent.status':
+      case 'agent.idle':
+      case 'agent.stopped':
+        this.applyAgent(event, event.payload as AgentPayload);
+        break;
+      case 'task.assigned':
+      case 'task.started':
+      case 'task.updated':
+      case 'task.blocked':
+      case 'task.completed':
+      case 'task.failed':
+        this.applyTask(event);
+        break;
+      case 'review.requested':
+      case 'review.passed':
+      case 'review.rejected':
+        this.applyReview(event);
+        break;
+      case 'git.changed':
+        this.applyGit(event);
+        break;
+      case 'metric.usage':
+        this.applyUsage(event, event.payload as UsagePayload);
+        break;
+      case 'metric.context':
+        this.applyContext(event, event.payload as EventPayloads['metric.context']);
+        break;
+      case 'response.started':
+      case 'response.delta':
+      case 'response.completed':
+        this.applyResponse(event);
+        break;
+      case 'tool.failed':
+        this.metricsFor(event.agentId, event.workSessionId).errors++;
+        break;
+      default:
+        break;
+    }
   }
 
   /** Clears session-scoped state, retaining the host high-water mark. */
   reset(workSessionId: string | null): void {
     this.agents.clear();
+    this.metrics.clear();
+    this.tasks.clear();
+    this.worktrees.clear();
+    this.projects.clear();
+    this.alerts.clear();
+    this.notes.length = 0;
     this.workSessionId = workSessionId;
   }
 
-  snapshot(workSession: WorkSession | null, recentEvents: readonly NormalizedEvent[]): DashboardSnapshot {
+  applyAlert(alert: Alert): void {
+    if (alert.workSessionId !== this.workSessionId) return;
+    this.alerts.delete(alert.id);
+    this.alerts.set(alert.id, alert);
+    while (this.alerts.size > MAX_ALERTS) {
+      const oldest = this.alerts.keys().next().value;
+      if (oldest === undefined) break;
+      this.alerts.delete(oldest);
+    }
+  }
+
+  acknowledgeAlert(alertId: Id): Alert | null {
+    const alert = this.alerts.get(alertId);
+    if (!alert) return null;
+    const next = { ...alert, acknowledged: true };
+    this.alerts.set(alertId, next);
+    return next;
+  }
+
+  addNote(text: string, scope: { workSessionId: Id; agentId?: Id; taskId?: Id; projectId?: Id }): Note | null {
+    if (scope.workSessionId !== this.workSessionId) return null;
+    if (this.notes.length >= MAX_NOTES || text.length === 0) return null;
+    const note: Note = {
+      id: `note:${this.notes.length + 1}:${Date.now()}`,
+      createdAt: new Date().toISOString(),
+      text: text.slice(0, 2000),
+      workSessionId: scope.workSessionId,
+      ...(scope.agentId ? { agentId: scope.agentId } : {}),
+      ...(scope.taskId ? { taskId: scope.taskId } : {}),
+      ...(scope.projectId ? { projectId: scope.projectId } : {}),
+    };
+    this.notes.push(note);
+    return note;
+  }
+
+  agentList(): AgentInstance[] {
+    return [...this.agents.values()];
+  }
+
+  isEmpty(): boolean {
+    return this.agents.size === 0 && this.metrics.size === 0 && this.tasks.size === 0 &&
+      this.worktrees.size === 0 && this.projects.size === 0 && this.alerts.size === 0 && this.notes.length === 0;
+  }
+
+  count(): number {
+    return this.agents.size + this.tasks.size + this.worktrees.size + this.projects.size + this.alerts.size + this.notes.length;
+  }
+
+  snapshot(
+    workSession: WorkSession | null,
+    recentEvents: readonly NormalizedEvent[],
+    samples: readonly MetricSample[] = [],
+  ): DashboardSnapshot {
     const closing = workSession?.status === 'closing';
+    const nowMs = Date.now();
+    const agents = closing ? [] : this.materializeAgents(nowMs);
+    const rollups = closing ? [] : this.buildRollups(nowMs);
+    const computedSamples = closing ? [] : this.buildSamples(nowMs);
+    const mergedSamples = closing ? [] : this.boundSamples([...computedSamples, ...samples]);
+    const tasks = closing ? [] : [...this.tasks.values()];
+    const worktrees = closing ? [] : [...this.worktrees.values()];
+    const projects = closing ? [] : [...this.projects.values()];
+    const alerts = closing ? [] : [...this.alerts.values()];
     return {
-      schemaVersion: SCHEMA_VERSION, mode: 'demo', asOf: new Date().toISOString(),
-      throughHostSequence: this.throughHostSequence, workSession,
-      integrations: [], connections: [], projects: [], runtimeSessions: [],
-      agents: closing ? [] : [...this.agents.values()], groups: [], panels: [
+      schemaVersion: SCHEMA_VERSION,
+      mode: this.mode,
+      asOf: new Date(nowMs).toISOString(),
+      throughHostSequence: this.throughHostSequence,
+      workSession,
+      integrations: [],
+      connections: [],
+      projects,
+      runtimeSessions: [],
+      agents,
+      groups: closing ? [] : this.buildGroups(agents),
+      panels: [
         { id: 'panel:1', slot: 1, target: null }, { id: 'panel:2', slot: 2, target: null },
         { id: 'panel:3', slot: 3, target: null }, { id: 'panel:4', slot: 4, target: null },
       ],
-      tasks: [], worktrees: [], alerts: [], notes: [], rollups: [], samples: [],
-      recentEvents: closing ? [] : recentEvents,
+      tasks,
+      worktrees,
+      alerts,
+      notes: closing ? [] : [...this.notes],
+      rollups,
+      samples: mergedSamples,
+      recentEvents: closing ? [] : orderTimeline(recentEvents),
     };
+  }
+
+  private touchAgent(event: NormalizedEvent): void {
+    const id = event.agentId;
+    if (!id) return;
+    const previous = this.agents.get(id);
+    if (!previous && this.agents.size >= MAX_AGENTS) return;
+    const runtimeSessionIds = new Set(previous?.runtimeSessionIds ?? []);
+    if (event.runtimeSessionId && runtimeSessionIds.size < 32) runtimeSessionIds.add(event.runtimeSessionId);
+    const projectId = event.projectId ?? previous?.projectId;
+    const worktreeId = event.worktreeId ?? previous?.worktreeId;
+    const taskId = event.taskId ?? previous?.taskId;
+    const parentId = event.parentAgentId ?? previous?.parentAgentId ?? null;
+    const agent: AgentInstance = {
+      id,
+      workSessionId: event.workSessionId,
+      connectionId: event.source.connectionId,
+      name: previous?.name ?? id,
+      runtimeSessionIds: [...runtimeSessionIds],
+      parentAgentId: parentId,
+      status: previous?.status ?? 'unknown',
+      statusProvenance: previous?.statusProvenance ?? {
+        quality: 'unavailable', method: 'unknown', note: 'no status reported', asOf: event.observedTimestamp,
+      },
+      lastObservedAt: event.observedTimestamp,
+      ...(event.parentAgentId && !previous?.parentAgentId
+        ? { parentProvenance: { quality: 'exact' as const, method: 'reported' as const, note: 'reported parent/child edge', asOf: event.observedTimestamp } }
+        : previous?.parentProvenance ? { parentProvenance: previous.parentProvenance } : {}),
+      ...(projectId ? { projectId } : {}),
+      ...(worktreeId ? { worktreeId } : {}),
+      ...(taskId ? { taskId } : {}),
+      ...(previous?.role ? { role: previous.role } : {}),
+      ...(previous?.model ? { model: previous.model } : {}),
+      ...(previous?.provider ? { provider: previous.provider } : {}),
+      ...(previous?.activity ? { activity: previous.activity } : {}),
+    };
+    this.agents.set(id, agent);
+  }
+
+  private applyAgent(event: NormalizedEvent, payload: AgentPayload): void {
+    if (!event.agentId) return;
+    const previous = this.agents.get(event.agentId);
+    this.touchAgent(event);
+    const agent = this.agents.get(event.agentId);
+    if (!agent) return;
+    const statusProvenance: Provenance = {
+      quality: payload.statusProvenance.quality,
+      method: payload.statusProvenance.method,
+      ...(payload.statusProvenance.note ? { note: payload.statusProvenance.note } : {}),
+      ...(payload.statusProvenance.asOf ? { asOf: payload.statusProvenance.asOf } : {}),
+    };
+    const role = payload.role ?? previous?.role;
+    const model = payload.model ?? previous?.model;
+    const provider = payload.provider ?? previous?.provider;
+    const activity = payload.activity ?? previous?.activity;
+    this.agents.set(event.agentId, {
+      ...agent,
+      status: payload.status,
+      statusProvenance,
+      name: payload.name ?? previous?.name ?? agent.name,
+      ...(role ? { role } : {}),
+      ...(model ? { model } : {}),
+      ...(provider ? { provider } : {}),
+      ...(activity ? { activity } : {}),
+    });
+  }
+
+  private applyTask(event: NormalizedEvent): void {
+    const id = event.taskId;
+    if (!id) return;
+    const payload = event.payload as EventPayloads['task.assigned'];
+    const previous = this.tasks.get(id);
+    if (!previous && this.tasks.size >= MAX_TASKS) return;
+
+    let status: Task['status'] = previous?.status ?? 'unknown';
+    switch (event.type) {
+      case 'task.assigned': status = 'queued'; break;
+      case 'task.started': status = 'active'; break;
+      case 'task.blocked': status = 'blocked'; break;
+      case 'task.completed': status = 'completed'; break;
+      case 'task.failed': status = 'failed'; break;
+      case 'task.updated': status = previous?.status ?? 'active'; break;
+      default: break;
+    }
+
+    const assignedAt = event.type === 'task.assigned' ? event.observedTimestamp : previous?.assignedAt;
+    const startedAt = event.type === 'task.started' ? event.observedTimestamp : previous?.startedAt;
+    const completedAt = event.type === 'task.completed' || event.type === 'task.failed'
+      ? event.observedTimestamp : previous?.completedAt;
+    const stage = payload.stage ?? previous?.stage;
+    const ownerAgentId = payload.ownerAgentId ?? previous?.ownerAgentId;
+    const projectId = event.projectId ?? previous?.projectId;
+    const worktreeId = event.worktreeId ?? previous?.worktreeId;
+    const dependsOnTaskIds = payload.dependsOnTaskIds ?? previous?.dependsOnTaskIds;
+    const waitingForAgentId = payload.waitingForAgentId ?? previous?.waitingForAgentId;
+    const relationshipProvenance = payload.relationshipProvenance ?? previous?.relationshipProvenance;
+    const blockingReason = event.type === 'task.blocked' && payload.reason ? payload.reason : previous?.blockingReason;
+
+    this.tasks.set(id, {
+      id,
+      workSessionId: event.workSessionId,
+      title: payload.title ?? previous?.title ?? id,
+      status,
+      // Stages are shown only when a source reports them; never inferred from status.
+      ...(stage ? { stage } : {}),
+      ...(ownerAgentId ? { ownerAgentId } : {}),
+      ...(projectId ? { projectId } : {}),
+      ...(worktreeId ? { worktreeId } : {}),
+      ...(assignedAt ? { assignedAt } : {}),
+      ...(startedAt ? { startedAt } : {}),
+      ...(completedAt ? { completedAt } : {}),
+      ...(previous?.milestones ? { milestones: previous.milestones } : {}),
+      ...(previous?.reviews ? { reviews: previous.reviews } : {}),
+      ...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
+      ...(waitingForAgentId ? { waitingForAgentId } : {}),
+      ...(relationshipProvenance ? { relationshipProvenance } : {}),
+      ...(blockingReason ? { blockingReason } : {}),
+    });
+    if (event.type === 'task.failed') this.metricsFor(event.agentId ?? ownerAgentId, event.workSessionId).errors++;
+  }
+
+  private applyReview(event: NormalizedEvent): void {
+    const id = event.taskId;
+    if (!id) return;
+    const payload = event.payload as EventPayloads['review.requested'];
+    const previous = this.tasks.get(id);
+    if (!previous) return;
+    const status: TaskReview['status'] = event.type === 'review.requested' ? 'requested'
+      : event.type === 'review.passed' ? 'passed' : 'rejected';
+    const review: TaskReview = {
+      status,
+      ...(payload.reviewerAgentId ? { reviewerAgentId: payload.reviewerAgentId } : {}),
+      ...(payload.escalationAgentId ? { escalatedToAgentId: payload.escalationAgentId } : {}),
+      timestamp: event.observedTimestamp,
+      provenance: payload.provenance,
+    };
+    const reviews = [...(previous.reviews ?? []), review].slice(-32);
+    const stage = payload.stage ?? previous.stage;
+    this.tasks.set(id, {
+      ...previous,
+      reviews,
+      ...(status === 'requested' ? { status: 'reviewing' as const } : {}),
+      ...(stage ? { stage } : {}),
+    });
+  }
+
+  private applyGit(event: NormalizedEvent): void {
+    const id = event.worktreeId;
+    if (!id) return;
+    const payload = event.payload as EventPayloads['git.changed'];
+    const previous = this.worktrees.get(id);
+    if (!previous && this.worktrees.size >= MAX_WORKTREES) return;
+    const quality = payload.attribution?.quality ?? event.quality;
+    const attribution: Provenance = payload.attribution ?? { quality, method: 'reported', asOf: event.observedTimestamp };
+    const ownerAgentId = event.agentId ?? previous?.ownerAgentId;
+    const nowMs = Date.now();
+    this.worktrees.set(id, {
+      id,
+      projectId: event.projectId ?? previous?.projectId ?? 'project:unknown',
+      ...(ownerAgentId ? { ownerAgentId } : {}),
+      attribution,
+      branch: measuredString(payload.branch, quality, event.observedTimestamp, undefined),
+      dirty: measuredBoolean(payload.dirty, quality, event.observedTimestamp, undefined),
+      changedFiles: measuredNumber(payload.changedFiles, quality, event.observedTimestamp, undefined, nowMs, this.stalenessMs),
+      insertions: measuredNumber(payload.insertions, quality, event.observedTimestamp, undefined, nowMs, this.stalenessMs),
+      deletions: measuredNumber(payload.deletions, quality, event.observedTimestamp, undefined, nowMs, this.stalenessMs),
+    });
+  }
+
+  private applyUsage(event: NormalizedEvent, payload: UsagePayload): void {
+    const id = event.agentId ?? event.runtimeSessionId;
+    if (!id) return;
+    const metrics = this.metricsFor(id, event.workSessionId);
+    const key = payload.usageKey ?? `${event.source.integrationId}:${event.source.connectionId}:${payload.model ?? ''}`;
+    const previous = metrics.usage.get(key) ?? null;
+    const next = tokensFromUsage(payload, previous, event);
+    metrics.usage.delete(key);
+    metrics.usage.set(key, next);
+    while (metrics.usage.size > MAX_USAGE_KEYS) {
+      const oldest = metrics.usage.keys().next().value;
+      if (oldest === undefined) break;
+      metrics.usage.delete(oldest);
+    }
+    metrics.source = event.source;
+    const agent = this.agents.get(id);
+    if (agent) {
+      this.agents.set(id, {
+        ...agent,
+        ...(next.model ? { model: next.model } : {}),
+        ...(next.provider ? { provider: next.provider } : {}),
+      });
+    }
+  }
+
+  private applyContext(event: NormalizedEvent, payload: EventPayloads['metric.context']): void {
+    const id = event.agentId ?? event.runtimeSessionId;
+    if (!id) return;
+    const metrics = this.metricsFor(id, event.workSessionId);
+    metrics.contextUsed = measuredNumber(
+      payload.usedTokens,
+      payload.usedTokens === null ? 'unavailable' : event.quality,
+      event.observedTimestamp,
+      payload.usedTokens === null ? 'context usage not reported' : undefined,
+      Date.now(),
+      this.stalenessMs,
+    );
+    metrics.contextMax = measuredNumber(
+      payload.maxTokens,
+      payload.maxTokens === null ? 'unavailable' : event.quality,
+      event.observedTimestamp,
+      payload.maxTokens === null ? 'context capacity not reported' : undefined,
+      Date.now(),
+      this.stalenessMs,
+    );
+  }
+
+  private applyResponse(event: NormalizedEvent): void {
+    const id = event.agentId ?? event.runtimeSessionId;
+    if (!id) return;
+    const metrics = this.metricsFor(id, event.workSessionId);
+    const payload = event.payload as EventPayloads['response.completed'];
+    const nowMs = timestampMs(event.observedTimestamp) ?? Date.now();
+    const output = this.outputTotal(metrics);
+
+    if (event.type === 'response.started' || (event.type === 'response.delta' && !metrics.streamStart)) {
+      metrics.streamStart = { atMs: nowMs, outputAtStart: output };
+      metrics.turnStartOutput = output;
+      return;
+    }
+
+    if (event.type !== 'response.completed') return;
+
+    metrics.requests++;
+    const stream = metrics.streamStart;
+    const durationMs = payload.durationMs ?? (stream ? Math.max(0, nowMs - stream.atMs) : null);
+    const outputDelta = stream ? Math.max(0, output - stream.outputAtStart) : Math.max(0, output - metrics.turnStartOutput);
+    if (durationMs !== null && durationMs > 0 && outputDelta > 0) {
+      const note = stream
+        ? 'derived: tokens/s over measured streaming interval'
+        : 'derived: average response throughput';
+      metrics.throughput = {
+        value: outputDelta / (durationMs / 1000),
+        quality: 'derived',
+        asOf: event.observedTimestamp,
+        note,
+      };
+    } else if (!metrics.throughput) {
+      metrics.throughput = { value: null, quality: 'unavailable', note: 'no measured generation interval' };
+    }
+    if (durationMs !== null) {
+      metrics.responseDuration = measuredNumber(
+        durationMs, 'derived', event.observedTimestamp, 'derived: response wall time', Date.now(), this.stalenessMs,
+      );
+    }
+    metrics.streamStart = null;
+    metrics.turnStartOutput = output;
+  }
+
+  private metricsFor(agentId: Id | undefined, workSessionId: Id): AgentMetrics {
+    const key = agentId ?? `session:${workSessionId}`;
+    const existing = this.metrics.get(key);
+    if (existing) return existing;
+    const created: AgentMetrics = {
+      usage: new Map(), contextUsed: null, contextMax: null, throughput: null, responseDuration: null,
+      requests: 0, errors: 0, streamStart: null, turnStartOutput: 0, source: null,
+    };
+    this.metrics.set(key, created);
+    return created;
+  }
+
+  private outputTotal(metrics: AgentMetrics): number {
+    let total = 0;
+    for (const record of metrics.usage.values()) total += record.output ?? 0;
+    return total;
+  }
+
+  private ownTotals(agentId: Id): Tokens {
+    const metrics = this.metrics.get(agentId);
+    if (!metrics) return { ...EMPTY_TOKENS };
+    let totals: Tokens = { ...EMPTY_TOKENS };
+    for (const record of metrics.usage.values()) totals = addTokens(totals, record);
+    return totals;
+  }
+
+  private hasInclusiveUsage(agentId: Id): boolean {
+    const metrics = this.metrics.get(agentId);
+    if (!metrics) return false;
+    for (const record of metrics.usage.values()) {
+      if (record.attribution === 'includes_descendants') return true;
+    }
+    return false;
+  }
+
+  /** True when an inclusive ancestor inside `members` already covers this agent's usage. */
+  private coveredWithin(agentId: Id, members: ReadonlySet<Id>): boolean {
+    let cursor = this.agents.get(agentId)?.parentAgentId ?? null;
+    let guard = 0;
+    while (cursor && guard++ < 64) {
+      if (members.has(cursor) && this.hasInclusiveUsage(cursor)) return true;
+      cursor = this.agents.get(cursor)?.parentAgentId ?? null;
+    }
+    return false;
+  }
+
+  private aggregate(agentIds: readonly Id[]): Tokens {
+    const members = new Set(agentIds);
+    let totals: Tokens = { ...EMPTY_TOKENS };
+    for (const id of agentIds) {
+      if (this.coveredWithin(id, members)) continue;
+      totals = addTokens(totals, this.ownTotals(id));
+    }
+    return totals;
+  }
+
+  private materializeAgents(nowMs: number): AgentInstance[] {
+    return [...this.agents.values()].map((agent) => {
+      const lastMs = timestampMs(agent.lastObservedAt ?? undefined);
+      const silentMinutes = lastMs === null ? null : Math.max(0, Math.round((nowMs - lastMs) / 60_000));
+      const stale = lastMs !== null && nowMs - lastMs > this.stalenessMs;
+      let statusProvenance: Provenance;
+      if (agent.statusProvenance.method === 'reported') {
+        statusProvenance = {
+          ...agent.statusProvenance,
+          quality: stale ? 'stale' : agent.statusProvenance.quality,
+          note: stale && silentMinutes !== null ? `stale: no activity for ${silentMinutes} min` : 'reported by source',
+        };
+      } else {
+        statusProvenance = {
+          ...agent.statusProvenance,
+          quality: stale ? 'stale' : agent.statusProvenance.quality,
+          note: silentMinutes === null
+            ? (agent.statusProvenance.note ?? 'derived: no observation time')
+            : `derived: no activity for ${silentMinutes} min`,
+        };
+      }
+      return { ...agent, statusProvenance };
+    });
+  }
+
+  private buildGroups(agents: readonly AgentInstance[]): AgentGroup[] {
+    const children = new Map<Id, AgentInstance[]>();
+    for (const agent of agents) {
+      if (!agent.parentAgentId) continue;
+      const list = children.get(agent.parentAgentId) ?? [];
+      list.push(agent);
+      children.set(agent.parentAgentId, list);
+    }
+    const groups: AgentGroup[] = [];
+    for (const [parentId, list] of children) {
+      const parent = this.agents.get(parentId);
+      const runtimeSessionIds = new Set<Id>();
+      for (const child of list) for (const id of child.runtimeSessionIds) runtimeSessionIds.add(id);
+      groups.push({
+        id: `group:${parentId}`,
+        name: parent ? `${parent.name} team` : `${parentId} team`,
+        agentIds: list.map((agent) => agent.id),
+        runtimeSessionIds: [...runtimeSessionIds],
+      });
+    }
+    return groups;
+  }
+
+  private throughputFor(agentIds: readonly Id[], nowMs: number): Measured<number> {
+    const values: number[] = [];
+    let asOf: Timestamp | null = null;
+    let quality: Quality = 'derived';
+    let note: string | undefined;
+    for (const id of agentIds) {
+      const measured = this.metrics.get(id)?.throughput;
+      if (!measured || measured.value === null) continue;
+      values.push(measured.value);
+      asOf = latestTimestamps([asOf, measured.asOf ?? null]);
+      if (measured.quality !== 'derived') quality = worseQuality(quality, measured.quality);
+      if (measured.note) note = measured.note;
+    }
+    if (values.length === 0) {
+      return { value: null, quality: 'unavailable', note: 'throughput unavailable: no measured generation interval' };
+    }
+    const value = values.reduce((sum, item) => sum + item, 0) / values.length;
+    return measuredNumber(value, quality, asOf, values.length > 1 ? 'derived: mean of per-agent throughputs' : note,
+      nowMs, this.stalenessMs);
+  }
+
+  private buildRollups(nowMs: number): MetricRollup[] {
+    const rollups: MetricRollup[] = [];
+    const agentIds = [...this.agents.keys()];
+
+    for (const id of agentIds) {
+      const metrics = this.metrics.get(id) ?? null;
+      rollups.push(this.rollup({ kind: 'agent', id }, this.ownTotals(id), [id], metrics, nowMs));
+    }
+
+    for (const group of this.buildGroups(this.materializeAgents(nowMs))) {
+      rollups.push(this.rollup({ kind: 'group', id: group.id }, this.aggregate(group.agentIds), group.agentIds, null, nowMs));
+    }
+
+    const projects = new Map<Id, Id[]>();
+    const connections = new Map<Id, Id[]>();
+    for (const agent of this.agents.values()) {
+      const projectId = agent.projectId ?? 'project:unknown';
+      const projectList = projects.get(projectId) ?? [];
+      projectList.push(agent.id);
+      projects.set(projectId, projectList);
+      const connectionList = connections.get(agent.connectionId) ?? [];
+      connectionList.push(agent.id);
+      connections.set(agent.connectionId, connectionList);
+    }
+    for (const [projectId, members] of projects) {
+      rollups.push(this.rollup({ kind: 'project', id: projectId }, this.aggregate(members), members, null, nowMs));
+    }
+    for (const [connectionId, members] of connections) {
+      rollups.push(this.rollup({ kind: 'connection', id: connectionId }, this.aggregate(members), members, null, nowMs));
+    }
+    if (this.workSessionId) {
+      rollups.push(this.rollup(
+        { kind: 'workSession', id: this.workSessionId }, this.aggregate(agentIds), agentIds, null, nowMs,
+      ));
+    }
+    return rollups;
+  }
+
+  private rollup(scope: MetricScope, totals: Tokens, agentIds: readonly Id[], metrics: AgentMetrics | null,
+    nowMs: number): MetricRollup {
+    const totalTokens = totals.input === null && totals.output === null ? null : (totals.input ?? 0) + (totals.output ?? 0);
+    const contextUsed = metrics?.contextUsed ?? null;
+    const contextMax = metrics?.contextMax ?? null;
+    const active = agentIds.filter((id) => {
+      const status = this.agents.get(id)?.status;
+      return status === 'active' || status === 'awaiting_tool' || status === 'awaiting_other_agent' || status === 'connecting';
+    }).length;
+    return {
+      scope,
+      inputTokens: measuredNumber(totals.input, totals.quality, totals.asOf, undefined, nowMs, this.stalenessMs),
+      outputTokens: measuredNumber(totals.output, totals.quality, totals.asOf, undefined, nowMs, this.stalenessMs),
+      totalTokens: measuredNumber(totalTokens, totals.quality, totals.asOf, 'sum of input and output tokens', nowMs, this.stalenessMs),
+      cacheReadTokens: measuredNumber(totals.cacheRead, totals.quality, totals.asOf, undefined, nowMs, this.stalenessMs),
+      cacheWriteTokens: measuredNumber(totals.cacheWrite, totals.quality, totals.asOf, undefined, nowMs, this.stalenessMs),
+      reasoningTokens: measuredNumber(totals.reasoning, totals.quality, totals.asOf, undefined, nowMs, this.stalenessMs),
+      tokensPerSecond: this.throughputFor(agentIds, nowMs),
+      firstTokenLatencyMs: { value: null, quality: 'unavailable', note: 'first-token timing not reported by source' },
+      responseDurationMs: metrics?.responseDuration
+        ?? { value: null, quality: 'unavailable', note: 'no completed response timing' },
+      contextUsedTokens: metrics
+        ? (contextUsed ?? { value: null, quality: 'unavailable', note: 'context usage not reported' })
+        : { value: null, quality: 'unavailable', note: 'context is per agent; not summed' },
+      contextMaxTokens: metrics
+        ? (contextMax ?? { value: null, quality: 'unavailable', note: 'context capacity not reported' })
+        : { value: null, quality: 'unavailable', note: 'context is per agent; not summed' },
+      quotaUsedPercent: { value: null, quality: 'unavailable', note: 'quota not exposed by source' },
+      cost: { value: null, quality: 'unavailable', note: 'no reported or verified price' },
+      requests: metrics
+        ? { value: metrics.requests, quality: 'derived', note: 'counted from completed responses', ...(totals.asOf ? { asOf: totals.asOf } : {}) }
+        : { value: null, quality: 'unavailable', note: 'request counts are per agent' },
+      errors: metrics
+        ? { value: metrics.errors, quality: 'derived', note: 'counted from observed failure events', ...(totals.asOf ? { asOf: totals.asOf } : {}) }
+        : { value: null, quality: 'unavailable', note: 'error counts are per agent' },
+      retries: { value: null, quality: 'unavailable', note: 'retry count not reported by source' },
+      activeAgents: { value: active, quality: 'derived', asOf: new Date(nowMs).toISOString() },
+    };
+  }
+
+  private buildSamples(nowMs: number): MetricSample[] {
+    const workSessionId = this.workSessionId;
+    if (!workSessionId) return [];
+    const samples: MetricSample[] = [];
+    const asOf = new Date(nowMs).toISOString();
+    for (const [agentId, metrics] of this.metrics) {
+      const used = metrics.contextUsed;
+      if (!used || used.value === null) continue;
+      const max = metrics.contextMax;
+      const maxValue = max?.value ?? null;
+      const known = maxValue !== null && maxValue > 0;
+      const percent = known ? ((used.value ?? 0) / (maxValue ?? 1)) * 100 : null;
+      const source = metrics.source ?? {
+        integrationId: 'derived', sourceVersion: null, connectionId: 'host', sourceSessionId: null, method: 'derived' as const,
+      };
+      samples.push({
+        workSessionId,
+        agentId,
+        metric: 'context.percent',
+        scope: { kind: 'agent', id: agentId },
+        source,
+        measurement: measuredNumber(
+          percent, percent === null ? 'unavailable' : 'derived', used.asOf ?? null,
+          percent === null ? 'context capacity not reported; percent unavailable' : 'derived from reported used and capacity',
+          nowMs, this.stalenessMs,
+        ),
+        unit: 'percent',
+        periodStart: used.asOf ?? asOf,
+        periodEnd: used.asOf ?? asOf,
+        mode: 'snapshot',
+      });
+    }
+
+    const providerTotals = new Map<string, { totals: Tokens; source: EventSource | null }>();
+    const modelTotals = new Map<string, { totals: Tokens; source: EventSource | null }>();
+    for (const [agentId, metrics] of this.metrics) {
+      if (this.coveredWithin(agentId, new Set(this.metrics.keys()))) continue;
+      for (const record of metrics.usage.values()) {
+        const provider = record.provider ?? 'unknown';
+        const model = record.model ?? 'unknown';
+        const providerEntry = providerTotals.get(provider) ?? { totals: { ...EMPTY_TOKENS }, source: metrics.source };
+        providerEntry.totals = addTokens(providerEntry.totals, record);
+        providerTotals.set(provider, providerEntry);
+        const modelEntry = modelTotals.get(model) ?? { totals: { ...EMPTY_TOKENS }, source: metrics.source };
+        modelEntry.totals = addTokens(modelEntry.totals, record);
+        modelTotals.set(model, modelEntry);
+      }
+    }
+    for (const [provider, entry] of providerTotals) {
+      samples.push(this.aggregateSample('tokens.total.byProvider', provider, entry.totals, entry.source, nowMs));
+    }
+    for (const [model, entry] of modelTotals) {
+      samples.push(this.aggregateSample('tokens.total.byModel', model, entry.totals, entry.source, nowMs));
+    }
+    return samples;
+  }
+
+  private aggregateSample(metric: string, label: string, totals: Tokens, source: EventSource | null,
+    nowMs: number): MetricSample {
+    const value = totals.input === null && totals.output === null ? null : (totals.input ?? 0) + (totals.output ?? 0);
+    const resolvedSource = source ?? {
+      integrationId: 'derived', sourceVersion: null, connectionId: 'host', sourceSessionId: null, method: 'derived' as const,
+    };
+    const asOf = totals.asOf ?? new Date(nowMs).toISOString();
+    return {
+      workSessionId: this.workSessionId ?? '',
+      metric,
+      scope: { kind: 'workSession', id: this.workSessionId ?? '' },
+      source: resolvedSource,
+      measurement: measuredNumber(value, totals.quality, totals.asOf, `aggregate for ${label}`, nowMs, this.stalenessMs),
+      unit: 'tokens',
+      periodStart: asOf,
+      periodEnd: asOf,
+      mode: 'cumulative',
+      assumptions: `leaf-reported usage grouped by ${metric.endsWith('byProvider') ? 'provider' : 'model'}`,
+    };
+  }
+
+  private boundSamples(samples: readonly MetricSample[]): MetricSample[] {
+    if (samples.length <= MAX_SAMPLES) return [...samples];
+    return [...samples].slice(samples.length - MAX_SAMPLES);
   }
 }

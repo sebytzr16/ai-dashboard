@@ -1,12 +1,21 @@
 import { isClientMessage, SCHEMA_VERSION } from '@aidash/contracts';
-import type { DashboardSnapshot, Id, ServerMessage, StreamCursor, Timestamp } from '@aidash/contracts';
+import type {
+  Alert, DashboardSnapshot, Id, MetricSample, ServerMessage, StreamCursor, Timestamp,
+} from '@aidash/contracts';
 import type { WebSocket } from 'ws';
 import type { EventStore } from '../events/EventStore.js';
+
+const MAX_CLIENTS = 16;
+const MAX_SEND_QUEUE = 128;
+const MAX_BUFFERED_BYTES = 1_048_576;
+const HELLO_DEADLINE_MS = 5000;
 
 interface Peer {
   cursor: StreamCursor | null;
   lastAck: number | null;
   deadline: number;
+  queue: string[];
+  metricWatermark: string;
 }
 
 export class RealtimeHub {
@@ -18,8 +27,9 @@ export class RealtimeHub {
     private readonly store: EventStore,
     private readonly snapshot: () => DashboardSnapshot,
     private readonly isClosing: () => boolean,
-    private readonly heartbeatMs = 20_000,
-    batchMs = 350,
+    private readonly heartbeatMs = 25_000,
+    batchMs = 300,
+    private readonly metrics: (() => readonly MetricSample[]) | null = null,
   ) {
     this.flushTimer = setInterval(() => this.flush(), batchMs).unref();
     this.heartbeatTimer = setInterval(() => this.heartbeat(), heartbeatMs).unref();
@@ -27,11 +37,13 @@ export class RealtimeHub {
 
   /** Only admitted sockets are attached. Client hello must arrive before any server data. */
   attach(socket: WebSocket): void {
-    if (this.peers.size >= 16) {
+    if (this.peers.size >= MAX_CLIENTS) {
       socket.close(1013, 'Too many clients');
       return;
     }
-    const peer: Peer = { cursor: null, lastAck: null, deadline: Date.now() + 5000 };
+    const peer: Peer = {
+      cursor: null, lastAck: null, deadline: Date.now() + HELLO_DEADLINE_MS, queue: [], metricWatermark: '',
+    };
     this.peers.set(socket, peer);
     socket.once('close', () => this.peers.delete(socket));
     socket.once('error', () => socket.terminate());
@@ -47,15 +59,7 @@ export class RealtimeHub {
           return;
         }
         if (message.type !== 'hello') throw new Error('Expected hello');
-        const current = this.snapshot();
-        this.send(socket, {
-          type: 'hello', schemaVersion: SCHEMA_VERSION, heartbeatMs: this.heartbeatMs,
-          workSessionId: current.workSession?.id ?? null, throughHostSequence: current.throughHostSequence,
-        });
-        if (!this.isClosing() && (message.lastHostSequence !== null || message.workSessionId !== null)) {
-          this.replay(socket, message);
-        }
-        this.sendSnapshot(socket, peer, current);
+        this.handleHello(socket, peer, message);
       } catch {
         this.send(socket, { type: 'error', code: 'invalid_message', message: 'Invalid stream message' });
         socket.close(1008);
@@ -74,6 +78,12 @@ export class RealtimeHub {
     }
   }
 
+  publishAlert(alert: Alert, hostSequence: number): void {
+    for (const [socket, peer] of this.peers) {
+      if (peer.cursor?.workSessionId === alert.workSessionId) this.send(socket, { type: 'alert', alert, hostSequence });
+    }
+  }
+
   close(): void {
     clearInterval(this.flushTimer);
     clearInterval(this.heartbeatTimer);
@@ -81,16 +91,32 @@ export class RealtimeHub {
     this.peers.clear();
   }
 
-  private replay(socket: WebSocket, cursor: StreamCursor): number | null {
-    const result = this.store.since(cursor);
-    if (result.kind === 'gap') {
-      const { kind: _kind, ...gap } = result;
-      this.send(socket, { type: 'gap', ...gap });
-      return null;
+  private handleHello(
+    socket: WebSocket,
+    peer: Peer,
+    hello: { workSessionId: Id | null; lastHostSequence: number | null },
+  ): void {
+    const current = this.snapshot();
+    this.send(socket, {
+      type: 'hello', schemaVersion: SCHEMA_VERSION, heartbeatMs: this.heartbeatMs,
+      workSessionId: current.workSession?.id ?? null, throughHostSequence: current.throughHostSequence,
+    });
+
+    const resumable = hello.lastHostSequence !== null || hello.workSessionId !== null;
+    if (resumable && !this.isClosing()) {
+      const result = this.store.since({ workSessionId: hello.workSessionId, lastHostSequence: hello.lastHostSequence });
+      if (result.kind === 'gap') {
+        const { kind: _kind, ...gap } = result;
+        this.send(socket, { type: 'gap', ...gap });
+      } else if (result.events.length > 0) {
+        this.send(socket, {
+          type: 'event.batch', events: result.events,
+          workSessionId: result.workSessionId, throughHostSequence: result.throughHostSequence,
+        });
+      }
     }
-    const { events, workSessionId, throughHostSequence } = result;
-    if (events.length) this.send(socket, { type: 'event.batch', events, workSessionId, throughHostSequence });
-    return throughHostSequence;
+    // A fresh snapshot always follows replay or a gap, at a consistent horizon.
+    this.sendSnapshot(socket, peer, current);
   }
 
   private flush(): void {
@@ -100,16 +126,62 @@ export class RealtimeHub {
         if (Date.now() >= peer.deadline) socket.close(1008, 'Hello required');
         continue;
       }
-      if (closing) continue;
-      const next = this.replay(socket, peer.cursor);
-      if (next === null) this.sendSnapshot(socket, peer, this.snapshot());
-      else peer.cursor.lastHostSequence = next;
+      if (closing) {
+        this.drain(socket, peer);
+        continue;
+      }
+      this.replay(socket, peer);
+      this.flushMetrics(socket, peer);
+      this.drain(socket, peer);
     }
+  }
+
+  private replay(socket: WebSocket, peer: Peer): void {
+    const cursor = peer.cursor;
+    if (!cursor) return;
+    const result = this.store.since(cursor);
+    if (result.kind === 'gap') {
+      const { kind: _kind, ...gap } = result;
+      this.send(socket, { type: 'gap', ...gap });
+      this.sendSnapshot(socket, peer, this.snapshot());
+      return;
+    }
+    if (result.events.length > 0) {
+      this.send(socket, {
+        type: 'event.batch', events: result.events,
+        workSessionId: result.workSessionId, throughHostSequence: result.throughHostSequence,
+      });
+    }
+    peer.cursor = { ...cursor, lastHostSequence: result.throughHostSequence };
+  }
+
+  private flushMetrics(socket: WebSocket, peer: Peer): void {
+    if (!this.metrics || !peer.cursor) return;
+    let samples: readonly MetricSample[];
+    try {
+      samples = this.metrics();
+    } catch {
+      return;
+    }
+    const current = peer.cursor.workSessionId;
+    const fresh = samples.filter((sample) =>
+      sample.workSessionId === current && sample.periodEnd > peer.metricWatermark);
+    if (fresh.length === 0) return;
+    let watermark = peer.metricWatermark;
+    for (const sample of fresh) {
+      if (sample.periodEnd > watermark) watermark = sample.periodEnd;
+    }
+    peer.metricWatermark = watermark;
+    this.send(socket, {
+      type: 'metric.batch', samples: fresh,
+      workSessionId: current, throughHostSequence: this.store.highWaterMark(),
+    });
   }
 
   private heartbeat(): void {
     for (const [socket, peer] of this.peers) {
       if (peer.cursor) this.send(socket, { type: 'heartbeat', sentAt: new Date().toISOString() });
+      this.drain(socket, peer);
     }
   }
 
@@ -117,11 +189,45 @@ export class RealtimeHub {
     this.send(socket, { type: 'snapshot', snapshot });
     peer.cursor = { workSessionId: snapshot.workSession?.id ?? null, lastHostSequence: snapshot.throughHostSequence };
     peer.lastAck = null;
+    peer.metricWatermark = snapshot.asOf;
   }
 
   private send(socket: WebSocket, message: ServerMessage): void {
-    if (socket.readyState !== 1) return;
-    if (socket.bufferedAmount > 1_048_576) socket.terminate();
-    else socket.send(JSON.stringify(message));
+    const peer = this.peers.get(socket);
+    if (!peer || socket.readyState !== 1) return;
+    if (peer.queue.length >= MAX_SEND_QUEUE) {
+      this.drop(socket);
+      return;
+    }
+    try {
+      peer.queue.push(JSON.stringify(message));
+    } catch {
+      this.drop(socket);
+      return;
+    }
+    this.drain(socket, peer);
+  }
+
+  private drain(socket: WebSocket, peer: Peer): void {
+    while (peer.queue.length > 0) {
+      if (socket.readyState !== 1 || socket.bufferedAmount > MAX_BUFFERED_BYTES) return;
+      const next = peer.queue.shift();
+      if (next === undefined) return;
+      try {
+        socket.send(next);
+      } catch {
+        this.drop(socket);
+        return;
+      }
+    }
+  }
+
+  private drop(socket: WebSocket): void {
+    this.peers.delete(socket);
+    try {
+      socket.terminate();
+    } catch {
+      // The socket may already be closed.
+    }
   }
 }

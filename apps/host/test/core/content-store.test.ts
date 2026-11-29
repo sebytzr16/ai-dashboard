@@ -1,0 +1,66 @@
+import { describe, expect, it } from 'vitest';
+import { ContentStore, redactText } from '../../src/privacy/ContentStore.js';
+import type { ConversationMessage } from '@aidash/contracts';
+
+function message(id: string, text: string): ConversationMessage {
+  return { id, kind: 'response', observedAt: '2026-11-28T10:00:00.000Z', text, state: 'complete' };
+}
+
+describe('ContentStore', () => {
+  it('redacts likely credentials before storing', () => {
+    const secrets = [
+      'sk-abcdefghijklmnop1234',
+      'ghp_abcdefghijklmnopqrst',
+      'AKIAABCDEFGHIJKLMNOP',
+      'Bearer abcdefghijklmnop',
+      '-----BEGIN RSA PRIVATE KEY-----\nMIIEsecret\n-----END RSA PRIVATE KEY-----',
+    ].join('\n');
+    const result = redactText(secrets);
+    expect(result.redacted).toBe(true);
+    for (const secret of ['sk-abcdefghijklmnop1234', 'ghp_abcdefghijklmnopqrst',
+      'AKIAABCDEFGHIJKLMNOP', 'abcdefghijklmnop', 'MIIEsecret']) {
+      expect(result.text).not.toContain(secret);
+    }
+    expect(result.text).toContain('[redacted');
+  });
+
+  it('keeps entries and bytes bounded by evicting the oldest messages', () => {
+    const store = new ContentStore(400, 3, 120, () => true);
+    for (let index = 1; index <= 5; index++) {
+      expect(store.append('ws', 'runtime', message(`m${index}`, 'x'.repeat(100)))).toBe(true);
+    }
+    expect(store.count('ws')).toBe(3);
+    expect(store.bytes('ws')).toBeLessThanOrEqual(400);
+    const page = store.page('ws', 'runtime', null, 10);
+    expect(page.messages.map((item) => item.id)).toEqual(['m3', 'm4', 'm5']);
+  });
+
+  it('truncates oversized messages and pages by opaque cursor', () => {
+    const store = new ContentStore(10_000, 10, 20, () => true);
+    for (let index = 1; index <= 3; index++) store.append('ws', 'runtime', message(`m${index}`, 'y'.repeat(50)));
+    const first = store.page('ws', 'runtime', null, 2);
+    expect(first.messages).toHaveLength(2);
+    expect(first.messages[0]?.state).toBe('partial');
+    expect(first.nextCursor).not.toBeNull();
+    const second = store.page('ws', 'runtime', first.nextCursor, 2);
+    expect(second.messages.map((item) => item.id)).toEqual(['m3']);
+    expect(second.nextCursor).toBeNull();
+  });
+
+  it('refuses writes and reads when capture is disabled, and invalidation clears cursors', () => {
+    let enabled = false;
+    const store = new ContentStore(4096, 10, 256, () => enabled);
+    expect(store.append('ws', 'runtime', message('m1', 'hello'))).toBe(false);
+    expect(store.page('ws', 'runtime', null, 10).availability).toBe('capture_disabled');
+
+    enabled = true;
+    store.append('ws', 'runtime', message('m1', 'hello'));
+    store.append('ws', 'runtime', message('m2', 'world'));
+    const page = store.page('ws', 'runtime', null, 1);
+    const cursor = page.nextCursor;
+    store.purge('ws');
+    expect(store.count('ws')).toBe(0);
+    expect(cursor).not.toBeNull();
+    if (cursor) expect(store.page('ws', 'runtime', cursor, 10).availability).toBe('unsupported');
+  });
+});
