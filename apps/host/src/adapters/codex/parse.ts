@@ -1,0 +1,225 @@
+import { epochSecondsToIso, isRecord, isoTimestampOrNull, stringOrNull, tokenOrNull } from '../shared/eventSupport.js';
+
+/**
+ * Parser for Codex CLI rollout transcripts (JSONL under ~/.codex/sessions).
+ *
+ * Field mapping was verified read-only on this machine on 2026-11-28 against
+ * key names/types only; no transcript content was copied into the repository.
+ * Observed shape: { timestamp, ordinal, type, payload } where type is
+ * session_meta / turn_context / response_item / event_msg / token_usage_record.
+ * token_count carries info.{total_token_usage,last_token_usage} plus source
+ * reported rate_limits. Unknown shapes are skipped, never guessed.
+ *
+ * Compressed `.zst` rollouts are not decoded here; the adapter reports that as
+ * an explicit capability note rather than silently missing sessions.
+ */
+
+export const SUPPORTED_CODEX_VERSIONS = ['0.170'] as const;
+const MAX_TEXT = 16_384;
+
+export interface CodexUsageSummary {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  reasoningTokens: number | null;
+}
+
+export interface CodexRateLimitWindow {
+  usedPercent: number;
+  windowMinutes: number | null;
+  resetsAt: string | null;
+}
+
+export interface CodexRateLimits {
+  planType: string | null;
+  primary: CodexRateLimitWindow | null;
+  secondary: CodexRateLimitWindow | null;
+  creditsBalance: string | null;
+}
+
+export interface CodexToolCall {
+  callId: string;
+  name: string;
+  id: string | null;
+}
+
+export interface CodexToolOutput {
+  callId: string;
+  failed: boolean;
+}
+
+export interface CodexLine {
+  timestamp: string | null;
+  ordinal: number | null;
+  type: string;
+  payloadType: string | null;
+  sessionId: string | null;
+  cwd: string | null;
+  model: string | null;
+  cliVersion: string | null;
+  role: string | null;
+  text: string | null;
+  itemId: string | null;
+  turnId: string | null;
+  responseId: string | null;
+  tool: CodexToolCall | null;
+  toolOutput: CodexToolOutput | null;
+  /** Per-response usage reported by token_count.info.last_token_usage. */
+  lastUsage: CodexUsageSummary | null;
+  /** Session-cumulative usage reported by token_count.info.total_token_usage. */
+  totalUsage: CodexUsageSummary | null;
+  contextWindow: number | null;
+  rateLimits: CodexRateLimits | null;
+}
+
+function usageSummary(value: unknown): CodexUsageSummary | null {
+  if (!isRecord(value)) return null;
+  const summary: CodexUsageSummary = {
+    inputTokens: tokenOrNull(value['input_tokens']),
+    outputTokens: tokenOrNull(value['output_tokens']),
+    cacheReadTokens: tokenOrNull(value['cached_input_tokens']),
+    cacheWriteTokens: tokenOrNull(value['cache_write_input_tokens']),
+    reasoningTokens: tokenOrNull(value['reasoning_output_tokens']),
+  };
+  if (
+    summary.inputTokens === null && summary.outputTokens === null && summary.cacheReadTokens === null
+    && summary.cacheWriteTokens === null && summary.reasoningTokens === null
+  ) return null;
+  return summary;
+}
+
+function rateLimitWindow(value: unknown): CodexRateLimitWindow | null {
+  if (!isRecord(value)) return null;
+  const used = value['used_percent'];
+  if (typeof used !== 'number' || !Number.isFinite(used) || used < 0) return null;
+  return {
+    usedPercent: used,
+    windowMinutes: tokenOrNull(value['window_minutes']),
+    resetsAt: epochSecondsToIso(value['resets_at']),
+  };
+}
+
+function rateLimits(value: unknown): CodexRateLimits | null {
+  if (!isRecord(value)) return null;
+  const credits = isRecord(value['credits']) ? value['credits'] : null;
+  return {
+    planType: stringOrNull(value['plan_type']),
+    primary: rateLimitWindow(value['primary']),
+    secondary: rateLimitWindow(value['secondary']),
+    creditsBalance: credits ? stringOrNull(credits['balance']) : null,
+  };
+}
+
+function textFromContent(value: unknown): string | null {
+  if (typeof value === 'string') return value.slice(0, MAX_TEXT);
+  if (!Array.isArray(value)) return null;
+  const parts: string[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    if (typeof item['text'] === 'string') parts.push(item['text']);
+  }
+  const text = parts.join('\n');
+  return text.length === 0 ? null : text.slice(0, MAX_TEXT);
+}
+
+/** Returns null for lines whose shape is not a Codex rollout entry. */
+export function parseCodexLine(value: unknown): CodexLine | null {
+  if (!isRecord(value)) return null;
+  const type = stringOrNull(value['type']);
+  if (!type) return null;
+  const payload = isRecord(value['payload']) ? value['payload'] : null;
+  const payloadType = payload ? stringOrNull(payload['type']) : null;
+
+  const line: CodexLine = {
+    timestamp: isoTimestampOrNull(value['timestamp']),
+    ordinal: tokenOrNull(value['ordinal']),
+    type,
+    payloadType,
+    sessionId: null,
+    cwd: null,
+    model: null,
+    cliVersion: null,
+    role: null,
+    text: null,
+    itemId: null,
+    turnId: null,
+    responseId: null,
+    tool: null,
+    toolOutput: null,
+    lastUsage: null,
+    totalUsage: null,
+    contextWindow: null,
+    rateLimits: null,
+  };
+  if (!payload) return line;
+
+  if (type === 'session_meta') {
+    line.sessionId = stringOrNull(payload['session_id']) ?? stringOrNull(payload['id']);
+    line.cwd = stringOrNull(payload['cwd']);
+    line.cliVersion = stringOrNull(payload['cli_version']);
+    line.model = stringOrNull(payload['model']);
+    return line;
+  }
+
+  if (type === 'turn_context') {
+    line.model = stringOrNull(payload['model']);
+    line.cwd = stringOrNull(payload['cwd']);
+    line.turnId = stringOrNull(payload['turn_id']);
+    return line;
+  }
+
+  if (type === 'token_count' || payloadType === 'token_count') {
+    const info = isRecord(payload['info']) ? payload['info'] : null;
+    if (info) {
+      line.lastUsage = usageSummary(info['last_token_usage']);
+      line.totalUsage = usageSummary(info['total_token_usage']);
+      line.contextWindow = tokenOrNull(info['model_context_window']);
+    }
+    line.rateLimits = rateLimits(payload['rate_limits']);
+    return line;
+  }
+
+  if (type === 'token_usage_record') {
+    // Deliberately not mapped to usage: token_count is the single usage source
+    // so a file containing both shapes cannot double-count the same turn.
+    line.turnId = stringOrNull(payload['turn_id']);
+    line.responseId = stringOrNull(payload['response_id']);
+    return line;
+  }
+
+  if (type === 'response_item') {
+    if (payloadType === 'message') {
+      line.role = stringOrNull(payload['role']);
+      line.text = textFromContent(payload['content']);
+      line.itemId = stringOrNull(payload['id']);
+      return line;
+    }
+    if (payloadType === 'function_call' || payloadType === 'custom_tool_call') {
+      const callId = stringOrNull(payload['call_id']);
+      const name = stringOrNull(payload['name']);
+      if (callId && name) line.tool = { callId, name, id: stringOrNull(payload['id']) };
+      return line;
+    }
+    if (payloadType === 'function_call_output' || payloadType === 'custom_tool_call_output') {
+      const callId = stringOrNull(payload['call_id']);
+      if (callId) {
+        line.toolOutput = {
+          callId,
+          failed: payload['status'] === 'failed' || payload['is_error'] === true,
+        };
+      }
+      return line;
+    }
+    return line;
+  }
+
+  return line;
+}
+
+export function sessionIdFromFilename(fileName: string): string {
+  const uuid = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(fileName);
+  const match = uuid?.[1];
+  if (match) return match;
+  return fileName.replace(/\.jsonl$/i, '');
+}

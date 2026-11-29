@@ -1,0 +1,169 @@
+import { appendFile, mkdir, open, readFile, writeFile } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { createCodexAdapter } from '../../src/adapters/codex/index.js';
+import { cleanupTempDirs, ensureFile, eventsOfType, FIXTURES, jsonLine, makeConnection, makeHome } from './support.js';
+
+afterAll(cleanupTempDirs);
+
+const SESSION_ID = '22222222-2222-2222-2222-222222222222';
+const RUNTIME_ID = `codex:conn-test:${SESSION_ID}`;
+const BOUNDARY = '2026-11-28T08:00:00.000Z';
+const DAY_DIR = join('.codex', 'sessions', '2026', '11', '28');
+const ROLLOUT = 'rollout-2026-11-28T09-00-00-22222222-2222-2222-2222-222222222222.jsonl';
+const FIXTURE = 'codex/sessions/2026/11/28/rollout-2026-11-28T09-00-00-22222222-2222-2222-2222-222222222222.jsonl';
+
+function usage(inputTokens: number, outputTokens: number, reasoning: number): Record<string, number> {
+  return {
+    input_tokens: inputTokens,
+    cached_input_tokens: 0,
+    cache_write_input_tokens: 0,
+    output_tokens: outputTokens,
+    reasoning_output_tokens: reasoning,
+    total_tokens: inputTokens + outputTokens,
+  };
+}
+
+function tokenCountLine(ordinal: number, totalInput: number, lastInput: number, timestamp: string): Record<string, unknown> {
+  return {
+    timestamp,
+    ordinal,
+    type: 'event_msg',
+    payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: usage(totalInput, Math.trunc(totalInput / 2), 10),
+        last_token_usage: usage(lastInput, Math.trunc(lastInput / 2), 5),
+        last_usage_includes_reasoning: true,
+        model_context_window: 200000,
+      },
+      rate_limits: null,
+    },
+  };
+}
+
+async function emptyRollout(home: string): Promise<string> {
+  const file = join(home, DAY_DIR, ROLLOUT);
+  await mkdir(join(home, DAY_DIR), { recursive: true });
+  await ensureFile(file);
+  return file;
+}
+
+describe('CodexAdapter', () => {
+  it('treats token_count last usage as delta, never adds total and last, and ignores token_usage_record', async () => {
+    const home = await makeHome('codex');
+    const file = await emptyRollout(home);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    await writeFile(file, await readFile(join(FIXTURES, FIXTURE), 'utf8'), 'utf8');
+    const events = await adapter.collect();
+
+    const usageEvents = eventsOfType(events, 'metric.usage');
+    expect(usageEvents).toHaveLength(2);
+    expect(usageEvents[0]?.payload).toMatchObject({ usageMode: 'delta', inputTokens: 100, outputTokens: 50, reasoningTokens: 10 });
+    expect(usageEvents[1]?.payload).toMatchObject({ usageMode: 'delta', inputTokens: 200, outputTokens: 50, reasoningTokens: 20 });
+    for (const event of usageEvents) expect(event.payload.inputTokens).not.toBe(999);
+
+    expect(await adapter.getUsage(RUNTIME_ID)).toMatchObject({
+      usageMode: 'cumulative', inputTokens: 300, outputTokens: 100, provider: 'openai',
+    });
+
+    const toolsStarted = eventsOfType(events, 'tool.started');
+    const toolsCompleted = eventsOfType(events, 'tool.completed');
+    expect(toolsStarted).toHaveLength(1);
+    expect(toolsStarted[0]?.payload).toMatchObject({ tool: 'exec', invocationId: 'call-synthetic-1' });
+    expect(toolsCompleted).toHaveLength(1);
+    expect(eventsOfType(events, 'prompt.created')).toHaveLength(1);
+    expect(eventsOfType(events, 'response.completed')).toHaveLength(1);
+
+    const quota = adapter.getQuotaSnapshot();
+    expect(quota).toMatchObject({
+      sourceReported: true, sourceSessionId: SESSION_ID, planType: 'plus', creditsBalance: '0',
+      primary: { usedPercent: 13, windowMinutes: 300 },
+      secondary: { usedPercent: 4, windowMinutes: 10080 },
+    });
+
+    expect(adapter.getCapabilities()).toMatchObject({
+      sessions: true, tokenTotals: true, toolCalls: true, quota: true, messageContents: true,
+      contextCapacity: false, costs: false, worktrees: false,
+    });
+    expect(adapter.getCapabilityNotes().join(' ')).toContain('source-reported');
+    expect(adapter.getCapabilityNotes().join(' ')).not.toContain('.zst');
+  });
+
+  it('T13 ignores existing content at connect, old lines after connect, then accepts new lines', async () => {
+    const home = await makeHome('codex-boundary');
+    const file = join(home, DAY_DIR, ROLLOUT);
+    await mkdir(join(home, DAY_DIR), { recursive: true });
+    await writeFile(file, await readFile(join(FIXTURES, FIXTURE), 'utf8'), 'utf8');
+
+    const { options } = makeConnection({ startedAt: '2026-11-28T12:00:00.000Z' });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+    expect(await adapter.collect()).toHaveLength(0);
+
+    await appendFile(file, jsonLine(tokenCountLine(20, 100, 100, '2026-11-28T08:30:00.000Z')), 'utf8');
+    expect(await adapter.collect()).toHaveLength(0);
+
+    await appendFile(file, jsonLine(tokenCountLine(21, 500, 400, '2026-11-28T12:30:00.000Z')), 'utf8');
+    const events = await adapter.collect();
+    const usage = eventsOfType(events, 'metric.usage');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]?.payload).toMatchObject({ usageMode: 'delta', inputTokens: 400, outputTokens: 200 });
+    expect(adapter.getDiagnostics().outOfBoundaryLines).toBeGreaterThan(0);
+  });
+
+  it('T2 reseeds after truncation without double-counting cumulative usage', async () => {
+    const home = await makeHome('codex-truncate');
+    const file = await emptyRollout(home);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    const first = tokenCountLine(1, 100, 100, '2026-11-28T09:10:00.000Z');
+    const second = tokenCountLine(2, 300, 200, '2026-11-28T09:10:01.000Z');
+    await appendFile(file, jsonLine(first) + jsonLine(second), 'utf8');
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(2);
+
+    await writeFile(file, jsonLine(first), 'utf8');
+    expect(eventsOfType(await adapter.collect(), 'metric.usage')).toHaveLength(0);
+    expect(await adapter.getUsage(RUNTIME_ID)).toMatchObject({ inputTokens: 300, outputTokens: 150 });
+
+    await appendFile(file, '{ broken json\n', 'utf8');
+    await expect(adapter.collect()).resolves.toHaveLength(0);
+
+    await appendFile(file, jsonLine(tokenCountLine(3, 600, 300, '2026-11-28T09:10:02.000Z')), 'utf8');
+    const resumed = await adapter.collect();
+    expect(eventsOfType(resumed, 'metric.usage')).toHaveLength(1);
+    expect(await adapter.getUsage(RUNTIME_ID)).toMatchObject({ inputTokens: 600 });
+  });
+
+  it('T3 never opens a credential file beside the session log and notes skipped .zst files', async () => {
+    const home = await makeHome('codex-credentials');
+    const file = await emptyRollout(home);
+    const authFile = join(home, DAY_DIR, 'auth.json');
+    const compressedFile = join(home, DAY_DIR, 'rollout-2026-11-28T09-30-00-33333333-3333-3333-3333-333333333333.jsonl.zst');
+    await writeFile(authFile, '{"credential":"never-read"}\n', 'utf8');
+    await writeFile(compressedFile, 'not-a-real-zst\n', 'utf8');
+
+    const opened: string[] = [];
+    const openFn = async (filePath: string, flags: 'r'): Promise<FileHandle> => {
+      opened.push(filePath);
+      return open(filePath, flags);
+    };
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0, openFn });
+    await adapter.connect(options);
+    await writeFile(file, await readFile(join(FIXTURES, FIXTURE), 'utf8'), 'utf8');
+    await adapter.collect();
+
+    expect(opened.some((filePath) => filePath.endsWith(ROLLOUT))).toBe(true);
+    expect(opened.every((filePath) => !filePath.endsWith('auth.json'))).toBe(true);
+    expect(opened.every((filePath) => !filePath.endsWith('.zst'))).toBe(true);
+    expect(adapter.getCapabilityNotes().join(' ')).toContain('.zst');
+    expect(adapter.getDiagnostics().compressedSessions).toBeGreaterThan(0);
+  });
+});
