@@ -94,8 +94,10 @@ export interface DashboardSettings {
 export type SettingsResponse = DashboardSettings;
 export type UpdateSettingsRequest = Partial<DashboardSettings>;
 export interface PairBeginRequest { label?: string }
+/** The host displays the six-digit code separately from the pairing URL. */
 export interface PairBeginResponse { code: string; pairingUrl: string; expiresAt: Timestamp }
-export interface PairCompleteRequest { code: string; deviceName: string }
+/** The URL fragment credential and the six-digit code displayed on the host. */
+export interface PairCompleteRequest { code: string; confirmationCode: string; deviceName: string }
 export interface PairCompleteResponse { deviceId: Id; deviceToken: string }
 export interface PairRevokeRequest { deviceId: Id }
 export interface PairRevokeResponse { deviceId: Id; revoked: true }

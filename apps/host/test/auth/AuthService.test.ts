@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { AuthService } from '../../src/auth/AuthService.js';
 import type { AuthServiceOptions } from '../../src/auth/AuthService.js';
+import { SlidingWindowLimiter } from '../../src/auth/rateLimit.js';
 
 const FAKE_LAN = '203.0.113.10';
 const dirs: string[] = [];
@@ -18,11 +19,10 @@ function tempDir(): string {
 }
 
 function makeAuth(overrides: Partial<AuthServiceOptions> = {}): AuthService {
-  const auth = new AuthService([], {
+  const auth = new AuthService(['http://localhost:5173'], {
     dataDir: tempDir(),
     port: 4317,
-    lanAddress: () => '192.168.1.20',
-    allowedHostnames: [FAKE_LAN],
+    lanAddress: () => FAKE_LAN,
     ...overrides,
   });
   services.push(auth);
@@ -59,13 +59,16 @@ function secretFrom(pairingUrl: string): string {
 async function pair(auth: AuthService, deviceName = 'Galaxy Tab'): Promise<{ deviceId: string; deviceToken: string; secret: string }> {
   const invitation = await auth.begin({}, '127.0.0.1');
   const secret = secretFrom(invitation.pairingUrl);
-  const { deviceId, deviceToken } = await auth.complete({ code: secret, deviceName }, FAKE_LAN);
+  const { deviceId, deviceToken } = await auth.complete({ code: secret, confirmationCode: invitation.code, deviceName }, FAKE_LAN);
   return { deviceId, deviceToken, secret };
 }
 
 afterEach(async () => {
   await Promise.all(services.splice(0).map((service) => service.flush().catch(() => undefined)));
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs.splice(0)) {
+    rmSync(join(dir, 'devices.json'), { force: true });
+    rmdirSync(dir);
+  }
 });
 
 describe('pairing invitations', () => {
@@ -76,7 +79,7 @@ describe('pairing invitations', () => {
   });
 
   it('puts the secret in the URL fragment and returns a six-digit confirmation code', async () => {
-    const auth = makeAuth({ port: 4999 });
+    const auth = makeAuth({ port: 4999, lanAddress: () => '192.168.1.20' });
     const invitation = await auth.begin({ label: 'Tablet' }, '127.0.0.1');
     const url = new URL(invitation.pairingUrl);
     expect(url.protocol).toBe('http:');
@@ -93,7 +96,7 @@ describe('pairing invitations', () => {
     const auth = makeAuth({ invitationTtlMs: 0 });
     const invitation = await auth.begin({}, '127.0.0.1');
     const secret = secretFrom(invitation.pairingUrl);
-    await expect(auth.complete({ code: secret, deviceName: 'Tab' }, FAKE_LAN))
+    await expect(auth.complete({ code: secret, confirmationCode: invitation.code, deviceName: 'Tab' }, FAKE_LAN))
       .rejects.toMatchObject({ code: 'invitation_expired' });
   });
 
@@ -101,28 +104,47 @@ describe('pairing invitations', () => {
     const auth = makeAuth();
     const invitation = await auth.begin({}, '127.0.0.1');
     const secret = secretFrom(invitation.pairingUrl);
-    await expect(auth.complete({ code: secret, deviceName: 'Tab' }, FAKE_LAN)).resolves.toMatchObject({
+    const input = { code: secret, confirmationCode: invitation.code, deviceName: 'Tab' };
+    await expect(auth.complete(input, FAKE_LAN)).resolves.toMatchObject({
       deviceId: expect.stringMatching(/^dev_/), deviceToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
     });
-    await expect(auth.complete({ code: secret, deviceName: 'Tab' }, FAKE_LAN))
+    await expect(auth.complete(input, FAKE_LAN))
       .rejects.toMatchObject({ code: 'invitation_used', statusCode: 409 });
   });
 
   it('rejects a wrong secret', async () => {
     const auth = makeAuth();
     await auth.begin({}, '127.0.0.1');
-    await expect(auth.complete({ code: 'x'.repeat(22), deviceName: 'Tab' }, FAKE_LAN))
+    await expect(auth.complete({ code: 'x'.repeat(22), confirmationCode: '123456', deviceName: 'Tab' }, FAKE_LAN))
       .rejects.toMatchObject({ code: 'invalid_invitation', statusCode: 400 });
   });
 
   it('rate limits pairing completes per address', async () => {
     const auth = makeAuth();
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      await expect(auth.complete({ code: 'n'.repeat(22), deviceName: 'Tab' }, '198.51.100.9'))
+      await expect(auth.complete({ code: 'n'.repeat(22), confirmationCode: '123456', deviceName: 'Tab' }, '198.51.100.9'))
         .rejects.toMatchObject({ code: 'invalid_invitation' });
     }
-    await expect(auth.complete({ code: 'n'.repeat(22), deviceName: 'Tab' }, '198.51.100.9'))
+    await expect(auth.complete({ code: 'n'.repeat(22), confirmationCode: '123456', deviceName: 'Tab' }, '198.51.100.9'))
       .rejects.toMatchObject({ code: 'rate_limited', statusCode: 429 });
+  });
+
+  it('reserves an invitation during the write and releases it after a failed write', async () => {
+    const auth = makeAuth({ maxInvitations: 1 });
+    const invitation = await auth.begin();
+    const input = { code: secretFrom(invitation.pairingUrl), confirmationCode: invitation.code, deviceName: 'Tab' };
+    mkdirSync(auth.filePath);
+    try {
+      const completion = auth.complete(input, FAKE_LAN);
+      const failed = expect(completion).rejects.toThrow();
+      await expect(auth.complete(input, FAKE_LAN)).rejects.toMatchObject({ code: 'invitation_pending' });
+      await expect(auth.begin()).rejects.toMatchObject({ code: 'invitation_limit' });
+      await failed;
+      expect(auth.listDevices()).toEqual([]);
+    } finally {
+      rmdirSync(auth.filePath);
+    }
+    await expect(auth.complete(input, FAKE_LAN)).resolves.toMatchObject({ deviceToken: expect.any(String) });
   });
 });
 
@@ -131,6 +153,7 @@ describe('device tokens', () => {
     const auth = makeAuth();
     const { deviceToken, deviceId } = await pair(auth);
     const raw = readFileSync(auth.filePath, 'utf8');
+    if (process.platform !== 'win32') expect(statSync(auth.filePath).mode & 0o777).toBe(0o600);
     expect(raw).not.toContain(deviceToken);
     expect(raw).not.toContain('confirmationCode');
     const file = JSON.parse(raw) as { devices: Array<Record<string, unknown>> };
@@ -168,10 +191,10 @@ describe('device tokens', () => {
 
   it('reloads devices from disk with the same token', async () => {
     const dataDir = tempDir();
-    const auth = new AuthService([], { dataDir, allowedHostnames: [FAKE_LAN] });
+    const auth = new AuthService([], { dataDir });
     services.push(auth);
     const { deviceToken } = await pair(auth);
-    const reloaded = new AuthService([], { dataDir, allowedHostnames: [FAKE_LAN] });
+    const reloaded = new AuthService([], { dataDir });
     services.push(reloaded);
     expect(reloaded.verifyToken(deviceToken)).not.toBeNull();
   });
@@ -215,6 +238,27 @@ describe('HTTP admission', () => {
     const auth = makeAuth();
     expect(auth.admit(fakeRequest({ remoteAddress: FAKE_LAN, host: '127.0.0.1:4317' })))
       .toEqual({ ok: false, status: 403 });
+    for (const host of ['127.rebind.example:4317', '203.0.113.11:4317']) {
+      expect(auth.admit(fakeRequest({ host }))).toEqual({ ok: false, status: 403 });
+    }
+    expect(auth.authorize(fakeRequest({ host: '[0:0:0:0:0:0:0:1]:4317' }))).not.toBeNull();
+  });
+
+  it('requires the stream protocol and a matching scheme and port for tokenless upgrades', () => {
+    const auth = makeAuth();
+    const subprotocol = 'aidash.v1';
+    const origin = 'http://127.0.0.1:4317';
+    expect(auth.authorizeUpgrade(fakeRequest({ subprotocol, origin }))).toMatchObject({ role: 'local' });
+    for (const options of [
+      { subprotocol: 'other', origin },
+      { subprotocol: 'aidash.v1, token.invalid.token', origin },
+      { subprotocol },
+      { subprotocol, origin: 'https://127.0.0.1:4317' },
+      { subprotocol, origin: 'http://127.0.0.1:4318' },
+      { subprotocol, origin: 'http://localhost:5173' },
+    ]) {
+      expect(auth.authorizeUpgrade(fakeRequest(options))).toBeNull();
+    }
   });
 
   it('authenticates WebSocket upgrades from the subprotocol header only', async () => {
@@ -240,5 +284,21 @@ describe('HTTP admission', () => {
     }
     expect(auth.admit(fakeRequest({ authorization: 'Bearer invalid-token' }))).toEqual({ ok: false, status: 429 });
     expect(auth.admit(fakeRequest())).toEqual({ ok: false, status: 429 });
+  });
+});
+
+describe('rate-limit buckets', () => {
+  it('evicts the oldest live bucket at capacity and expires lockouts', () => {
+    let now = 0;
+    const limiter = new SlidingWindowLimiter(1, 1_000, 2, () => now);
+    expect(limiter.consume('first')).toBe(true);
+    expect(limiter.consume('first')).toBe(false);
+    expect(limiter.consume('second')).toBe(true);
+    expect(limiter.consume('third')).toBe(true);
+    expect(limiter.isBlocked('first')).toBe(false);
+    expect(limiter.isBlocked('second')).toBe(true);
+    expect(limiter.isBlocked('third')).toBe(true);
+    now = 1_000;
+    expect(limiter.consume('second')).toBe(true);
   });
 });

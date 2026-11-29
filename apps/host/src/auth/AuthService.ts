@@ -1,17 +1,17 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import { join } from 'node:path';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type {
   Id, PairBeginRequest, PairBeginResponse, PairCompleteRequest, PairCompleteResponse,
   PairedDeviceSummary, PairRevokeRequest, PairRevokeResponse, RotateDeviceResponse, Timestamp,
 } from '@aidash/contracts';
-import { primaryLanAddress } from '../settings/LanInterfaces.js';
 import { readJsonIfExists, resolveDataDir, writeJsonAtomic } from '../settings/storage.js';
 import { AuthError } from './errors.js';
 import { SlidingWindowLimiter } from './rateLimit.js';
 import {
-  WS_SUBPROTOCOL, formatUrlHost, isLocalHost, isLoopbackAddress, isLoopbackHostname,
-  normalizeRemoteAddress, offersWebSocketProtocol, originMatchesHost, parseHostHeader, readBearerToken,
+  WS_SUBPROTOCOL, formatUrlHost, isLoopbackAddress, isLoopbackHostname,
+  normalizeOrigin, normalizeRemoteAddress, offersWebSocketProtocol, originMatchesHost, parseHostHeader, readBearerToken,
   readUpgradeToken,
 } from './request.js';
 import type { ParsedHost } from './request.js';
@@ -26,7 +26,7 @@ export interface AuthServiceOptions {
   /** Private data directory; defaults to %APPDATA%/ai-dashboard or ~/.config/ai-dashboard. */
   dataDir?: string;
   /** Port advertised in the pairing URL (the listener port). */
-  port?: number;
+  port?: number | (() => number);
   /** Invitation lifetime; 120 s by default. */
   invitationTtlMs?: number;
   /** Upper bound on concurrently pending invitations. */
@@ -37,26 +37,23 @@ export interface AuthServiceOptions {
   allowLoopbackWithoutToken?: () => boolean;
   /** Address advertised for pairing; must be the LAN interface the host binds to. */
   lanAddress?: () => string | null;
-  /** Extra hostnames accepted in the Host header (custom LAN names). */
-  allowedHostnames?: readonly string[];
+  /** Invalidate streams immediately after a credential change is committed. */
+  onDeviceInvalidated?: (deviceId: Id) => void;
   /** Clock override for tests. */
   now?: () => number;
 }
 
 /** The contract names the fragment credential `code`; the task/spec calls it `secret`. */
-export type CompletePairingInput = PairCompleteRequest | { secret: string; deviceName: string };
+export type CompletePairingInput = PairCompleteRequest | (Omit<PairCompleteRequest, 'code'> & { secret: string });
 
 export type Admission =
   | { ok: true; context: AuthContext }
   | { ok: false; status: 401 | 403 | 429 };
 
 interface Invitation {
-  digestHex: string;
   confirmationCode: string;
-  label: string | null;
-  createdAt: Timestamp;
   expiresAtMs: number;
-  used: boolean;
+  state: 'pending' | 'reserved' | 'used';
 }
 
 interface StoredDevice {
@@ -83,7 +80,6 @@ const LAST_SEEN_PERSIST_MS = 5_000;
 const SECRET_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 const DIGEST_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-const DEV_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'] as const;
 
 function sha256(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
@@ -102,15 +98,6 @@ function validText(value: unknown, maxLength: number): value is string {
     !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-function normalizeOrigin(origin: string): string | null {
-  try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    return parsed.origin;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Owns pairing credentials, device identities, and request admission for HTTP and WS.
@@ -123,7 +110,6 @@ export class AuthService {
   readonly filePath: string;
   private readonly options: AuthServiceOptions;
   private readonly allowedOrigins: ReadonlySet<string>;
-  private readonly allowedHostnames: readonly string[];
   private readonly invitationTtlMs: number;
   private readonly maxInvitations: number;
   private readonly maxDevices: number;
@@ -138,11 +124,10 @@ export class AuthService {
   constructor(allowedOrigins: readonly string[] = [], options: AuthServiceOptions = {}) {
     this.options = options;
     this.allowedOrigins = new Set(
-      [...DEV_ORIGINS, ...allowedOrigins]
+      allowedOrigins
         .map((origin) => normalizeOrigin(origin))
         .filter((origin): origin is string => origin !== null),
     );
-    this.allowedHostnames = (options.allowedHostnames ?? []).map((name) => name.toLowerCase());
     this.invitationTtlMs = Math.min(Math.max(options.invitationTtlMs ?? DEFAULT_INVITATION_TTL_MS, 0), 600_000);
     this.maxInvitations = Math.max(1, options.maxInvitations ?? DEFAULT_MAX_INVITATIONS);
     this.maxDevices = Math.max(1, options.maxDevices ?? DEFAULT_MAX_DEVICES);
@@ -170,29 +155,27 @@ export class AuthService {
       throw new AuthError('loopback_only', 403, 'Pairing may only be started from the host');
     }
     if (request.label !== undefined && !validText(request.label, 64)) {
-      throw new AuthError('invalid_request', 400, 'label must be 1-64 characters without control characters');
+      throw new AuthError('invalid_request', 400, 'Pairing request is invalid');
     }
     const now = this.now();
     this.purgeExpiredInvitations(now);
-    while (this.invitations.size >= this.maxInvitations) {
-      const oldest = this.invitations.keys().next();
-      if (oldest.done) break;
-      this.invitations.delete(oldest.value);
+    if (this.invitations.size >= this.maxInvitations) {
+      const evictable = [...this.invitations].find(([, invitation]) => invitation.state !== 'reserved');
+      if (!evictable) throw new AuthError('invitation_limit', 429, 'Too many pending invitations');
+      this.invitations.delete(evictable[0]);
     }
     const secret = randomBytes(16).toString('base64url');
     const digestHex = sha256Hex(secret);
     const expiresAtMs = now + this.invitationTtlMs;
     const invitation: Invitation = {
-      digestHex,
       confirmationCode: randomInt(0, 1_000_000).toString().padStart(6, '0'),
-      label: request.label?.trim() ?? null,
-      createdAt: new Date(now).toISOString(),
       expiresAtMs,
-      used: false,
+      state: 'pending',
     };
     this.invitations.set(digestHex, invitation);
-    const port = this.options.port ?? 4317;
-    const lanAddress = this.options.lanAddress?.() ?? primaryLanAddress() ?? '127.0.0.1';
+    const configuredPort = this.options.port;
+    const port = typeof configuredPort === 'function' ? configuredPort() : configuredPort ?? 4317;
+    const lanAddress = this.options.lanAddress?.() ?? '127.0.0.1';
     // The secret travels only in the fragment; fragments are never sent to servers or logged.
     const pairingUrl = `http://${formatUrlHost(lanAddress)}:${port}/pair#${secret}`;
     return { code: invitation.confirmationCode, pairingUrl, expiresAt: new Date(expiresAtMs).toISOString() };
@@ -201,8 +184,7 @@ export class AuthService {
   /**
    * Redeem an invitation from the tablet. `code` (or the `secret` alias) is the
    * URL fragment secret from the QR code; it is compared through its SHA-256
-   * digest. The invitation is marked used before any await so a concurrent
-   * replay loses.
+   * digest. A reservation excludes concurrent replays during persistence.
    */
   async complete(request: CompletePairingInput, remoteAddress: string): Promise<PairCompleteResponse> {
     const address = normalizeRemoteAddress(remoteAddress);
@@ -213,8 +195,9 @@ export class AuthService {
     if (typeof code !== 'string' || !SECRET_PATTERN.test(code)) {
       throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
     }
-    if (!validText(request.deviceName, 64)) {
-      throw new AuthError('invalid_request', 400, 'deviceName must be 1-64 characters without control characters');
+    if (!validText(request.deviceName, 64) || typeof request.confirmationCode !== 'string' ||
+        !/^\d{6}$/.test(request.confirmationCode)) {
+      throw new AuthError('invalid_request', 400, 'Pairing request is invalid');
     }
     const deviceName = request.deviceName.trim();
     const digestHex = sha256Hex(code);
@@ -225,13 +208,15 @@ export class AuthService {
     if (invitation === undefined) {
       throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
     }
-    if (invitation.used) throw new AuthError('invitation_used', 409, 'Pairing invitation is invalid');
+    if (invitation.state === 'used') throw new AuthError('invitation_used', 409, 'Pairing invitation is invalid');
+    if (invitation.state === 'reserved') throw new AuthError('invitation_pending', 409, 'Pairing is in progress');
     if (now >= invitation.expiresAtMs) {
-      this.invitations.delete(invitation.digestHex);
+      this.invitations.delete(digestHex);
       throw new AuthError('invitation_expired', 410, 'Pairing invitation has expired');
     }
-    // Burn the invitation synchronously: a second concurrent request must not win.
-    invitation.used = true;
+    if (!timingSafeEqual(Buffer.from(request.confirmationCode), Buffer.from(invitation.confirmationCode))) {
+      throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
+    }
     const deviceToken = randomBytes(32).toString('base64url');
     const device: StoredDevice = {
       deviceId: `dev_${randomBytes(12).toString('hex')}`,
@@ -240,18 +225,23 @@ export class AuthService {
       createdAt: new Date(now).toISOString(),
       lastSeen: new Date(now).toISOString(),
     };
-    return this.mutate(async () => {
-      if (this.devices.size >= this.maxDevices) {
-        throw new AuthError('device_limit', 409, 'The maximum number of paired devices is reached');
-      }
-      const next = new Map(this.devices);
-      next.set(device.deviceId, device);
-      await this.writeDevices(next);
-      this.devices = next;
-      // Keep a used tombstone until the TTL expires so a replay reports
-      // invitation_used instead of being indistinguishable from an unknown code.
-      return { deviceId: device.deviceId, deviceToken };
-    });
+    invitation.state = 'reserved';
+    try {
+      return await this.mutate(async () => {
+        if (this.devices.size >= this.maxDevices) {
+          throw new AuthError('device_limit', 409, 'The maximum number of paired devices is reached');
+        }
+        const next = new Map(this.devices);
+        next.set(device.deviceId, device);
+        await this.writeDevices(next);
+        this.devices = next;
+        invitation.state = 'used';
+        return { deviceId: device.deviceId, deviceToken };
+      });
+    } catch (error) {
+      invitation.state = 'pending';
+      throw error;
+    }
   }
 
   /** Consume one pairing attempt (malformed requests count too). False means rate limited. */
@@ -265,7 +255,7 @@ export class AuthService {
   async revoke(target: PairRevokeRequest | string): Promise<PairRevokeResponse> {
     const deviceId = typeof target === 'string' ? target : target.deviceId;
     if (typeof deviceId !== 'string' || deviceId.length === 0 || deviceId.length > 64) {
-      throw new AuthError('invalid_request', 400, 'deviceId is invalid');
+      throw new AuthError('invalid_request', 400, 'Pairing request is invalid');
     }
     return this.mutate(async () => {
       if (this.devices.has(deviceId)) {
@@ -273,6 +263,7 @@ export class AuthService {
         next.delete(deviceId);
         await this.writeDevices(next);
         this.devices = next;
+        this.options.onDeviceInvalidated?.(deviceId);
       }
       return { deviceId, revoked: true };
     });
@@ -284,14 +275,16 @@ export class AuthService {
     await this.mutate(async () => {
       if (this.devices.size === 0) return;
       await this.writeDevices(new Map());
+      const revoked = this.devices.keys();
       this.devices = new Map();
+      for (const id of revoked) this.options.onDeviceInvalidated?.(id);
     });
   }
 
   /** Issue a fresh token for one device and invalidate the previous token. */
   async rotate(deviceId: string): Promise<RotateDeviceResponse> {
     if (typeof deviceId !== 'string' || deviceId.length === 0 || deviceId.length > 64) {
-      throw new AuthError('invalid_request', 400, 'deviceId is invalid');
+      throw new AuthError('invalid_request', 400, 'Pairing request is invalid');
     }
     return this.mutate(async () => {
       const existing = this.devices.get(deviceId);
@@ -306,6 +299,7 @@ export class AuthService {
       next.set(deviceId, updated);
       await this.writeDevices(next);
       this.devices = next;
+      this.options.onDeviceInvalidated?.(deviceId);
       return { deviceId, deviceToken };
     });
   }
@@ -341,10 +335,9 @@ export class AuthService {
   checkRequestOrigin(request: FastifyRequest): boolean {
     const local = isLoopbackAddress(request.socket.remoteAddress);
     const host = parseHostHeader(request.headers.host, request.protocol === 'https');
-    if (host === null || !isLocalHost(host, this.allowedHostnames, this.now())) return false;
-    if (!local && isLoopbackHostname(host.hostname)) return false;
+    if (host === null || !this.hostAllowed(host, local)) return false;
     const origin = request.headers.origin;
-    return origin === undefined || this.originAllowed(origin, host, local);
+    return origin === undefined || originMatchesHost(origin, host);
   }
 
   /** HTTP admission. Returns null for denied requests; use `admit` when the status matters. */
@@ -364,6 +357,7 @@ export class AuthService {
    * echo `aidash.v1` in the upgrade response so the browser accepts the socket.
    */
   authorizeUpgrade(request: FastifyRequest): AuthContext | null {
+    if (!AuthService.isWebSocketProtocolOffered(request)) return null;
     const result = this.evaluate(request, 'upgrade');
     return result.ok ? result.context : null;
   }
@@ -392,30 +386,22 @@ export class AuthService {
     const local = isLoopbackAddress(address);
     const https = request.protocol === 'https';
     const host = parseHostHeader(request.headers.host, https);
-    if (host === null || !isLocalHost(host, this.allowedHostnames, this.now())) return { ok: false, status: 403 };
-    // A LAN client must not address the host by a loopback name (DNS rebinding).
-    if (!local && isLoopbackHostname(host.hostname)) return { ok: false, status: 403 };
+    if (host === null || !this.hostAllowed(host, local)) return { ok: false, status: 403 };
     const origin = request.headers.origin;
     if (origin !== undefined && !this.originAllowed(origin, host, local)) return { ok: false, status: 403 };
 
-    let token: string | null = null;
-    let tokenSupplied = false;
-    let malformed = false;
-    if (source === 'http') {
-      const bearer = readBearerToken(request.headers.authorization);
-      tokenSupplied = bearer.present;
-      token = bearer.present ? bearer.token : null;
-      malformed = bearer.present && bearer.token === null;
-    } else {
-      token = readUpgradeToken(request.headers['sec-websocket-protocol']);
-      tokenSupplied = token !== null;
-    }
+    const credential = source === 'http'
+      ? readBearerToken(request.headers.authorization)
+      : readUpgradeToken(request.headers['sec-websocket-protocol']);
 
-    if (tokenSupplied) {
-      if (malformed || token === null) return this.recordFailure(address);
-      const context = this.verifyToken(token);
+    if (credential.present) {
+      if (credential.token === null) return this.recordFailure(address);
+      const context = this.verifyToken(credential.token);
       if (context === null) return this.recordFailure(address);
       return { ok: true, context: { ...context, transport: local ? 'loopback' : https ? 'lan-tls' : 'lan-http' } };
+    }
+    if (source === 'upgrade' && (origin === undefined || !originMatchesHost(origin, host))) {
+      return { ok: false, status: 403 };
     }
     if (local && (this.options.allowLoopbackWithoutToken?.() ?? true)) {
       return { ok: true, context: { role: 'local', transport: 'loopback' } };
@@ -423,11 +409,16 @@ export class AuthService {
     return this.recordFailure(address);
   }
 
+  private hostAllowed(host: ParsedHost, local: boolean): boolean {
+    if (isLoopbackHostname(host.hostname)) return local;
+    return isIP(host.hostname) !== 0 && host.hostname === this.options.lanAddress?.();
+  }
+
   private originAllowed(origin: string, host: ParsedHost, local: boolean): boolean {
     if (originMatchesHost(origin, host)) return true;
-    if (!local) return false;
+    if (!local || !isLoopbackHostname(host.hostname)) return false;
     const normalized = normalizeOrigin(origin);
-    return normalized !== null && this.allowedOrigins.has(normalized);
+    return normalized !== null && normalized.startsWith(`${host.protocol}//`) && this.allowedOrigins.has(normalized);
   }
 
   private recordFailure(address: string): Admission {
@@ -437,7 +428,7 @@ export class AuthService {
 
   private purgeExpiredInvitations(now: number): void {
     for (const [digest, invitation] of this.invitations) {
-      if (now >= invitation.expiresAtMs) this.invitations.delete(digest);
+      if (invitation.state !== 'reserved' && now >= invitation.expiresAtMs) this.invitations.delete(digest);
     }
   }
 
@@ -496,10 +487,20 @@ export class AuthService {
 }
 
 /** Fastify preHandler exported for W1: reject unauthenticated HTTP requests. */
-export function requireAuth(auth: AuthService) {
+export function requireAuth(auth: AuthService, loopbackOnly: boolean | ((request: FastifyRequest) => boolean) = false) {
   return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    const localRequired = typeof loopbackOnly === 'function' ? loopbackOnly(request) : loopbackOnly;
+    if (localRequired && !isLoopbackAddress(request.socket.remoteAddress)) {
+      await reply.code(403).send({ code: 'loopback_only', message: 'This operation is only available on the host' });
+      return;
+    }
     const result = auth.admit(request);
-    if (result.ok) return;
+    if (result.ok) {
+      if (localRequired && result.context.role !== 'local') {
+        await reply.code(403).send({ code: 'loopback_only', message: 'This operation is only available on the host' });
+      }
+      return;
+    }
     if (result.status === 429) {
       await reply.code(429).send({ code: 'rate_limited', message: 'Too many failed attempts; try again later' });
       return;

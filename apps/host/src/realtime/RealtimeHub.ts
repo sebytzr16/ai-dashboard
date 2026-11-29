@@ -11,6 +11,7 @@ const MAX_BUFFERED_BYTES = 1_048_576;
 const HELLO_DEADLINE_MS = 5000;
 
 interface Peer {
+  deviceId: Id | undefined;
   cursor: StreamCursor | null;
   lastAck: number | null;
   deadline: number;
@@ -36,18 +37,23 @@ export class RealtimeHub {
   }
 
   /** Only admitted sockets are attached. Client hello must arrive before any server data. */
-  attach(socket: WebSocket): void {
+  attach(socket: WebSocket, deviceId?: Id): void {
+    if (this.isClosing()) {
+      socket.close(1008, 'WorkSession is closing');
+      return;
+    }
     if (this.peers.size >= MAX_CLIENTS) {
       socket.close(1013, 'Too many clients');
       return;
     }
     const peer: Peer = {
-      cursor: null, lastAck: null, deadline: Date.now() + HELLO_DEADLINE_MS, queue: [], metricWatermark: '',
+      deviceId, cursor: null, lastAck: null, deadline: Date.now() + HELLO_DEADLINE_MS, queue: [], metricWatermark: '',
     };
     this.peers.set(socket, peer);
     socket.once('close', () => this.peers.delete(socket));
     socket.once('error', () => socket.terminate());
     socket.on('message', (raw, binary) => {
+      if (!this.peers.has(socket) || this.isClosing()) return;
       try {
         const message: unknown = binary ? null : JSON.parse(raw.toString());
         if (!isClientMessage(message)) throw new Error('Invalid stream message');
@@ -67,18 +73,31 @@ export class RealtimeHub {
     });
   }
 
-  /** Invalidate existing cursors on a boundary change and send the replacement state atomically. */
+  /** Invalidate old session cursors, including sockets that have yet to send hello. */
   reset(reason: 'session_closed' | 'session_started' | 'host_reset', closed?: { id: Id; at: Timestamp }): void {
     const snapshot = this.snapshot();
     for (const [socket, peer] of this.peers) {
+      if (closed) {
+        peer.queue.length = 0;
+        this.send(socket, { type: 'session.closed', workSessionId: closed.id, closedAt: closed.at });
+        this.peers.delete(socket);
+        socket.close(1000, 'WorkSession ended');
+        continue;
+      }
       if (!peer.cursor) continue;
-      if (closed) this.send(socket, { type: 'session.closed', workSessionId: closed.id, closedAt: closed.at });
       this.send(socket, { type: 'reset', reason, workSessionId: snapshot.workSession?.id ?? null });
       this.sendSnapshot(socket, peer, snapshot);
     }
   }
 
+  closeDevice(deviceId: Id): void {
+    for (const [socket, peer] of this.peers) {
+      if (peer.deviceId === deviceId) this.drop(socket);
+    }
+  }
+
   publishAlert(alert: Alert, hostSequence: number): void {
+    if (this.isClosing()) return;
     for (const [socket, peer] of this.peers) {
       if (peer.cursor?.workSessionId === alert.workSessionId) this.send(socket, { type: 'alert', alert, hostSequence });
     }
@@ -120,14 +139,10 @@ export class RealtimeHub {
   }
 
   private flush(): void {
-    const closing = this.isClosing();
+    if (this.isClosing()) return;
     for (const [socket, peer] of this.peers) {
       if (!peer.cursor) {
         if (Date.now() >= peer.deadline) socket.close(1008, 'Hello required');
-        continue;
-      }
-      if (closing) {
-        this.drain(socket, peer);
         continue;
       }
       this.replay(socket, peer);
@@ -179,6 +194,7 @@ export class RealtimeHub {
   }
 
   private heartbeat(): void {
+    if (this.isClosing()) return;
     for (const [socket, peer] of this.peers) {
       if (peer.cursor) this.send(socket, { type: 'heartbeat', sentAt: new Date().toISOString() });
       this.drain(socket, peer);

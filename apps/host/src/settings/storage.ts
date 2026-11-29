@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, rename, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -46,8 +46,14 @@ export async function writeJsonAtomic(path: string, value: unknown): Promise<voi
   tempCounter = (tempCounter + 1) % Number.MAX_SAFE_INTEGER;
   const temporary = `${path}.${process.pid}.${Date.now()}.${tempCounter}.tmp`;
   const data = `${JSON.stringify(value, null, 2)}\n`;
+  const handle = await open(temporary, 'wx', 0o600);
   try {
-    await writeFile(temporary, data, { mode: 0o600 });
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await rename(temporary, path);
   } catch (error) {
     // Best effort cleanup only: the original error is rethrown unchanged.

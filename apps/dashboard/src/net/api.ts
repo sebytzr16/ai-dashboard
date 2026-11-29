@@ -1,4 +1,4 @@
-import type { ApiError } from '@aidash/contracts';
+import type { ApiError, PairCompleteRequest, PairCompleteResponse } from '@aidash/contracts';
 
 /** Paired-device credential written by the pairing flow. Never log or render it. */
 export const TOKEN_STORAGE_KEY = 'aidash.token';
@@ -76,4 +76,8 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
   const response = await apiFetch(path, { method: 'POST', body });
   if (!response.ok) throw new ApiRequestError(response.status, await readError(response));
   return (await response.json()) as T;
+}
+
+export function completePairing(request: PairCompleteRequest): Promise<PairCompleteResponse> {
+  return postJson<PairCompleteResponse>('/api/v1/pair/complete', request);
 }

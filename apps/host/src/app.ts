@@ -7,15 +7,14 @@ import { STREAM_PATH } from '@aidash/contracts';
 import type {
   AdapterHealthPayload, Connection, DashboardSettings, IntegrationDetectionView, StartWorkSessionRequest,
 } from '@aidash/contracts';
-import { AuthService } from './auth/AuthService.js';
-import { DEFAULT_BIND_ADDRESS, DEFAULT_PORT, resolveMode } from './app/config.js';
+import { AuthService, requireAuth } from './auth/AuthService.js';
+import { DEFAULT_PORT, resolveLanAddress, resolveMode } from './app/config.js';
 import type { AppConfig } from './app/config.js';
 import { AdapterRegistry, registerBuiltInAdapters } from './adapters/registry.js';
 import { DiscoveryService } from './discovery/DiscoveryService.js';
 import { GitWatcher } from './git/GitWatcher.js';
 import { ResourceSampler } from './hardware/ResourceSampler.js';
 import { SettingsService } from './settings/SettingsService.js';
-import { primaryLanAddress } from './settings/LanInterfaces.js';
 import { EventBus } from './events/EventBus.js';
 import { EventStore } from './events/EventStore.js';
 import { Projection } from './state/Projection.js';
@@ -42,28 +41,29 @@ const GIT_SYNC_MS = 5_000;
 /** Routes that must work before a device is paired. */
 const PUBLIC_API_PATHS = new Set(['/api/v1/health', '/api/v1/pair/complete']);
 
-function rejectsWildcardBind(address: string | undefined): boolean {
-  return address === '0.0.0.0' || address === '::' || address === '::0';
-}
-
 export async function buildApp(config: AppConfig = {}) {
-  if (rejectsWildcardBind(config.bindAddress)) {
-    throw new Error('A wildcard listen address is not allowed; bind a specific interface');
-  }
   const mode = config.mode ?? resolveMode();
   const app = fastify({ logger: false, bodyLimit: 16_384 });
-  const port = config.port ?? DEFAULT_PORT;
   const settingsService = config.settings ?? new SettingsService(config.dataDir !== undefined ? { dataDir: config.dataDir } : {});
   let currentSettings: DashboardSettings = settingsService.read();
+  const port = config.port ?? currentSettings.port ?? DEFAULT_PORT;
+  const lanAddress = resolveLanAddress(currentSettings, config.bindAddress);
+  let hub: RealtimeHub | null = null;
   const auth = new AuthService(config.allowedOrigins ?? [
     `http://127.0.0.1:${port}`, `http://localhost:${port}`,
     'http://127.0.0.1:5173', 'http://localhost:5173',
   ], {
     ...(config.dataDir !== undefined ? { dataDir: config.dataDir } : {}),
-    port,
+    port: () => {
+      const listening = app.server.address();
+      return typeof listening === 'object' && listening ? listening.port : port;
+    },
     allowLoopbackWithoutToken: () => settingsService.read().allowLoopbackWithoutToken,
-    lanAddress: () => settingsService.read().lanInterface ?? primaryLanAddress(),
+    lanAddress: () => lanAddress,
+    onDeviceInvalidated: (deviceId) => hub?.closeDevice(deviceId),
   });
+  const authenticate = requireAuth(auth);
+  const localOnly = requireAuth(auth, true);
   const store = new EventStore();
   const projection = new Projection(config.stalenessMs);
   projection.setMode(mode);
@@ -77,7 +77,6 @@ export async function buildApp(config: AppConfig = {}) {
   const mock = new MockSource(config.demoScenario);
   const discovery = new DiscoveryService();
   const registry = new AdapterRegistry((adapterId, health) => diagnostics.reportAdapter(adapterId, health));
-  let hub: RealtimeHub | null = null;
 
   const bus = new EventBus((id) => sessions.accepts(id), (event) => {
     store.append(event);
@@ -261,26 +260,28 @@ export async function buildApp(config: AppConfig = {}) {
 
   app.addHook('onRequest', async (request, reply) => {
     const path = request.url.split('?')[0] ?? request.url;
-    if (!path.startsWith('/api/')) return;
-    reply.header('Cache-Control', 'no-store');
-    // Health and pairing completion are the only unauthenticated API routes;
-    // pair/complete performs its own Host/Origin and rate-limit checks.
-    if (PUBLIC_API_PATHS.has(path)) return;
-    if (path === STREAM_PATH) {
-      if (!auth.authorizeUpgrade(request)) {
+    const isApi = path.startsWith('/api/');
+    if (isApi) reply.header('Cache-Control', 'no-store');
+    if (!isApi || PUBLIC_API_PATHS.has(path)) {
+      if (!auth.checkRequestOrigin(request)) {
         return reply.code(403).send({ code: 'forbidden', message: 'Request not authorized' });
       }
       return;
     }
-    const admission = auth.admit(request);
-    if (admission.ok) return;
-    if (admission.status === 429) {
-      return reply.code(429).send({ code: 'rate_limited', message: 'Too many failed attempts; try again later' });
+    if (path === STREAM_PATH) {
+      if (sessions.isClosing() || !auth.authorizeUpgrade(request)) {
+        return reply.code(403).send({ code: 'forbidden', message: 'Request not authorized' });
+      }
+      return;
     }
-    if (admission.status === 401) {
-      return reply.code(401).send({ code: 'unauthorized', message: 'Authentication required' });
+    await authenticate(request, reply);
+  });
+  app.setErrorHandler((error, _request, reply) => {
+    const status = typeof error === 'object' && error !== null && 'statusCode' in error ? error.statusCode : undefined;
+    if (typeof status === 'number' && status >= 400 && status < 500) {
+      return reply.code(status).send({ code: 'invalid_request', message: 'Request is invalid' });
     }
-    return reply.code(403).send({ code: 'forbidden', message: 'Request not authorized' });
+    return reply.code(500).send({ code: 'internal_error', message: 'Request could not be completed' });
   });
   app.addHook('preClose', async () => {
     if (sweepTimer) clearInterval(sweepTimer);
@@ -325,28 +326,29 @@ export async function buildApp(config: AppConfig = {}) {
     });
     registerHealthRoutes(app, diagnostics, {
       mode,
-      lan: currentSettings.lanEnabled,
-      resourceSampling: currentSettings.resourceSampling,
+      lan: lanAddress !== null,
+      resourceSampling: () => currentSettings.resourceSampling,
       aggregateHistory: aggregateHistory.enabled,
     });
     registerSnapshotRoutes(app, snapshot);
     registerTelemetryRoutes(app, store, snapshot);
     registerWorkSessionRoutes(app, sessions, startSession, publishBoundary, {
       aggregateHistoryEnabled: aggregateHistory.enabled,
+      localOnly,
     });
-    registerIntegrationRoutes(app, snapshot, liveDeps);
+    registerIntegrationRoutes(app, snapshot, { ...liveDeps, localOnly });
     registerConversationRoutes(app, content, sessions);
     registerSettingsRoutes(app, snapshot, { settings: settingsService, auth });
     registerPairingRoutes(app, { auth });
-    registerStreamRoutes(app, hub);
+    registerStreamRoutes(app, hub, auth);
 
-    if (config.staticRoot && existsSync(join(config.staticRoot, 'index.html'))) {
-      await app.register(fastifyStatic, { root: config.staticRoot });
-      app.setNotFoundHandler((request, reply) => {
-        if (request.method === 'GET' && !request.url.startsWith('/api/')) return reply.sendFile('index.html');
-        return reply.code(404).send({ code: 'not_found', message: 'Route not found' });
-      });
-    }
+    const staticRoot = config.staticRoot;
+    const serveDashboard = staticRoot !== undefined && existsSync(join(staticRoot, 'index.html'));
+    if (serveDashboard) await app.register(fastifyStatic, { root: staticRoot });
+    app.setNotFoundHandler((request, reply) => {
+      if (serveDashboard && request.method === 'GET' && !request.url.startsWith('/api/')) return reply.sendFile('index.html');
+      return reply.code(404).send({ code: 'not_found', message: 'Route not found' });
+    });
     await startSession();
     sweepTimer = setInterval(sweepAlerts, ALERT_SWEEP_MS).unref();
     await app.ready();

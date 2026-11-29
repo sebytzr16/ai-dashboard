@@ -7,7 +7,7 @@ export interface HealthRouteOptions {
   mode: 'demo' | 'live';
   lan: boolean;
   secureChat: boolean;
-  resourceSampling: boolean;
+  resourceSampling: boolean | (() => boolean);
   aggregateHistory: boolean;
 }
 
@@ -27,7 +27,8 @@ export function registerHealthRoutes(
     mode: resolved.mode,
     lan: resolved.lan,
     secureChat: resolved.secureChat,
-    resourceSampling: resolved.resourceSampling,
+    resourceSampling: typeof resolved.resourceSampling === 'function'
+      ? resolved.resourceSampling() : resolved.resourceSampling,
     aggregateHistory: resolved.aggregateHistory,
   }));
 }

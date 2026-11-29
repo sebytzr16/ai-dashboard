@@ -1,6 +1,7 @@
 import type { DashboardPanel, DashboardSettings, Id, NotificationSettings, PanelTarget, ThresholdSettings } from '@aidash/contracts';
 import { PANEL_TARGET_KINDS, REDUCED_MOTION_VALUES } from '@aidash/contracts';
 import type { ReducedMotionPreference } from '@aidash/contracts';
+import { isLanAddress } from './LanInterfaces.js';
 
 export { REDUCED_MOTION_VALUES } from '@aidash/contracts';
 export type { NotificationSettings, ReducedMotionPreference, ThresholdSettings } from '@aidash/contracts';
@@ -168,7 +169,10 @@ export function validateSettingsPatch(value: unknown): Partial<HostSettings> {
     switch (key) {
       case 'lanEnabled': patch.lanEnabled = readBoolean(fieldValue, key); break;
       case 'lanInterface':
-        patch.lanInterface = fieldValue === null ? null : readLabel(fieldValue, key, 128);
+        if (fieldValue !== null && (typeof fieldValue !== 'string' || !isLanAddress(fieldValue))) {
+          fail(key, 'A specific LAN interface address is required');
+        }
+        patch.lanInterface = fieldValue;
         break;
       case 'port': patch.port = readInteger(fieldValue, key, 1, 65535); break;
       case 'allowLoopbackWithoutToken': patch.allowLoopbackWithoutToken = readBoolean(fieldValue, key); break;

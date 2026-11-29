@@ -1,29 +1,67 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import type { DashboardSnapshot, ServerMessage } from '@aidash/contracts';
+import type { DashboardSnapshot, PairBeginResponse, PairCompleteResponse, ServerMessage } from '@aidash/contracts';
 import { buildApp } from '../src/app.js';
+import { listenHost } from '../src/app/listen.js';
+import { primaryLanAddress } from '../src/settings/LanInterfaces.js';
+import { SettingsService } from '../src/settings/SettingsService.js';
 
 const allowedOrigin = 'http://127.0.0.1:5173';
+const LAN_ADDRESS = '203.0.113.10';
+const LAN_CLIENT = '203.0.113.20';
 let app: Awaited<ReturnType<typeof buildApp>>;
 let base: string;
 let dataDir: string;
+let settings: SettingsService;
 const sockets = new Set<WebSocket>();
 
 beforeAll(async () => {
   dataDir = mkdtempSync(join(tmpdir(), 'aidash-app-'));
-  app = await buildApp({ allowedOrigins: [allowedOrigin], mode: 'demo', demoScenario: 'solo', dataDir });
+  settings = new SettingsService({ dataDir });
+  await settings.update({ lanEnabled: true, lanInterface: LAN_ADDRESS });
+  app = await buildApp({ allowedOrigins: [allowedOrigin], mode: 'demo', demoScenario: 'solo', settings, dataDir });
   base = await app.listen({ host: '127.0.0.1', port: 0 });
 });
 
 afterAll(async () => {
   for (const socket of sockets) socket.terminate();
   await app?.close();
-  rmSync(dataDir, { recursive: true, force: true });
+  removeDataDir(dataDir);
 });
+
+function removeDataDir(directory: string): void {
+  for (const name of ['settings.json', 'devices.json']) rmSync(join(directory, name), { force: true });
+  rmdirSync(directory);
+}
+
+function connect(protocols: string[], origin?: string): WebSocket {
+  const socket = new WebSocket(
+    `${base.replace('http:', 'ws:')}/api/v1/stream`, protocols, origin === undefined ? {} : { origin },
+  );
+  sockets.add(socket);
+  socket.once('close', () => sockets.delete(socket));
+  return socket;
+}
+
+async function beginPairing(): Promise<PairBeginResponse> {
+  const response = await app.inject({ method: 'POST', url: '/api/v1/pair/begin', payload: {} });
+  expect(response.statusCode).toBe(200);
+  return response.json<PairBeginResponse>();
+}
+
+async function completePairing(invitation: PairBeginResponse): Promise<PairCompleteResponse> {
+  const url = new URL(invitation.pairingUrl);
+  const response = await app.inject({
+    method: 'POST', url: '/api/v1/pair/complete', remoteAddress: LAN_CLIENT, headers: { host: url.host },
+    payload: { code: url.hash.slice(1), confirmationCode: invitation.code, deviceName: 'Tablet' },
+  });
+  expect(response.statusCode).toBe(200);
+  return response.json<PairCompleteResponse>();
+}
 
 describe('loopback demo', () => {
   it('serves health and the seeded snapshot', async () => {
@@ -41,8 +79,7 @@ describe('loopback demo', () => {
   });
 
   it('serves hello and the same snapshot by WebSocket', async () => {
-    const socket = new WebSocket(`${base.replace('http:', 'ws:')}/api/v1/stream`, ['aidash.v1'], { origin: allowedOrigin });
-    sockets.add(socket);
+    const socket = connect(['aidash.v1'], base);
     const messages = new Promise<ServerMessage[]>((resolve, reject) => {
       const received: ServerMessage[] = [];
       socket.once('error', reject);
@@ -67,4 +104,182 @@ describe('loopback demo', () => {
     const response = await fetch(`${base}/api/v1/snapshot`, { headers: { origin: 'https://foreign.example' } });
     expect(response.status).toBe(403);
   });
+
+  it('rejects DNS rebinding Host headers on authenticated and public routes', async () => {
+    for (const url of ['/api/v1/snapshot', '/api/v1/health', '/api/v1/pair/complete']) {
+      const response = await app.inject({
+        method: url.endsWith('complete') ? 'POST' : 'GET', url,
+        headers: { host: '127.rebind.example:4317' },
+      });
+      expect(response.statusCode).toBe(403);
+    }
+  });
+
+  it('requires the subprotocol and exact Origin on real tokenless upgrades', async () => {
+    const addresses = [
+      { protocols: ['other'], origin: base },
+      { protocols: ['aidash.v1'], origin: undefined },
+      { protocols: ['aidash.v1'], origin: base.replace('http:', 'https:') },
+      { protocols: ['aidash.v1'], origin: allowedOrigin },
+    ];
+    for (const { protocols, origin } of addresses) {
+      const socket = connect(protocols, origin);
+      const status = new Promise<number | undefined>((resolve, reject) => {
+        socket.once('unexpected-response', (_request, response) => {
+          response.resume();
+          resolve(response.statusCode);
+        });
+        socket.once('error', reject);
+        socket.once('open', () => reject(new Error('Unexpected upgrade')));
+      });
+      expect(await status).toBe(403);
+      socket.terminate();
+    }
+  });
+
+  it('uses live loopback settings while pairing completion stays public', async () => {
+    const invitation = await beginPairing();
+    expect(new URL(invitation.pairingUrl).host).toBe(`${LAN_ADDRESS}:${new URL(base).port}`);
+    const patch = await app.inject({
+      method: 'PATCH', url: '/api/v1/settings', payload: { allowLoopbackWithoutToken: false },
+    });
+    expect(patch.statusCode).toBe(200);
+    try {
+      expect((await app.inject('/api/v1/snapshot')).statusCode).toBe(401);
+      const paired = await completePairing(invitation);
+      const response = await app.inject({
+        url: '/api/v1/snapshot', remoteAddress: LAN_CLIENT,
+        headers: { host: new URL(invitation.pairingUrl).host, authorization: `Bearer ${paired.deviceToken}` },
+      });
+      expect(response.statusCode).toBe(200);
+    } finally {
+      await settings.update({ allowLoopbackWithoutToken: true });
+    }
+  });
+
+  it('serves capabilities from live settings with no caching', async () => {
+    const initial = await app.inject('/api/v1/capabilities');
+    expect(initial.headers['cache-control']).toBe('no-store');
+    const original = settings.read().resourceSampling;
+    try {
+      const patch = await app.inject({
+        method: 'PATCH', url: '/api/v1/settings', payload: { resourceSampling: !original },
+      });
+      expect(patch.statusCode).toBe(200);
+      const updated = await app.inject('/api/v1/capabilities');
+      expect(updated.headers['cache-control']).toBe('no-store');
+      expect(updated.json()).toMatchObject({ resourceSampling: !original });
+    } finally {
+      await settings.update({ resourceSampling: original });
+    }
+  });
+
+  it('closes only the affected device sockets on token rotation and revocation', async () => {
+    const device = await completePairing(await beginPairing());
+    const local = connect(['aidash.v1'], base);
+    const original = connect(['aidash.v1', `token.${device.deviceToken}`]);
+    await Promise.all([once(local, 'open'), once(original, 'open')]);
+    const originalClosed = once(original, 'close');
+    const rotated = await app.inject({
+      method: 'POST', url: '/api/v1/pair/rotate', payload: { deviceId: device.deviceId },
+    });
+    expect(rotated.statusCode).toBe(200);
+    await originalClosed;
+    expect(local.readyState).toBe(WebSocket.OPEN);
+    const stale = await app.inject({
+      url: '/api/v1/snapshot', headers: { authorization: `Bearer ${device.deviceToken}` },
+    });
+    expect(stale.statusCode).toBe(401);
+    const current = connect(['aidash.v1', `token.${rotated.json<PairCompleteResponse>().deviceToken}`]);
+    await once(current, 'open');
+    const currentClosed = once(current, 'close');
+    const revoked = await app.inject({
+      method: 'POST', url: '/api/v1/pair/revoke', payload: { deviceId: device.deviceId },
+    });
+    expect(revoked.statusCode).toBe(200);
+    await currentClosed;
+    expect(local.readyState).toBe(WebSocket.OPEN);
+    local.close();
+  });
+
+  it('denies sensitive operations to paired devices and lets them end a session', async () => {
+    const invite = await beginPairing();
+    const { deviceToken } = await completePairing(invite);
+    const headers = { host: new URL(invite.pairingUrl).host, authorization: `Bearer ${deviceToken}` };
+    for (const [url, payload] of [
+      ['/api/v1/settings', { lanEnabled: false }],
+      ['/api/v1/integrations/connect', { integrationId: 'codex', approved: true }],
+      ['/api/v1/work-sessions/start', { captureContent: true }],
+      ['/api/v1/pair/begin', {}],
+    ] as const) {
+      const denied = await app.inject({
+        method: url.endsWith('/settings') ? 'PATCH' : 'POST', url, payload, headers, remoteAddress: LAN_CLIENT,
+      });
+      expect(denied.statusCode).toBe(403);
+      expect(denied.json()).toMatchObject({ code: 'loopback_only' });
+    }
+    const current = await app.inject('/api/v1/work-sessions/current');
+    const sessionId = (current.json() as { workSession: { id: string } }).workSession.id;
+    const local = connect(['aidash.v1'], base);
+    const device = connect(['aidash.v1', `token.${deviceToken}`]);
+    await Promise.all([once(local, 'open'), once(device, 'open')]);
+    const closed = Promise.all([once(local, 'close'), once(device, 'close')]);
+    const sessionClosed = once(device, 'message');
+    const ended = await app.inject({
+      method: 'POST', url: '/api/v1/work-sessions/end', remoteAddress: LAN_CLIENT, headers,
+      payload: { confirm: 'DELETE', workSessionId: sessionId },
+    });
+    expect(ended.statusCode).toBe(200);
+    const [notice] = await sessionClosed;
+    expect(JSON.parse(String(notice))).toMatchObject({ type: 'session.closed', workSessionId: sessionId });
+    await closed;
+    const snapshot = await app.inject({ url: '/api/v1/snapshot', remoteAddress: LAN_CLIENT, headers });
+    expect(snapshot.json<DashboardSnapshot>()).toMatchObject({ workSession: null, recentEvents: [] });
+  });
+
+  it('returns a stable generic error for malformed JSON', async () => {
+    const response = await app.inject({
+      method: 'PATCH', url: '/api/v1/settings', headers: { 'content-type': 'application/json' },
+      payload: '{"privateField": /private/path}',
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({ code: 'invalid_request', message: 'Request is invalid' });
+  });
+});
+
+const localLan = primaryLanAddress();
+it.skipIf(localLan === null)('serves the pairing URL on the bound LAN interface', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aidash-listen-'));
+  const host = await buildApp({ mode: 'demo', dataDir: directory, bindAddress: localLan });
+  let listener: Awaited<ReturnType<typeof listenHost>> | undefined;
+  try {
+    listener = await listenHost(host, 0, localLan);
+    const response = await fetch(`${listener.address}/api/v1/pair/begin`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    });
+    expect(response.status).toBe(200);
+    const { pairingUrl, code } = await response.json() as PairBeginResponse;
+    const url = new URL(pairingUrl);
+    expect(url.hostname).toBe(localLan);
+    expect(url.port).toBe(new URL(listener.address).port);
+    const paired = await fetch(new URL('/api/v1/pair/complete', url), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: url.hash.slice(1), confirmationCode: code, deviceName: 'LAN tablet' }),
+    });
+    expect(paired.status).toBe(200);
+    const { deviceToken } = await paired.json() as PairCompleteResponse;
+    const stream = new URL('/api/v1/stream', url);
+    stream.protocol = 'ws:';
+    const socket = new WebSocket(stream, ['aidash.v1', `token.${deviceToken}`], { origin: url.origin });
+    try {
+      await once(socket, 'open');
+      expect(socket.protocol).toBe('aidash.v1');
+    } finally {
+      socket.terminate();
+    }
+  } finally {
+    if (listener) await listener.close();
+    else await host.close();
+    removeDataDir(directory);
+  }
 });

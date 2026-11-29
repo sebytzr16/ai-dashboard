@@ -1,4 +1,6 @@
 import { networkInterfaces } from 'node:os';
+import { isIPv4 } from 'node:net';
+import { isLoopbackAddress } from '../auth/request.js';
 
 /** An approved IPv4 interface address the host may bind to for LAN pairing. */
 export interface LanInterface {
@@ -34,27 +36,6 @@ export function primaryLanAddress(): string | null {
   return listLanInterfaces()[0]?.address ?? null;
 }
 
-const CACHE_MS = 30_000;
-let cachedAt = 0;
-const cachedNames = new Set<string>();
-
-/**
- * Whether a Host header hostname belongs to this machine. Used to reject DNS
- * rebinding: a browser must address the host by loopback or a local interface.
- * The interface list is cached briefly to avoid a syscall per request.
- */
-export function isLocalHostname(hostname: string, now: number = Date.now()): boolean {
-  if (cachedNames.size === 0 || now - cachedAt > CACHE_MS) {
-    cachedNames.clear();
-    cachedNames.add('localhost');
-    cachedNames.add('127.0.0.1');
-    cachedNames.add('::1');
-    for (const entries of Object.values(networkInterfaces())) {
-      for (const entry of entries ?? []) {
-        cachedNames.add(entry.address.toLowerCase());
-      }
-    }
-    cachedAt = now;
-  }
-  return cachedNames.has(hostname.toLowerCase());
+export function isLanAddress(address: string): boolean {
+  return isIPv4(address) && address !== '0.0.0.0' && !isLoopbackAddress(address);
 }
