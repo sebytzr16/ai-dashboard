@@ -1,7 +1,9 @@
-import { Activity, Bell, Circle, Clock3, Eye, EyeOff, GitFork, LayoutGrid, Settings } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+  Activity, Bell, Circle, Clock3, GitFork, LayoutGrid, Loader2, Settings, Wifi, WifiOff,
+} from 'lucide-react';
+import { useEffect, useState } from 'react';
 import type { MouseEvent, ReactNode } from 'react';
-import type { EndWorkSessionRequest } from '@aidash/contracts';
+import type { EndWorkSessionRequest, EndWorkSessionResponse, SettingsResponse } from '@aidash/contracts';
 import { Agent } from '../screens/agent';
 import { Overview } from '../screens/overview';
 import { Performance } from '../screens/performance';
@@ -9,6 +11,12 @@ import { DashboardSettingsScreen } from '../screens/settings';
 import { Timeline } from '../screens/timeline';
 import { Workflow } from '../screens/workflow';
 import { useDashboard } from '../store';
+import { maskProjectName } from '../store/privacy';
+import { postJson, getJson } from '../net/api';
+import { ConfirmDialog, EmptyState, IconButton } from '../components/ui';
+import { agentIdFromPath, navigate, useCurrentPath } from './router';
+
+export { navigate } from './router';
 
 const tabs = [
   { path: '/overview', label: 'Overview', Icon: LayoutGrid },
@@ -17,14 +25,35 @@ const tabs = [
   { path: '/timeline', label: 'Timeline', Icon: Clock3 },
 ] as const;
 
-function readPath(): string {
-  return window.location.pathname.replace(/\/$/, '') || '/overview';
+const CONNECTION_LABEL = {
+  connecting: 'Connecting',
+  connected: 'Live',
+  reconnecting: 'Reconnecting',
+  disconnected: 'Disconnected',
+} as const;
+
+function ConnectionIcon({ status }: { status: keyof typeof CONNECTION_LABEL }) {
+  if (status === 'connected') return <Wifi size={14} aria-hidden="true" />;
+  if (status === 'disconnected') return <WifiOff size={14} aria-hidden="true" />;
+  if (status === 'reconnecting' || status === 'connecting') return <Loader2 size={14} aria-hidden="true" />;
+  return <Circle size={8} fill="currentColor" aria-hidden="true" />;
 }
 
-/** Use with app-local anchor clicks to preserve the live store across views. */
-export function navigate(path: string): void {
-  window.history.pushState(null, '', path);
-  window.dispatchEvent(new PopStateEvent('popstate'));
+const CONFIRMATION_TEXT = 'End this monitoring session and delete its collected prompts, responses, timeline details, temporary notes and session data? '
+  + 'Original coding-tool histories, source code, and Git worktrees will not be touched.';
+
+function DoneButton({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
+  return (
+    <button
+      className="btn btn-primary"
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={disabled ? 'No active monitoring session' : 'End the monitoring session and delete its collected data'}
+    >
+      <Activity size={16} aria-hidden="true" /> Done Working for Today
+    </button>
+  );
 }
 
 function screen(path: string): ReactNode {
@@ -34,58 +63,96 @@ function screen(path: string): ReactNode {
     case '/workflow': return <Workflow />;
     case '/timeline': return <Timeline />;
     case '/settings': return <DashboardSettingsScreen />;
+    default: {
+      const agentId = agentIdFromPath(path);
+      if (agentId) return <Agent agentId={agentId} />;
+      return (
+        <EmptyState
+          title="Page unavailable"
+          description="This address does not match a dashboard view."
+          action={<a className="btn" href="/overview">Back to overview</a>}
+        />
+      );
+    }
   }
-  const agentId = /^\/agents\/([^/]+)$/.exec(path)?.[1];
-  if (agentId) {
-    try { return <Agent agentId={decodeURIComponent(agentId)} />; }
-    catch { return <p>Invalid agent address.</p>; }
-  }
-  return <p>Page unavailable.</p>;
 }
 
 export function AppShell() {
-  const [path, setPath] = useState(readPath);
-  const [ending, setEnding] = useState(false);
-  const [endResult, setEndResult] = useState('');
-  const dialog = useRef<HTMLDialogElement>(null);
+  const path = useCurrentPath();
   const snapshot = useDashboard((state) => state.snapshot);
-  const status = useDashboard((state) => state.connection);
+  const connection = useDashboard((state) => state.connection);
   const hasGap = useDashboard((state) => state.hasGap);
+  const setGap = useDashboard((state) => state.setGap);
   const projectId = useDashboard((state) => state.projectId);
   const selectProject = useDashboard((state) => state.selectProject);
   const privacyMode = useDashboard((state) => state.privacyMode);
   const setPrivacyMode = useDashboard((state) => state.setPrivacyMode);
-  const workSessionId = snapshot?.workSession?.id;
-  const [confirmedSessionId, setConfirmedSessionId] = useState<string | null>(null);
+  const alertCount = useDashboard((state) =>
+    (state.snapshot?.alerts ?? []).filter((alert) => alert.state === 'active' && !alert.suppressed).length);
 
+  const [targetSessionId, setTargetSessionId] = useState<string | null>(null);
+  const [endOpen, setEndOpen] = useState(false);
+  const [ending, setEnding] = useState(false);
+  const [endError, setEndError] = useState<string | null>(null);
+  const [endSuccess, setEndSuccess] = useState<string | null>(null);
+
+  const workSessionId = snapshot?.workSession?.id ?? null;
+
+  // Layout comes from settings when the host exposes it; failure keeps the snapshot panels.
   useEffect(() => {
-    const sync = () => setPath(readPath());
-    window.addEventListener('popstate', sync);
-    return () => window.removeEventListener('popstate', sync);
-  }, []);
+    if (connection !== 'connected') return;
+    let cancelled = false;
+    getJson<SettingsResponse>('/api/v1/settings')
+      .then((settings) => {
+        if (!cancelled) useDashboard.getState().applySettingsPanels(settings.panels);
+      })
+      .catch(() => {
+        if (!cancelled) useDashboard.getState().applySettingsPanels(null);
+      });
+    return () => { cancelled = true; };
+  }, [connection]);
 
   function follow(event: MouseEvent<HTMLAnchorElement>): void {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (event.currentTarget.target === '_blank') return;
     event.preventDefault();
     navigate(event.currentTarget.pathname);
   }
 
-  async function endSession(): Promise<void> {
-    if (!confirmedSessionId || ending) return;
+  function beginEndSession(): void {
+    if (!workSessionId) return;
+    setTargetSessionId(workSessionId);
+    setEndError(null);
+    setEndSuccess(null);
+    setEndOpen(true);
+  }
+
+  function closeEndDialog(): void {
+    if (ending) return;
+    setEndOpen(false);
+    setEndError(null);
+    setEndSuccess(null);
+  }
+
+  async function confirmEndSession(): Promise<void> {
+    if (!targetSessionId || ending) return;
     setEnding(true);
-    setEndResult('');
-    const body: EndWorkSessionRequest = { workSessionId: confirmedSessionId, confirm: 'delete-and-reset' };
+    setEndError(null);
+    const body: EndWorkSessionRequest = { workSessionId: targetSessionId, confirm: 'delete-and-reset' };
     try {
-      const response = await fetch('/api/v1/work-sessions/end', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-      });
-      if (!response.ok) throw new Error('Cleanup failed');
+      const result = await postJson<EndWorkSessionResponse>('/api/v1/work-sessions/end', body);
+      if (result.workSessionId !== targetSessionId) {
+        throw new Error('The host reported a different WorkSession. Nothing was cleared locally.');
+      }
       const state = useDashboard.getState();
-      if (state.cursor.workSessionId === confirmedSessionId) state.reset();
-      dialog.current?.close();
-      setEndResult('Ready for a new session.');
-    } catch {
-      setEndResult('Session cleanup could not be confirmed. Check the connection and try again.');
+      if (state.cursor.workSessionId === targetSessionId) state.reset();
+      setEndSuccess(result.retainedAnonymousAggregates
+        ? 'Session deleted. Only the opted-in anonymous totals were retained. Ready for a new session.'
+        : 'Session deleted. Ready for a new session.');
+    } catch (error) {
+      setEndError(error instanceof Error
+        ? error.message
+        : 'Session cleanup could not be confirmed. Check the connection and try again.');
     } finally {
       setEnding(false);
     }
@@ -93,53 +160,136 @@ export function AppShell() {
 
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       <header className="shell-top">
-        <a className="shell-brand" href="/overview" onClick={follow}><Activity size={20} aria-hidden="true" /> AI Dashboard</a>
-        <select className="shell-control" aria-label="Project" value={projectId ?? ''} onChange={(event) => selectProject(event.target.value || null)}>
-          <option value="">All projects</option>
-          {snapshot?.projects.map((project, index) => (
-            <option key={project.id} value={project.id}>{privacyMode ? `Project ${index + 1}` : project.name}</option>
+        <a className="shell-brand" href="/overview" onClick={follow}>
+          <span className="shell-brand-mark" aria-hidden="true"><Activity size={18} /></span>
+          AI Dashboard
+        </a>
+
+        <div className="shell-project">
+          <label className="sr-only" htmlFor="project-switcher">Project</label>
+          <select
+            id="project-switcher"
+            className="shell-control shell-project-select"
+            value={projectId ?? ''}
+            onChange={(event) => selectProject(event.target.value || null)}
+          >
+            <option value="">Project: All projects</option>
+            {(snapshot?.projects ?? []).map((project, index) => (
+              <option key={project.id} value={project.id}>
+                {`Project: ${maskProjectName(project.name, index, privacyMode)}`}
+              </option>
+            ))}
+          </select>
+          <span className="live-dot" data-live={connection === 'connected' ? 'true' : 'false'} aria-hidden="true" />
+        </div>
+
+        <nav className="shell-tabs" aria-label="Dashboard tabs">
+          {tabs.map(({ path: target, label, Icon }) => (
+            <a
+              key={target}
+              className="shell-nav-link"
+              href={target}
+              onClick={follow}
+              aria-current={path === target ? 'page' : undefined}
+            >
+              <Icon size={17} aria-hidden="true" /> <span>{label}</span>
+            </a>
           ))}
-        </select>
-        <span className="shell-status" data-status={status} role="status">
-          <Circle size={8} fill="currentColor" aria-hidden="true" />
-          {status === 'reconnecting' ? 'Reconnecting' : status === 'connected' ? 'Connected' : status === 'connecting' ? 'Connecting' : 'Disconnected'}
-        </span>
-        <a href="/timeline" aria-label="Alerts" onClick={follow}><Bell size={20} aria-hidden="true" /></a>
-        <button className="shell-control" type="button" aria-label="Privacy mode" aria-pressed={privacyMode} onClick={() => setPrivacyMode(!privacyMode)}>
-          {privacyMode ? <EyeOff size={20} aria-hidden="true" /> : <Eye size={20} aria-hidden="true" />}
-        </button>
-        <a href="/settings" aria-label="Settings" aria-current={path === '/settings' ? 'page' : undefined} onClick={follow}><Settings size={20} aria-hidden="true" /></a>
+        </nav>
+
+        <div className="shell-actions">
+          <span className="shell-pill" data-status={connection} role="status" aria-live="polite">
+            <ConnectionIcon status={connection} />
+            {CONNECTION_LABEL[connection]}
+          </span>
+          <IconButton
+            label={privacyMode ? 'Privacy mode on' : 'Privacy mode off'}
+            pressed={privacyMode}
+            onClick={() => setPrivacyMode(!privacyMode)}
+          >
+            {privacyMode ? <EyeOff size={19} aria-hidden="true" /> : <Eye size={19} aria-hidden="true" />}
+          </IconButton>
+          <a className="shell-link shell-bell" href="/timeline" onClick={follow} aria-label={`Alerts${alertCount ? `, ${alertCount} active` : ''}`}>
+            <Bell size={19} aria-hidden="true" />
+            {alertCount > 0 ? <span className="shell-badge" aria-hidden="true">{alertCount > 99 ? '99+' : alertCount}</span> : null}
+          </a>
+          <a className="shell-link" href="/settings" onClick={follow} aria-label="Settings" aria-current={path === '/settings' ? 'page' : undefined}>
+            <Settings size={19} aria-hidden="true" />
+          </a>
+          <span className="shell-done-wide">
+            <DoneButton disabled={!workSessionId} onClick={beginEndSession} />
+          </span>
+        </div>
       </header>
-      <main className="shell-main">
-        {snapshot?.mode === 'demo' && <p className="shell-notice">Demo mode</p>}
-        {hasGap && <p className="shell-notice" role="status">Some events are unavailable.</p>}
-        {endResult && <p className="shell-notice" role="status">{endResult}</p>}
+
+      <main className="shell-main" id="main-content">
+        <div className="shell-banners">
+          {snapshot?.mode === 'demo' ? (
+            <p className="banner" data-tone="iris">
+              Demo mode — synthetic observations from the built-in mock source.
+            </p>
+          ) : null}
+          {connection === 'reconnecting' ? (
+            <p className="banner" data-tone="warning" role="status">
+              Disconnected from the host — attempting to reconnect. Live values may be out of date.
+            </p>
+          ) : null}
+          {connection === 'disconnected' && !snapshot ? (
+            <p className="banner" data-tone="danger" role="status">
+              Not connected to the host. Start the AI Dashboard host service to see live data.
+            </p>
+          ) : null}
+          {hasGap ? (
+            <p className="banner" data-tone="warning" role="status">
+              Some events are unavailable.
+              <span className="banner-spacer" />
+              <button type="button" className="btn btn-quiet xs" onClick={() => setGap(false)}>
+                Dismiss
+              </button>
+            </p>
+          ) : null}
+        </div>
         {screen(path)}
       </main>
+
       <nav className="shell-nav" aria-label="Dashboard">
-        {tabs.map(({ path: target, Icon, label }) => (
-          <a key={target} href={target} onClick={follow} aria-current={path === target ? 'page' : undefined}>
-            <Icon size={18} aria-hidden="true" /> {label}
+        {tabs.map(({ path: target, label, Icon }) => (
+          <a
+            key={target}
+            className="shell-nav-link"
+            href={target}
+            onClick={follow}
+            aria-current={path === target ? 'page' : undefined}
+          >
+            <Icon size={18} aria-hidden="true" /> <span>{label}</span>
           </a>
         ))}
-        {workSessionId && <button className="shell-control shell-end" type="button" onClick={() => {
-          setEndResult('');
-          setConfirmedSessionId(workSessionId);
-          dialog.current?.showModal();
-        }}>Done Working for Today</button>}
+        <button
+          className="btn btn-primary shell-end"
+          type="button"
+          onClick={beginEndSession}
+          disabled={!workSessionId}
+          title={workSessionId ? 'End the monitoring session and delete its collected data' : 'No active monitoring session'}
+        >
+          <Activity size={16} aria-hidden="true" /> Done Working for Today
+        </button>
       </nav>
-      <dialog ref={dialog} className="shell-dialog" aria-labelledby="end-title">
-        <h2 id="end-title">End this monitoring session?</h2>
-        <p>Delete collected prompts, responses, timeline details, notes, and session data from AI Dashboard. Original coding-tool histories, source code, and Git worktrees stay in place.</p>
-        {endResult && ending === false && <p role="status">{endResult}</p>}
-        <div className="shell-dialog-actions">
-          <button className="shell-control" type="button" onClick={() => dialog.current?.close()} disabled={ending}>Cancel</button>
-          <button className="shell-control" type="button" onClick={() => void endSession()} disabled={ending}>
-            {ending ? 'Deleting…' : 'Delete and reset'}
-          </button>
-        </div>
-      </dialog>
+
+      <ConfirmDialog
+        open={endOpen}
+        title="End this monitoring session?"
+        confirmLabel="Delete and reset"
+        destructive
+        busy={ending}
+        error={endError}
+        success={endSuccess}
+        onConfirm={() => void confirmEndSession()}
+        onClose={closeEndDialog}
+      >
+        {CONFIRMATION_TEXT}
+      </ConfirmDialog>
     </div>
   );
 }

@@ -1,0 +1,183 @@
+import type {
+  AgentInstance, Alert, DashboardSnapshot, Measured, NormalizedEvent, Task, Worktree,
+} from '@aidash/contracts';
+
+const MAX_AGENTS = 256;
+const MAX_TASKS = 512;
+const MAX_ALERTS = 256;
+const MAX_EVENTS = 256;
+
+/** Client-side projection: fold streamed events into the snapshot without a host round trip. */
+export function applyEventsToSnapshot(
+  snapshot: DashboardSnapshot,
+  events: readonly NormalizedEvent[],
+): DashboardSnapshot {
+  if (!events.length) return snapshot;
+  const sessionId = snapshot.workSession?.id ?? null;
+  let agents: AgentInstance[] | undefined;
+  let tasks: Task[] | undefined;
+  let alerts: Alert[] | undefined;
+  let worktrees: Worktree[] | undefined;
+  let throughHostSequence = snapshot.throughHostSequence;
+
+  const agentList = (): AgentInstance[] => (agents ??= [...snapshot.agents]);
+  const taskList = (): Task[] => (tasks ??= [...snapshot.tasks]);
+  const alertList = (): Alert[] => (alerts ??= [...snapshot.alerts]);
+  const worktreeList = (): Worktree[] => (worktrees ??= [...snapshot.worktrees]);
+
+  for (const event of events) {
+    if (event.workSessionId !== sessionId || event.hostSequence <= snapshot.throughHostSequence) continue;
+    throughHostSequence = Math.max(throughHostSequence, event.hostSequence);
+
+    switch (event.type) {
+      case 'agent.started':
+      case 'agent.status':
+      case 'agent.idle':
+      case 'agent.stopped': {
+        if (!event.agentId) break;
+        const list = agentList();
+        const index = list.findIndex((agent) => agent.id === event.agentId);
+        const previous = index >= 0 ? list[index] : undefined;
+        const runtimeSessionIds = new Set(previous?.runtimeSessionIds ?? []);
+        if (event.runtimeSessionId) runtimeSessionIds.add(event.runtimeSessionId);
+        const projectId = event.projectId ?? previous?.projectId;
+        const worktreeId = event.worktreeId ?? previous?.worktreeId;
+        const role = event.payload.role ?? previous?.role;
+        const model = event.payload.model ?? previous?.model;
+        const provider = event.payload.provider ?? previous?.provider;
+        const activity = event.payload.activity ?? previous?.activity;
+        const next: AgentInstance = {
+          id: event.agentId,
+          workSessionId: event.workSessionId,
+          connectionId: event.source.connectionId,
+          name: event.payload.name ?? previous?.name ?? event.agentId,
+          runtimeSessionIds: [...runtimeSessionIds].slice(0, 32),
+          parentAgentId: event.parentAgentId ?? previous?.parentAgentId ?? null,
+          status: event.payload.status,
+          statusProvenance: event.payload.statusProvenance,
+          lastObservedAt: event.observedTimestamp,
+          ...(projectId === undefined ? {} : { projectId }),
+          ...(worktreeId === undefined ? {} : { worktreeId }),
+          ...(role === undefined ? {} : { role }),
+          ...(model === undefined ? {} : { model }),
+          ...(provider === undefined ? {} : { provider }),
+          ...(activity === undefined ? {} : { activity }),
+        };
+        if (index >= 0) list[index] = next;
+        else list.push(next);
+        if (list.length > MAX_AGENTS) list.splice(0, list.length - MAX_AGENTS);
+        break;
+      }
+      case 'task.assigned':
+      case 'task.started':
+      case 'task.updated':
+      case 'task.blocked':
+      case 'task.completed':
+      case 'task.failed': {
+        if (!event.taskId) break;
+        const list = taskList();
+        const index = list.findIndex((task) => task.id === event.taskId);
+        const previous = index >= 0 ? list[index] : undefined;
+        const next: Task = {
+          id: event.taskId,
+          workSessionId: event.workSessionId,
+          title: event.payload.title ?? previous?.title ?? 'Task',
+          status: taskStatus(event.type, previous),
+          ...(event.payload.stage === undefined ? {} : { stage: event.payload.stage }),
+          ...(event.payload.ownerAgentId === undefined ? {} : { ownerAgentId: event.payload.ownerAgentId }),
+          ...(event.projectId === undefined ? {} : { projectId: event.projectId }),
+          ...(event.worktreeId === undefined ? {} : { worktreeId: event.worktreeId }),
+          ...(event.payload.dependsOnTaskIds === undefined ? {} : { dependsOnTaskIds: event.payload.dependsOnTaskIds }),
+          ...(event.payload.waitingForAgentId === undefined ? {} : { waitingForAgentId: event.payload.waitingForAgentId }),
+          ...(event.payload.relationshipProvenance === undefined ? {} : { relationshipProvenance: event.payload.relationshipProvenance }),
+          ...(event.type === 'task.blocked' && event.payload.reason !== undefined ? { blockingReason: event.payload.reason } : {}),
+          ...((event.type === 'task.started' || event.type === 'task.assigned') ? { startedAt: event.observedTimestamp } : {}),
+          ...((event.type === 'task.completed' || event.type === 'task.failed') ? { completedAt: event.observedTimestamp } : {}),
+        };
+        if (index >= 0) list[index] = next;
+        else list.push(next);
+        if (list.length > MAX_TASKS) list.splice(0, list.length - MAX_TASKS);
+        break;
+      }
+      case 'alert.raised': {
+        const list = alertList();
+        const alertId = event.payload.alertId;
+        const index = list.findIndex((alert) => alert.id === alertId);
+        if (index >= 0) break;
+        list.push({
+          id: alertId,
+          ruleId: event.payload.ruleId,
+          title: event.payload.title,
+          ...(event.payload.summary === undefined ? {} : { summary: event.payload.summary }),
+          severity: event.severity,
+          state: 'active',
+          raisedAt: event.observedTimestamp,
+          acknowledged: false,
+          suppressed: false,
+          workSessionId: event.workSessionId,
+          ...(event.projectId === undefined ? {} : { projectId: event.projectId }),
+          ...(event.agentId === undefined ? {} : { agentId: event.agentId }),
+          ...(event.taskId === undefined ? {} : { taskId: event.taskId }),
+        });
+        if (list.length > MAX_ALERTS) list.splice(0, list.length - MAX_ALERTS);
+        break;
+      }
+      case 'git.changed': {
+        if (!event.worktreeId) break;
+        const list = worktreeList();
+        const index = list.findIndex((worktree) => worktree.id === event.worktreeId);
+        const previous = index >= 0 ? list[index] : undefined;
+        if (!previous) break;
+        const measured = <T>(value: T | null): Measured<T> => ({
+          value, quality: event.quality, asOf: event.observedTimestamp,
+        });
+        list[index] = {
+          ...previous,
+          branch: measured(event.payload.branch),
+          dirty: measured(event.payload.dirty),
+          changedFiles: measured(event.payload.changedFiles),
+          insertions: measured(event.payload.insertions),
+          deletions: measured(event.payload.deletions),
+        };
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  let recentEvents: readonly NormalizedEvent[] = snapshot.recentEvents;
+  const newest = events[events.length - 1];
+  if (newest && (snapshot.recentEvents.length === 0 || newest.hostSequence > (snapshot.recentEvents.at(-1)?.hostSequence ?? -1))) {
+    const byId = new Map(snapshot.recentEvents.map((event) => [event.eventId, event]));
+    for (const event of events) byId.set(event.eventId, event);
+    recentEvents = [...byId.values()]
+      .sort((a, b) => a.hostSequence - b.hostSequence)
+      .slice(-MAX_EVENTS);
+  }
+
+  return {
+    ...snapshot,
+    ...(agents === undefined ? {} : { agents }),
+    ...(tasks === undefined ? {} : { tasks }),
+    ...(alerts === undefined ? {} : { alerts }),
+    ...(worktrees === undefined ? {} : { worktrees }),
+    recentEvents,
+    throughHostSequence,
+  };
+}
+
+function taskStatus(
+  type: 'task.assigned' | 'task.started' | 'task.updated' | 'task.blocked' | 'task.completed' | 'task.failed',
+  previous: Task | undefined,
+): Task['status'] {
+  switch (type) {
+    case 'task.assigned': return 'queued';
+    case 'task.started': return 'active';
+    case 'task.updated': return previous?.status ?? 'unknown';
+    case 'task.blocked': return 'blocked';
+    case 'task.completed': return 'completed';
+    case 'task.failed': return 'failed';
+    default: return previous?.status ?? 'unknown';
+  }
+}

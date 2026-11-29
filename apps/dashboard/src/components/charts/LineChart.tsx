@@ -1,0 +1,120 @@
+import { useEffect, useRef } from 'react';
+import uPlot from 'uplot';
+import { CHART_COLORS, CHART_FILLS, lastValue } from './palette';
+import type { ChartTone } from './palette';
+
+export interface ChartPoint {
+  /** Epoch milliseconds. */
+  t: number;
+  /** Null leaves a gap in the line. */
+  v: number | null;
+}
+
+export interface LineChartProps {
+  points: readonly ChartPoint[];
+  label: string;
+  height?: number;
+  tone?: ChartTone;
+  unit?: string;
+}
+
+function toAligned(points: readonly ChartPoint[]): [number[], (number | null)[]] {
+  const xs: number[] = [];
+  const ys: (number | null)[] = [];
+  for (const point of points) {
+    if (!Number.isFinite(point.t)) continue;
+    xs.push(point.t / 1000);
+    ys.push(typeof point.v === 'number' && Number.isFinite(point.v) ? point.v : null);
+  }
+  return [xs, ys];
+}
+
+/**
+ * uPlot canvas chart for larger time series. Repaints at most once per second,
+ * pauses while the document is hidden and resizes through ResizeObserver.
+ */
+export function LineChart({ points, label, height = 120, tone = 'cyan', unit }: LineChartProps) {
+  const host = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<uPlot | null>(null);
+  const latest = useRef<readonly ChartPoint[]>(points);
+
+  useEffect(() => {
+    latest.current = points;
+  }, [points]);
+
+  useEffect(() => {
+    const element = host.current;
+    if (!element) return;
+    const width = Math.max(120, Math.floor(element.clientWidth || 320));
+    const styles = window.getComputedStyle(element);
+    const token = styles.getPropertyValue(`--${tone}`).trim();
+    const color = token || CHART_COLORS[tone];
+    const options = {
+      width,
+      height,
+      padding: [8, 8, 0, 0] as [number, number, number, number],
+      legend: { show: false },
+      cursor: { show: false },
+      scales: { x: { time: true } },
+      axes: [
+        {
+          stroke: '#8b9bb4',
+          font: '10px system-ui, sans-serif',
+          size: 20,
+          grid: { stroke: 'rgba(175, 189, 210, .10)', width: 1 },
+          ticks: { stroke: 'rgba(175, 189, 210, .18)', width: 1 },
+        },
+        {
+          stroke: '#8b9bb4',
+          font: '10px system-ui, sans-serif',
+          size: 34,
+          grid: { stroke: 'rgba(175, 189, 210, .10)', width: 1 },
+          ticks: { show: false },
+        },
+      ],
+      series: [{}, { stroke: color, width: 2, spanGaps: false, fill: CHART_FILLS[tone] }],
+    };
+    const chart = new uPlot(options, toAligned(latest.current), element);
+    chartRef.current = chart;
+
+    const paint = (): void => {
+      if (document.hidden) return;
+      chartRef.current?.setData(toAligned(latest.current));
+    };
+    const timer = window.setInterval(paint, 1000);
+    const onVisibility = (): void => {
+      if (!document.hidden) paint();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      const active = chartRef.current;
+      if (!entry || !active) return;
+      const nextWidth = Math.floor(entry.contentRect.width);
+      if (nextWidth > 40) active.setSize({ width: nextWidth, height });
+    });
+    observer.observe(element);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      observer.disconnect();
+      chart.destroy();
+      chartRef.current = null;
+    };
+  }, [height, tone]);
+
+  const current = lastValue(points.map((point) => point.v));
+  return (
+    <div className="line-chart" role="img" aria-label={label}>
+      <div ref={host} className="chart-frame" />
+      {points.length === 0 ? (
+        <span className="chart-overlay chart-empty">No samples yet</span>
+      ) : null}
+      <span className="sr-only">
+        {`${label}: ${current === null ? 'not available' : String(current)}${unit ? ` ${unit}` : ''}`}
+      </span>
+    </div>
+  );
+}

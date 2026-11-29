@@ -1,18 +1,36 @@
 :root {
   color-scheme: dark;
   --canvas: #080e18;
+  --canvas-sunken: #050a12;
   --canvas-raised: #101722;
   --panel: #141f30;
+  --panel-muted: #111a29;
   --panel-raised: #1a2538;
+  --panel-hover: #1f2c42;
   --outline: rgba(158, 106, 255, .25);
+  --outline-soft: rgba(158, 106, 255, .12);
+  --outline-strong: rgba(158, 106, 255, .48);
   --glow: 0 0 18px rgba(158, 106, 255, .12);
+  --shadow-panel: 0 10px 28px rgba(3, 8, 16, .45);
+  --shadow-lift: 0 16px 40px rgba(3, 8, 16, .55);
+  --grid-line: rgba(175, 189, 210, .10);
+  --axis-text: #8b9bb4;
+  --overlay: rgba(4, 8, 15, .74);
   --iris: #9e6aff;
+  --iris-soft: rgba(158, 106, 255, .14);
   --cyan: #30c9ef;
+  --cyan-soft: rgba(48, 201, 239, .12);
   --mint: #41d9a3;
+  --mint-soft: rgba(65, 217, 163, .14);
   --amber: #f5b85c;
+  --amber-soft: rgba(245, 184, 92, .12);
   --coral: #fb6b7c;
+  --coral-soft: rgba(251, 107, 124, .12);
+  --brand-from: #9e6aff;
+  --brand-to: #30c9ef;
   --text: #f2f5ff;
   --text-muted: #afbdd2;
+  --text-faint: #7f8ea6;
   --status-connecting: var(--cyan);
   --status-active: var(--mint);
   --status-awaiting-tool: var(--cyan);
@@ -34,6 +52,7 @@
   --radius-sm: 8px;
   --radius-md: 12px;
   --radius-lg: 16px;
+  --radius-xl: 20px;
   --radius-pill: 999px;
   --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -53,18 +72,35 @@
   --motion-base: 180ms;
   --motion-slow: 220ms;
   --touch-target: 44px;
+  --max-content: 1680px;
+  --z-header: 20;
+  --z-nav: 20;
+  --z-overlay: 60;
 }
 
 .high-contrast {
   --canvas: #000;
+  --canvas-sunken: #000;
   --canvas-raised: #090d14;
   --panel: #101827;
+  --panel-muted: #0b1220;
   --panel-raised: #172236;
   --outline: #b9a1ef;
+  --outline-soft: #6f5ca8;
+  --outline-strong: #d9c8ff;
+  --grid-line: rgba(255, 255, 255, .28);
+  --axis-text: #e6eefc;
   --text: #fff;
   --text-muted: #dce7fb;
+  --text-faint: #c9d7ee;
   --iris: #c2a2ff;
+  --cyan: #7be6ff;
+  --mint: #7bf0c8;
+  --amber: #ffd08a;
+  --coral: #ff9aa5;
   --glow: none;
+  --shadow-panel: none;
+  --shadow-lift: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -72,5 +108,11 @@
     --motion-fast: 0ms;
     --motion-base: 0ms;
     --motion-slow: 0ms;
+  }
+
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
   }
 }

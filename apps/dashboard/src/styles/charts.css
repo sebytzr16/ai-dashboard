@@ -1,0 +1,63 @@
+/* ---------- shared chart chrome ---------- */
+
+.chart-empty {
+  display: grid;
+  place-items: center;
+  min-height: 64px;
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+.chart-frame { position: relative; min-width: 0; }
+.chart-overlay { position: absolute; inset: 0; pointer-events: none; }
+
+/* ---------- sparkline ---------- */
+
+.sparkline { display: block; width: 100%; height: auto; overflow: visible; }
+.sparkline .sparkline-line { fill: none; stroke: var(--spark-color, var(--iris)); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.sparkline .sparkline-area { fill: var(--spark-fill, rgba(158, 106, 255, .16)); stroke: none; }
+.sparkline .sparkline-dot { fill: var(--spark-color, var(--iris)); }
+.sparkline .sparkline-baseline { stroke: var(--grid-line); stroke-width: 1; }
+.sparkline[data-tone="cyan"] { --spark-color: var(--cyan); --spark-fill: rgba(48, 201, 239, .16); }
+.sparkline[data-tone="mint"] { --spark-color: var(--mint); --spark-fill: rgba(65, 217, 163, .16); }
+.sparkline[data-tone="amber"] { --spark-color: var(--amber); --spark-fill: rgba(245, 184, 92, .16); }
+.sparkline[data-tone="coral"] { --spark-color: var(--coral); --spark-fill: rgba(251, 107, 124, .16); }
+
+/* ---------- uPlot line chart ---------- */
+
+.line-chart { position: relative; width: 100%; min-width: 0; }
+.line-chart .uplot { width: 100%; font-family: var(--font-sans); }
+.line-chart .uplot .u-over,
+.line-chart .uplot .u-under { pointer-events: none; }
+
+/* ---------- donut ---------- */
+
+.donut { display: block; overflow: visible; }
+.donut-segment { fill: none; stroke-linecap: butt; }
+.donut-track { fill: none; stroke: rgba(175, 189, 210, .12); }
+.donut-center-label { fill: var(--text-muted); font-family: var(--font-sans); font-size: 11px; }
+.donut-center-value { fill: var(--text); font-family: var(--font-sans); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
+
+.donut-legend { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.donut-legend-row { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--text-muted); }
+.donut-legend-swatch { width: 9px; height: 9px; border-radius: 3px; flex: 0 0 auto; }
+.donut-legend-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.donut-legend-value { margin-inline-start: auto; color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* ---------- bar breakdown ---------- */
+
+.bar-breakdown { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.bar-row { display: grid; grid-template-columns: minmax(4rem, 34%) minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
+.bar-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
+.bar-track { height: 8px; border-radius: var(--radius-pill); background: rgba(175, 189, 210, .10); overflow: hidden; }
+.bar-fill { height: 100%; border-radius: inherit; background: var(--bar-color, var(--iris)); }
+.bar-value { color: var(--text); font-variant-numeric: tabular-nums; font-size: var(--text-xs); white-space: nowrap; }
+
+/* ---------- histogram ---------- */
+
+.histogram { display: block; width: 100%; height: auto; }
+.histogram-bar { fill: var(--hist-color, var(--cyan)); opacity: .85; transition: opacity var(--motion-fast) ease; }
+.histogram-bar:hover { opacity: 1; }
+.histogram-axis { stroke: var(--grid-line); stroke-width: 1; }
+.histogram-label { fill: var(--axis-text); font-family: var(--font-sans); font-size: 10px; }

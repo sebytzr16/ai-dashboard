@@ -1,12 +1,23 @@
 import { create } from 'zustand';
-import type { DashboardSnapshot, MetricSample, NormalizedEvent, StreamCursor } from '@aidash/contracts';
+import type {
+  Alert, DashboardPanel, DashboardSnapshot, MetricSample, NormalizedEvent, StreamCursor,
+} from '@aidash/contracts';
+import {
+  appendPoints, buildSeries, metricKey,
+} from './metrics';
+import type { MetricPoint } from './metrics';
+import { applyEventsToSnapshot } from './projection';
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
-interface DashboardStore {
+export interface DashboardStore {
   snapshot: DashboardSnapshot | null;
   events: readonly NormalizedEvent[];
   samples: readonly MetricSample[];
+  /** Bounded series index keyed by `seriesKey()`; untouched series keep their identity. */
+  series: Readonly<Record<string, readonly MetricPoint[]>>;
+  /** Panels from settings when available; `null` means use the snapshot panels. */
+  configuredPanels: readonly DashboardPanel[] | null;
   cursor: StreamCursor;
   connection: ConnectionState;
   hasGap: boolean;
@@ -16,45 +27,113 @@ interface DashboardStore {
   selectProject(projectId: string | null): void;
   setPrivacyMode(privacyMode: boolean): void;
   applySnapshot(snapshot: DashboardSnapshot): void;
+  applySettingsPanels(panels: readonly DashboardPanel[] | null): void;
+  setGap(hasGap: boolean): void;
+  /** Merge a streamed event batch. Events at or below the applied cursor are dropped. */
+  applyEventBatch(events: readonly NormalizedEvent[], cursor: StreamCursor): void;
+  /** Alias kept for callers that predate `applyEventBatch`. */
   applyBatch(events: readonly NormalizedEvent[], cursor: StreamCursor): void;
   applyMetrics(samples: readonly MetricSample[], workSessionId: string | null): void;
+  applyAlert(alert: Alert): void;
   reset(hasGap?: boolean): void;
 }
 
-const EMPTY_CURSOR: StreamCursor = { workSessionId: null, lastHostSequence: null };
+export const EMPTY_CURSOR: StreamCursor = { workSessionId: null, lastHostSequence: null };
 const MAX_EVENTS = 256;
 const MAX_SAMPLES = 600;
+const MAX_SERIES_POINTS = 600;
 
-function mergeEvents(previous: readonly NormalizedEvent[], next: readonly NormalizedEvent[]): NormalizedEvent[] {
+function mergeEvents(previous: readonly NormalizedEvent[], next: readonly NormalizedEvent[]): readonly NormalizedEvent[] {
+  if (!next.length) return previous;
   const byId = new Map([...previous, ...next].map((event) => [event.eventId, event]));
   return [...byId.values()].sort((a, b) => a.hostSequence - b.hostSequence).slice(-MAX_EVENTS);
 }
 
-export const useDashboard = create<DashboardStore>((set) => ({
-  snapshot: null, events: [], samples: [], cursor: EMPTY_CURSOR, connection: 'connecting',
-  hasGap: false, projectId: null, privacyMode: false,
+export const useDashboard = create<DashboardStore>((set, get) => ({
+  snapshot: null,
+  events: [],
+  samples: [],
+  series: {},
+  configuredPanels: null,
+  cursor: EMPTY_CURSOR,
+  connection: 'connecting',
+  hasGap: false,
+  projectId: null,
+  privacyMode: false,
+
   setConnection: (connection) => set({ connection }),
   selectProject: (projectId) => set({ projectId }),
   setPrivacyMode: (privacyMode) => set({ privacyMode }),
+  applySettingsPanels: (configuredPanels) => set({ configuredPanels }),
+  setGap: (hasGap) => set({ hasGap }),
+
   applySnapshot: (snapshot) => set((state) => {
     const workSessionId = snapshot.workSession?.id ?? null;
     const sameSession = workSessionId === state.cursor.workSessionId;
     return {
       snapshot,
-      events: mergeEvents(sameSession && snapshot.workSession?.status === 'active' ? state.events : [], snapshot.recentEvents),
+      events: mergeEvents(sameSession ? state.events : [], snapshot.recentEvents),
       samples: snapshot.samples.slice(-MAX_SAMPLES),
+      series: buildSeries(snapshot.samples.slice(-MAX_SAMPLES), MAX_SERIES_POINTS),
       projectId: snapshot.projects.some(({ id }) => id === state.projectId) ? state.projectId : null,
       cursor: { workSessionId, lastHostSequence: snapshot.throughHostSequence },
     };
   }),
-  applyBatch: (events, cursor) => set((state) => {
-    if (state.cursor.workSessionId !== cursor.workSessionId ||
-        (cursor.lastHostSequence ?? 0) < (state.cursor.lastHostSequence ?? 0)) return state;
-    return { events: mergeEvents(state.events, events), cursor };
+
+  applyEventBatch: (events, cursor) => set((state) => {
+    const sameSession = state.cursor.workSessionId === null ||
+      state.cursor.workSessionId === cursor.workSessionId;
+    if (!sameSession) return state;
+    const floor = state.cursor.workSessionId === cursor.workSessionId
+      ? (state.cursor.lastHostSequence ?? -1)
+      : -1;
+    const fresh = events.filter((event) => event.hostSequence > floor);
+    const highest = fresh.reduce((max, event) => Math.max(max, event.hostSequence), cursor.lastHostSequence ?? floor);
+    if (!fresh.length && highest === (state.cursor.lastHostSequence ?? -1)) return state;
+    return {
+      events: mergeEvents(state.events, fresh),
+      snapshot: state.snapshot ? applyEventsToSnapshot(state.snapshot, fresh) : state.snapshot,
+      cursor: {
+        workSessionId: cursor.workSessionId,
+        lastHostSequence: highest < 0 ? null : highest,
+      },
+    };
   }),
-  applyMetrics: (samples, workSessionId) => set((state) =>
-    state.cursor.workSessionId === workSessionId
-      ? { samples: [...state.samples, ...samples].slice(-MAX_SAMPLES) }
-      : state),
-  reset: (hasGap = false) => set({ snapshot: null, events: [], samples: [], cursor: EMPTY_CURSOR, projectId: null, hasGap }),
+
+  applyBatch: (events, cursor) => get().applyEventBatch(events, cursor),
+
+  applyMetrics: (samples, workSessionId) => set((state) => {
+    if (state.cursor.workSessionId !== null && workSessionId !== null &&
+        state.cursor.workSessionId !== workSessionId) return state;
+    if (!samples.length) return state;
+    const grouped = new Map<string, MetricSample[]>();
+    for (const sample of samples) {
+      const key = metricKey(sample);
+      const bucket = grouped.get(key);
+      if (bucket) bucket.push(sample);
+      else grouped.set(key, [sample]);
+    }
+    const series: Record<string, readonly MetricPoint[]> = { ...state.series };
+    for (const [key, bucket] of grouped) {
+      series[key] = appendPoints(series[key], bucket, MAX_SERIES_POINTS);
+    }
+    return { samples: [...state.samples, ...samples].slice(-MAX_SAMPLES), series };
+  }),
+
+  applyAlert: (alert) => set((state) => {
+    if (!state.snapshot) return state;
+    const alerts = state.snapshot.alerts.filter(({ id }) => id !== alert.id);
+    alerts.push(alert);
+    return { snapshot: { ...state.snapshot, alerts } };
+  }),
+
+  reset: (hasGap = false) => set({
+    snapshot: null,
+    events: [],
+    samples: [],
+    series: {},
+    cursor: EMPTY_CURSOR,
+    projectId: null,
+    hasGap,
+  }),
 }));
