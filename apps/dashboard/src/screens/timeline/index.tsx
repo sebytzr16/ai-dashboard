@@ -5,7 +5,7 @@ import { useDashboard } from '../../store';
 import { contextFromRollup, findRollup, isBusyStatus, workSessionRollup } from '../../store/selectors';
 import { maskAgentName, maskProjectName } from '../../store/privacy';
 import {
-  EmptyState, MeasuredValue, Panel, QualityBadge, StatTile, Tag,
+  EmptyState, IconButton, MeasuredValue, Panel, QualityBadge, StatTile, Tag,
   formatCompact, formatCurrency, formatDuration,
 } from '../../components/ui';
 import { Donut } from '../../components/charts/Donut';
@@ -23,6 +23,7 @@ import {
 import type { RangeKey, TimelineFilters } from './filters';
 import { CATEGORY_LABEL, CATEGORY_TONE, EVENT_CATEGORIES, eventCategory, readQueryParam } from './helpers';
 import { MinuteChart } from './MinuteChart';
+import { useTimelineFit } from './useTimelineFit';
 import './timeline.css';
 
 const EMPTY_AGENTS: readonly AgentInstance[] = [];
@@ -100,14 +101,13 @@ function TimelineSidebar() {
               <Tag tone={session.status === 'active' ? 'mint' : session.status === 'closing' ? 'amber' : 'neutral'}>
                 {session.status === 'active' ? 'Active' : session.status === 'closing' ? 'Closing' : 'Closed'}
               </Tag>
-              <span className="xs muted mono truncate">{session.id}</span>
+              <span className="xs muted truncate" title={session.id}>
+                Started {Number.isFinite(startedAt) ? formatClock24h(session.startedAt) : '—'}
+              </span>
             </div>
             <div className="tl-session-elapsed">
               <span className="tl-session-label">Elapsed</span>
               <span className="tl-session-value">{elapsed ?? '—'}</span>
-            </div>
-            <div className="xs muted">
-              Started {Number.isFinite(startedAt) ? formatClock24h(session.startedAt) : '—'}
             </div>
           </div>
         ) : (
@@ -176,6 +176,7 @@ export function Timeline() {
   const events = useDashboard((state) => state.events);
   const privacyMode = useDashboard((state) => state.privacyMode);
   const nowMs = useNowMs();
+  const fitRef = useTimelineFit<HTMLDivElement>(Boolean(snapshot));
 
   const agents = useMemo(() => snapshot?.agents ?? EMPTY_AGENTS, [snapshot]);
   const projects = useMemo(() => snapshot?.projects ?? EMPTY_PROJECTS, [snapshot]);
@@ -242,10 +243,33 @@ export function Timeline() {
     filters.projectId !== ALL || filters.severity !== ALL || filters.search.trim().length > 0;
 
   return (
-    <div className="page tl-page">
+    <div className="page tl-page" ref={fitRef}>
       <header className="tl-header">
         <div className="tl-heading">
-          <h1 className="page-title">Activity Timeline</h1>
+          <div className="tl-heading-line">
+            <h1 className="page-title">Activity Timeline</h1>
+            <div className="tl-status">
+              <span className="sr-only" aria-live="polite">
+                {paused ? `${split.pending.length} new events waiting` : 'Live'}
+              </span>
+              {paused ? (
+                <button
+                  type="button"
+                  className="tl-resume-pill"
+                  onClick={() => setPausedSequence(null)}
+                  aria-label={`Resume the timeline. ${split.pending.length} new event${split.pending.length === 1 ? '' : 's'} waiting.`}
+                >
+                  <Tag tone="amber">
+                    Paused · {split.pending.length} new event{split.pending.length === 1 ? '' : 's'} · Resume
+                  </Tag>
+                </button>
+              ) : (
+                <Tag tone="mint">
+                  Live · {rangeLabelFor(range)} window
+                </Tag>
+              )}
+            </div>
+          </div>
           <p className="page-subtitle">Chronological view of all agent activity and system events</p>
         </div>
         <div className="tl-header-controls">
@@ -277,28 +301,6 @@ export function Timeline() {
           </button>
         </div>
       </header>
-
-      <div className="tl-pause-note">
-        <span className="sr-only" aria-live="polite">
-          {paused ? `${split.pending.length} new events waiting` : 'Live'}
-        </span>
-        {paused ? (
-          <button
-            type="button"
-            className="tl-resume-pill"
-            onClick={() => setPausedSequence(null)}
-            aria-label={`Resume the timeline. ${split.pending.length} new event${split.pending.length === 1 ? '' : 's'} waiting.`}
-          >
-            <Tag tone="amber">
-              Paused · {split.pending.length} new event{split.pending.length === 1 ? '' : 's'} · Resume
-            </Tag>
-          </button>
-        ) : (
-          <Tag tone="mint">
-            Live · {rangeLabelFor(range)} window
-          </Tag>
-        )}
-      </div>
 
       <section className="tl-filters" aria-label="Timeline filters">
         <div className="tl-field">
@@ -391,9 +393,9 @@ export function Timeline() {
           />
         </div>
 
-        <button type="button" className="btn tl-clear" onClick={clearFilters} disabled={!filtered}>
-          <Filter size={15} aria-hidden="true" /> Clear
-        </button>
+        <IconButton label="Clear filters" size="sm" className="tl-clear" onClick={clearFilters} disabled={!filtered}>
+          <Filter size={16} aria-hidden="true" />
+        </IconButton>
       </section>
 
       <div className="tl-grid">
@@ -420,7 +422,7 @@ export function Timeline() {
                   : 'Events appear here as soon as an agent reports activity in this WorkSession.'}
               />
             ) : (
-              <ol className="tl-list" aria-label="Event list">
+              <ol className="tl-list tl-list-fill" aria-label="Event list">
                 {visible.map((row) => (
                   <EventRow
                     key={row.event.eventId}

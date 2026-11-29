@@ -280,3 +280,64 @@ describe('Timeline event rows and details', () => {
     expect(html).not.toContain('Tokens today');
   });
 });
+
+/** Wall-tablet layout: 1280x800 landscape / 800x1280 portrait, browser chrome included. */
+describe('Timeline tablet layout', () => {
+  function setTabletState(sessionId: string, startedAt: string): void {
+    const events = sampleEvents();
+    holder.state = {
+      snapshot: {
+        workSession: {
+          id: sessionId, startedAt, status: 'active', captureContent: false, retainAnonymousAggregates: false,
+        },
+        agents: AGENTS, groups: [], projects: [], tasks: [], worktrees: [], alerts: [],
+        connections: [], integrations: [], runtimeSessions: [], panels: [], notes: [],
+        rollups: [], samples: [], recentEvents: events, throughHostSequence: 10,
+      } as unknown as DashboardSnapshot,
+      events,
+      samples: [],
+      series: {},
+      connection: 'connected',
+      privacyMode: false,
+    };
+  }
+
+  it('keeps the live badge in the header and every filter in one row container', () => {
+    setTabletState('ws:1', '2026-11-28T11:00:00.000Z');
+    const html = renderToStaticMarkup(<Timeline />);
+
+    expect(html).not.toContain('tl-pause-note');
+    const headerEnd = html.indexOf('</header>');
+    expect(headerEnd).toBeGreaterThan(-1);
+    expect(html.slice(0, headerEnd)).toMatch(/Live · .{0,12}Live.{0,12} window/);
+
+    const start = html.indexOf('class="tl-filters"');
+    expect(start).toBeGreaterThan(-1);
+    const filters = html.slice(start, html.indexOf('</section>', start));
+    expect(filters.match(/class="tl-select"/g) ?? []).toHaveLength(5);
+    expect(filters).toContain('id="tl-search"');
+    expect(filters).toContain('tl-field-search');
+    expect(filters).toContain('class="icon-btn tl-clear"');
+    expect(filters).toContain('aria-label="Clear filters"');
+    expect(filters).not.toContain('>Clear<');
+  });
+
+  it('shows the session start time instead of the raw UUID', () => {
+    const sessionId = 'ea1c8ebc-196d-4f4f-9a53-3f7c2f3a9b21';
+    const startedAt = new Date(2026, 10, 28, 7, 4, 9).toISOString();
+    setTabletState(sessionId, startedAt);
+
+    const html = renderToStaticMarkup(<Timeline />);
+    expect(html).toContain(`title="${sessionId}"`);
+    expect(html).not.toContain(`>${sessionId}<`);
+    expect(html).toMatch(/Started .{0,12}07:04:09/);
+  });
+
+  it('marks the events list as the landscape scroll container', () => {
+    setTabletState('ws:1', new Date(Date.now() - 60_000).toISOString());
+
+    const html = renderToStaticMarkup(<Timeline />);
+    expect(html).toContain('class="tl-list tl-list-fill"');
+    expect(html).toContain('aria-label="Event list"');
+  });
+});
