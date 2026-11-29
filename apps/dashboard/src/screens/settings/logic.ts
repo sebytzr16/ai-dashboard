@@ -187,7 +187,7 @@ export function isDetectOnlyRow(row: IntegrationRow): boolean {
 }
 
 /** Honest status text for a detection-only tool: detected, but nothing is observed. */
-export const DETECT_ONLY_LABEL = 'Detected - no live telemetry yet';
+export const DETECT_ONLY_LABEL = 'Detected, no live telemetry';
 
 /** Compact capability line for one tool, e.g. "tokens: exact · context: unavailable". */
 export function capabilitySummary(capabilities: AdapterCapabilities | null): string {

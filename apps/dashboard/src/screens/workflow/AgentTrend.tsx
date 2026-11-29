@@ -6,7 +6,7 @@ export interface AgentTrendProps {
   label: string;
 }
 
-/** uPlot trend for the selected agent's tokens/s over the last 1 minutes. */
+/** uPlot trend for the selected agent's tokens/s over the last minute. */
 export function AgentTrend({ points, label }: AgentTrendProps) {
   return (
     <LineChart

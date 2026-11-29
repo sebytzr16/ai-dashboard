@@ -219,7 +219,8 @@
 
 .tl-main { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); min-width: 0; }
 .tl-time { flex: 0 0 auto; color: var(--text-faint); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.tl-main .tag { flex: 0 0 auto; }
+/* Fixed-width category pill so every title starts on the same vertical line. */
+.tl-main .tag { flex: 0 0 5.25rem; justify-content: center; text-align: center; }
 
 /* Title and detail share one ellipsized inline line after a middle-dot separator. */
 .tl-text {
@@ -248,6 +249,8 @@
 .tl-agent svg { flex: 0 0 auto; opacity: .85; }
 .tl-state {
   flex: 0 0 auto;
+  min-width: 5.5rem;
+  text-align: end;
   color: var(--text-faint);
   font-size: 10px;
   text-transform: uppercase;

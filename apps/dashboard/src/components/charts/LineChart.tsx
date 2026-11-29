@@ -67,6 +67,8 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit, fi
           font: '10px system-ui, sans-serif',
           size: 24,
           gap: 3,
+          // At least ~90 px between time labels, so 1 s ticks never pile up.
+          space: 90,
           // One line per tick; uPlot's default adds a second date row that the band clips.
           values: (_u: unknown, splits: number[]) => {
             const withSeconds = splits.some((s) => Math.round(s) % 60 !== 0);

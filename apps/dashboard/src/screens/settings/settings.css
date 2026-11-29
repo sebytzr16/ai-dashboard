@@ -390,7 +390,15 @@
   min-width: 0;
 }
 .wizard-panel .panel { background: rgba(16, 23, 34, .55); box-shadow: none; }
-.wizard-list { display: flex; flex-direction: column; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+/* Tool rows tile into columns (two on a portrait tablet, three on a laptop) instead of one long list. */
+.wizard-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
+  gap: var(--space-1) var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
 .wizard-list-row {
   display: flex;
   align-items: center;

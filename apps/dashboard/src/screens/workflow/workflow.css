@@ -234,7 +234,8 @@
 
 .wf-task-status {
   display: flex;
-  justify-content: flex-end;
+  /* Left-aligned so pills of different widths share one left edge. */
+  justify-content: flex-start;
 }
 
 .wf-task:first-child {
@@ -390,6 +391,24 @@
   min-width: 0;
 }
 
+/* Wide cards: worktree, task, tokens/s and total share one aligned row. */
+@container panel (min-width: 620px) {
+  .wf-agent-body {
+    display: grid;
+    grid-template-columns: minmax(0, .9fr) minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1.3fr);
+    gap: var(--space-2) var(--space-4);
+  }
+
+  .wf-agent-meta,
+  .wf-agent-stats {
+    display: contents;
+  }
+
+  .wf-agent-body > :not(.wf-agent-meta):not(.wf-agent-stats) {
+    grid-column: 1 / -1;
+  }
+}
+
 .wf-context {
   display: flex;
   flex-direction: column;
@@ -441,6 +460,8 @@
   background: rgba(16, 23, 34, .55);
   font-variant-numeric: tabular-nums;
   min-width: 0;
+  /* Badges and values keep their natural width instead of stretching. */
+  align-items: flex-start;
 }
 
 .wf-git-body > p:last-child {

@@ -320,7 +320,7 @@ export function Workflow() {
                       </div>
                       <AgentTrend
                         points={recentRate}
-                        label={`${selectedName ?? 'Agent'} tokens per second, last 1 minutes`}
+                        label={`${selectedName ?? 'Agent'} tokens per second, last minute`}
                       />
                     </div>
                   </div>

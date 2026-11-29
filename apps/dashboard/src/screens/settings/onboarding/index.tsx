@@ -63,7 +63,7 @@ export function MonitorStep({ rows, busyId, onToggle }: MonitorStepProps) {
                 <span className="bold truncate">{row.name}</span>
                 <span className="xs muted">{row.detectedVersion ? `Version ${row.detectedVersion}` : 'Version not reported'}</span>
               </span>
-              <Tag tone="neutral">{DETECT_ONLY_LABEL}</Tag>
+              <StatusChip status="idle" label={DETECT_ONLY_LABEL} compact />
             </li>
           ))}
         </ul>
@@ -206,7 +206,7 @@ export function OnboardingWizard({
                     <li key={row.id} className="wizard-list-row">
                       <span className="bold truncate">{row.name}</span>
                       {isDetectOnlyRow(row)
-                        ? <Tag tone="neutral">{DETECT_ONLY_LABEL}</Tag>
+                        ? <StatusChip status="idle" label={DETECT_ONLY_LABEL} compact />
                         : <StatusChip status={chip.status} label={chip.label} compact />}
                     </li>
                   );

@@ -77,7 +77,7 @@ describe('first-run wizard', () => {
     const html = renderToStaticMarkup(<MonitorStep rows={rows} busyId={null} onToggle={noop} />);
 
     expect(html).toContain('Enable Claude Code');
-    expect(html).toContain('Detected - no live telemetry yet');
+    expect(html).toContain('Detected, no live telemetry');
     expect(html).not.toContain('Enable Cursor');
     expect(html.match(/role="switch"/g)).toHaveLength(1);
   });

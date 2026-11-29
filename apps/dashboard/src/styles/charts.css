@@ -51,7 +51,7 @@
 .bar-row { display: grid; grid-template-columns: minmax(4rem, 34%) minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
 .bar-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
 .bar-track { height: 8px; border-radius: var(--radius-pill); background: rgba(175, 189, 210, .10); overflow: hidden; }
-.bar-fill { height: 100%; border-radius: inherit; background: var(--bar-color, var(--iris)); }
+.bar-fill { display: block; height: 100%; border-radius: inherit; background: var(--bar-color, var(--iris)); }
 .bar-value { color: var(--text); font-variant-numeric: tabular-nums; font-size: var(--text-xs); white-space: nowrap; }
 
 /* ---------- histogram ---------- */

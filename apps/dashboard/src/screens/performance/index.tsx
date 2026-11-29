@@ -263,7 +263,7 @@ export function Performance() {
             <Panel
               className="perf-wide"
               title="Live speed"
-              subtitle="Tokens per second over the last 1 minutes"
+              subtitle="Tokens per second over the last minute"
               badge={<RateBadge rate={rate} />}
               collapsible={{ storageKey: 'performance.live-speed', total: speed.series.length, limit: SPEED_COLLAPSED_CHARTS }}
             >

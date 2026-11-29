@@ -255,7 +255,7 @@ describe('agent panel card layout', () => {
     // The chart is a sibling of the metric header, not nested inside its first block.
     expect(html).toMatch(/<\/div><\/div><div class="agent-chart">/);
     expect(html).toContain('Tokens/s · last 1 min');
-    expect(html).toContain('tokens per second, last 1 minutes');
+    expect(html).toContain('tokens per second, last minute');
   });
 });
 
