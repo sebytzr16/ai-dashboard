@@ -29,7 +29,7 @@ export function capabilities(overrides: Partial<AdapterCapabilities> = {}): Adap
 }
 
 export const claudeTool: ToolIntegration = {
-  id: 'claude-code',
+  id: 'claude',
   name: 'Claude Code',
   supportedVersions: ['1.x'],
   detectedVersion: '1.4.2',
@@ -64,13 +64,14 @@ export const settingsFixture: SettingsResponse = {
   resourceSampling: false,
   alertSound: false,
   suppressedAlertRules: [],
+  agentRoles: { claude: 'orchestrator', codex: 'worker', opencode: 'worker' },
 };
 
 export const detectedFixture: IntegrationsResponse = {
   integrations: [claudeTool],
   connections: [],
   detected: [
-    { integrationId: 'claude-code', found: true, lastSeen: '2026-11-28T09:00:00.000Z' },
+    { integrationId: 'claude', found: true, lastSeen: '2026-11-28T09:00:00.000Z' },
   ],
   health: {},
   discovery: 'ok',
@@ -80,8 +81,8 @@ export const enabledFixture: IntegrationsResponse = {
   ...detectedFixture,
   connections: [
     {
-      id: 'integration:claude-code',
-      integrationId: 'claude-code',
+      id: 'integration:claude',
+      integrationId: 'claude',
       label: 'Claude Code',
       health: { status: 'healthy', lastEventAt: '2026-11-28T09:05:00.000Z' },
     },
@@ -92,8 +93,8 @@ export const degradedFixture: IntegrationsResponse = {
   ...detectedFixture,
   connections: [
     {
-      id: 'integration:claude-code',
-      integrationId: 'claude-code',
+      id: 'integration:claude',
+      integrationId: 'claude',
       label: 'Claude Code',
       health: { status: 'degraded', lastEventAt: null, reason: 'Permission denied reading hook output' },
     },

@@ -66,7 +66,7 @@ describe('first-run wizard', () => {
       integrations: [claudeTool, detectOnlyTool],
       connections: [],
       detected: [
-        { integrationId: 'claude-code', found: true, lastSeen: '2026-11-28T09:00:00.000Z' },
+        { integrationId: 'claude', found: true, lastSeen: '2026-11-28T09:00:00.000Z' },
         { integrationId: 'cursor', found: true, lastSeen: '2026-11-28T09:00:00.000Z' },
       ],
       health: {},

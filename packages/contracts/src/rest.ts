@@ -61,6 +61,30 @@ export type ConversationResponse = ConversationPage & { reason?: string };
 export const REDUCED_MOTION_VALUES = ['system', 'reduce', 'no-preference'] as const;
 export type ReducedMotionPreference = (typeof REDUCED_MOTION_VALUES)[number];
 
+export const AGENT_ROLE_VALUES = ['orchestrator', 'worker', 'reviewer', 'none'] as const;
+export type AgentRole = (typeof AGENT_ROLE_VALUES)[number];
+
+/**
+ * Default card role for each catalog integration; any other integration is
+ * `none`. Roles are keyed on the catalog id the host publishes, so hosts and the
+ * dashboard share one source of truth.
+ */
+export const DEFAULT_AGENT_ROLES: Readonly<Record<string, AgentRole>> = {
+  claude: 'orchestrator',
+  codex: 'worker',
+  opencode: 'worker',
+};
+
+/** Adapter ids that differ from the catalog integration id they report as. */
+const ADAPTER_INTEGRATION_ALIASES: Readonly<Record<string, Id>> = {
+  'claude-code': 'claude',
+};
+
+/** Resolve an adapter id to the catalog integration id settings and roles are keyed on. */
+export function catalogIntegrationId(integrationId: Id): Id {
+  return ADAPTER_INTEGRATION_ALIASES[integrationId] ?? integrationId;
+}
+
 export interface NotificationSettings {
   agentErrors: boolean;
   stalled: boolean;
@@ -98,6 +122,8 @@ export interface DashboardSettings {
   resourceSampling: boolean;
   alertSound: boolean;
   suppressedAlertRules: readonly Id[];
+  /** Role shown on agent cards, keyed by integration id. Other integrations default to `none`. */
+  agentRoles: Record<string, AgentRole>;
 }
 export type SettingsResponse = DashboardSettings & {
   lanInterfaces: readonly { name: string; address: string; family: 'IPv4' | 'IPv6'; virtual?: boolean }[];

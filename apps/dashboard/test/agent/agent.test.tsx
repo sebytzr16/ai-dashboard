@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type {
   AgentGroup, AgentInstance, Connection, DashboardSnapshot, NormalizedEvent, Project, Task, ToolIntegration, Worktree,
@@ -342,5 +343,18 @@ describe('Chat Inspector privacy guards', () => {
     expect(parseConversationLimit('0', 10)).toBe(10);
     expect(parseConversationLimit('100', 10)).toBe(10);
     expect(parseConversationLimit('not-a-number', 25)).toBe(25);
+  });
+});
+
+describe('agent drilldown header layout', () => {
+  const agentCss = readFileSync(new URL('../../src/screens/agent/agent.css', import.meta.url), 'utf8');
+  const overviewCss = readFileSync(new URL('../../src/styles/overview.css', import.meta.url), 'utf8');
+
+  it('keeps long names wrapping on the detail page and truncates only in overview cards', () => {
+    // Overview cards carry the truncating rule on their own name row/class.
+    expect(overviewCss).toMatch(/\.agent-name-row \.agent-name \{[^}]*white-space: nowrap/);
+    expect(agentCss).toMatch(/\.dr-name \{[^}]*overflow-wrap: anywhere/);
+    // The drill-down header has no truncating rule, scoped or not.
+    expect(agentCss).not.toMatch(/\.dr-name[^}]*white-space: nowrap/);
   });
 });

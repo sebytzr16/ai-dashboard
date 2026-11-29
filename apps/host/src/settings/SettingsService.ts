@@ -101,6 +101,10 @@ export class SettingsService {
   private async apply(patch: Partial<HostSettings>): Promise<HostSettings> {
     const previous = this.current;
     const next = Object.assign(structuredClone(previous), patch);
+    // A role patch names the tool it changes; omitted tools keep their saved role.
+    if (patch.agentRoles !== undefined) {
+      next.agentRoles = { ...previous.agentRoles, ...patch.agentRoles };
+    }
     const changesLanChoice = patch.lanEnabled !== undefined || patch.lanInterface !== undefined;
     if (changesLanChoice || patch.port !== undefined) {
       const { interfaces, automaticLanAddress } = await this.refreshLanDiscovery();

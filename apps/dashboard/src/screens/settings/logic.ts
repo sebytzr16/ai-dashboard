@@ -1,8 +1,9 @@
 import type {
-  AdapterCapabilities, AgentStatus, DashboardSettings, IntegrationsResponse, NotificationSettings,
+  AdapterCapabilities, AgentRole, AgentStatus, DashboardSettings, IntegrationsResponse, NotificationSettings,
   PairedDeviceSummary, ThresholdSettings, Timestamp, ToolIntegration, UpdateSettingsRequest, WorkSession,
 } from '@aidash/contracts';
 import QRCode from 'qrcode';
+import { AGENT_ROLE_VALUES } from '@aidash/contracts';
 import { ApiRequestError, readDeviceToken } from '../../net/api';
 
 /** Only the browser-side setup flag is stored locally; nothing else is persisted by this screen. */
@@ -227,6 +228,28 @@ export function formatCountdown(seconds: number | null): string {
 export interface SelectOption {
   value: string;
   label: string;
+}
+
+const AGENT_ROLE_LABELS: Readonly<Record<AgentRole, string>> = {
+  orchestrator: 'Orchestrator',
+  worker: 'Worker',
+  reviewer: 'Reviewer',
+  none: 'None',
+};
+
+/** Derived from the contract values so a label can never drift into a host 400. */
+export const AGENT_ROLE_OPTIONS: readonly SelectOption[] = AGENT_ROLE_VALUES.map((value) => ({
+  value,
+  label: AGENT_ROLE_LABELS[value],
+}));
+
+/** Saves one integration role without dropping the roles of the other tools. */
+export function agentRolePatch(
+  settings: DashboardSettings,
+  integrationId: string,
+  role: AgentRole,
+): UpdateSettingsRequest {
+  return { agentRoles: { ...(settings.agentRoles ?? {}), [integrationId]: role } };
 }
 
 const AUTO_DELETE_OPTIONS: readonly SelectOption[] = [

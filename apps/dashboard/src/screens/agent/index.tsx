@@ -3,8 +3,9 @@ import { useEffect, useMemo, useState } from 'react';
 import type { AgentInstance } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { maskAgentName } from '../../store/privacy';
+import { agentIntegrationId, agentRole } from '../../store/selectors';
 import { agentPseudonymIndex, buildPseudonymIndex, groupPseudonymIndex } from '../../lib/pseudonyms';
-import { EmptyState, Panel, StatusChip, Tag } from '../../components/ui';
+import { AgentRoleTag, EmptyState, Panel, StatusChip, Tag } from '../../components/ui';
 import { navigate } from '../../app/router';
 import { AgentsSidebar } from './AgentsSidebar';
 import { ChatTab } from './ChatTab';
@@ -36,6 +37,7 @@ function TabUnavailable({ label }: { label: string }) {
 export function Agent({ agentId }: { agentId: string }) {
   const snapshot = useDashboard((state) => state.snapshot);
   const privacyMode = useDashboard((state) => state.privacyMode);
+  const agentRoles = useDashboard((state) => state.agentRoles);
   const [tab, setTab] = useState<AgentTab>(() => readTabFromLocation());
 
   useEffect(() => {
@@ -78,6 +80,7 @@ export function Agent({ agentId }: { agentId: string }) {
     : maskAgentName(group?.name ?? 'Agent group', groupPseudonymIndex(pseudonyms, group?.id), privacyMode);
   const tool = agent && snapshot ? toolLabel(snapshot, agent) : 'Agent group';
   const role = agent?.role ?? agent?.model ?? agent?.provider ?? `${members.length} agents`;
+  const roleLabel = agent && agentRoles ? agentRole(agent, agentIntegrationId(snapshot, agent), { agentRoles }) : null;
   const groupBusy = members.filter((member) => member.status === 'active' || member.status === 'awaiting_tool' ||
     member.status === 'awaiting_other_agent').length;
   const active = agent ?? null;
@@ -107,7 +110,10 @@ export function Agent({ agentId }: { agentId: string }) {
               {group ? <Users size={22} /> : <Bot size={22} />}
             </span>
             <div className="dr-identity">
-              <h1 className="dr-name">{name}</h1>
+              <div className="dr-name-row">
+                <h1 className="dr-name">{name}</h1>
+                {roleLabel ? <AgentRoleTag role={roleLabel} title={`${roleLabel} role`} /> : null}
+              </div>
               <span className="dr-subtitle">
                 {tool} • {role}
               </span>

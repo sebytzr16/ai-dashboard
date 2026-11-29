@@ -204,6 +204,8 @@
 .tag[data-tone="mint"] { color: #c3f5e4; border-color: rgba(65, 217, 163, .35); background: var(--mint-soft); }
 .tag[data-tone="amber"] { color: #ffe1b3; border-color: rgba(245, 184, 92, .35); background: var(--amber-soft); }
 .tag[data-tone="coral"] { color: #ffd0d6; border-color: rgba(251, 107, 124, .38); background: var(--coral-soft); }
+/* Role chips keep their width; the adjacent name truncates instead of wrapping. */
+.agent-role-chip { flex: 0 0 auto; }
 
 /* ---------- tooltip ---------- */
 

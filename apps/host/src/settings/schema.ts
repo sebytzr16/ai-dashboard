@@ -1,5 +1,9 @@
-import type { DashboardPanel, DashboardSettings, Id, NotificationSettings, PanelTarget, ThresholdSettings } from '@aidash/contracts';
-import { PANEL_TARGET_KINDS, REDUCED_MOTION_VALUES } from '@aidash/contracts';
+import type {
+  AgentRole, DashboardPanel, DashboardSettings, Id, NotificationSettings, PanelTarget, ThresholdSettings,
+} from '@aidash/contracts';
+import {
+  AGENT_ROLE_VALUES, DEFAULT_AGENT_ROLES, PANEL_TARGET_KINDS, REDUCED_MOTION_VALUES, catalogIntegrationId,
+} from '@aidash/contracts';
 import type { ReducedMotionPreference } from '@aidash/contracts';
 import { isLanAddress } from './LanInterfaces.js';
 
@@ -40,6 +44,7 @@ export function defaultSettings(): HostSettings {
     resourceSampling: false,
     alertSound: false,
     suppressedAlertRules: [],
+    agentRoles: { ...DEFAULT_AGENT_ROLES },
   };
 }
 
@@ -157,6 +162,34 @@ function readThresholds(value: unknown): ThresholdSettings {
   };
 }
 
+const AGENT_ROLE_SET = new Set<string>(AGENT_ROLE_VALUES);
+
+/** Integration ids are adapter-defined; they are bounded, not restricted to a catalog. */
+function readAgentRoles(value: unknown): Record<string, AgentRole> {
+  if (!isPlainObject(value)) fail('agentRoles', 'agentRoles must be an object');
+  const entries = Object.entries(value);
+  if (entries.length > 64) fail('agentRoles', 'agentRoles may contain at most 64 entries');
+  const roles: Record<string, AgentRole> = {};
+  const seen = new Set<string>();
+  for (const [integrationId, role] of entries) {
+    if (integrationId.length === 0 || integrationId.length > 64 || /[\u0000-\u001f\u007f]/.test(integrationId)) {
+      fail('agentRoles', 'agentRoles keys must be 1-64 characters without control characters');
+    }
+    if (typeof role !== 'string' || !AGENT_ROLE_SET.has(role)) {
+      fail(`agentRoles.${integrationId}`, `agentRoles values must be one of ${AGENT_ROLE_VALUES.join(', ')}`);
+    }
+    // Stored roles use the catalog id the host publishes, never the adapter id.
+    const catalogId = catalogIntegrationId(integrationId);
+    // Two spellings of one integration would resolve last-wins without telling anyone.
+    if (seen.has(catalogId)) {
+      fail(`agentRoles.${integrationId}`, `agentRoles defines ${catalogId} more than once`);
+    }
+    seen.add(catalogId);
+    roles[catalogId] = role as AgentRole;
+  }
+  return roles;
+}
+
 /**
  * Strictly validate a partial settings patch. Unknown keys, wrong types and
  * out-of-range values are rejected instead of being merged or coerced.
@@ -208,6 +241,7 @@ export function validateSettingsPatch(value: unknown): Partial<HostSettings> {
         patch.suppressedAlertRules = rules;
         break;
       }
+      case 'agentRoles': patch.agentRoles = readAgentRoles(fieldValue); break;
       default:
         fail(key, `Unknown setting "${key.length > 64 ? `${key.slice(0, 64)}...` : key}"`);
     }
@@ -222,6 +256,11 @@ export function sanitizePersistedSettings(value: unknown): HostSettings {
   for (const key of Object.keys(value)) {
     try {
       const patch = validateSettingsPatch({ [key]: value[key] });
+      // A persisted role map is merged over the built-in defaults, so a partial map
+      // (or `agentRoles: {}`) cannot silently drop every known integration's role.
+      if (patch.agentRoles !== undefined) {
+        patch.agentRoles = { ...DEFAULT_AGENT_ROLES, ...patch.agentRoles };
+      }
       Object.assign(settings, patch);
     } catch {
       // A corrupted field falls back to its default; other fields remain usable.

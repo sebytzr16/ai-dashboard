@@ -4,10 +4,10 @@ import { useDashboard } from '../../store';
 import { CHART_WINDOW_MS, windowRate } from '../../store/metrics';
 import { maskAgentName } from '../../store/privacy';
 import {
-  contextFromRollup, findRollup, selectAgent, selectAgentSeries,
+  agentIntegrationId, agentRole, contextFromRollup, findRollup, selectAgent, selectAgentSeries,
 } from '../../store/selectors';
 import {
-  ContextMeter, EmptyState, IconButton, MeasuredValue, Panel, QualityBadge, StatusChip,
+  AgentRoleTag, ContextMeter, EmptyState, IconButton, MeasuredValue, Panel, QualityBadge, StatusChip,
   formatCompact, formatPercent,
 } from '../../components/ui';
 import { LineChart } from '../../components/charts';
@@ -33,6 +33,11 @@ export const AgentPanel = memo(function AgentPanel({ agentId, placement }: { age
   const rollup = useDashboard((state) => findRollup(state.snapshot, 'agent', agentId));
   const series = useDashboard((state) => selectAgentSeries(state, agentId));
   const privacyMode = useDashboard((state) => state.privacyMode);
+  const snapshot = useDashboard((state) => state.snapshot);
+  const agentRoles = useDashboard((state) => state.agentRoles);
+  // `null` means settings have not loaded yet: no role chips until then, so a user
+  // who configured `none` never sees a default chip flash on screen.
+  const roleLabel = agent && agentRoles ? agentRole(agent, agentIntegrationId(snapshot, agent), { agentRoles }) : null;
 
   if (!agent) {
     return (
@@ -68,11 +73,14 @@ export const AgentPanel = memo(function AgentPanel({ agentId, placement }: { age
       <div className="agent-head">
         <div className="agent-avatar" aria-hidden="true">{privacyMode ? 'A' : initials}</div>
         <div className="agent-identity grow">
-          <a className="agent-name truncate" href={`/agents/${encodeURIComponent(agentId)}`} onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            open();
-          }}>{name}</a>
+          <span className="agent-name-row">
+            <a className="agent-name truncate" href={`/agents/${encodeURIComponent(agentId)}`} onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              open();
+            }}>{name}</a>
+            {roleLabel ? <AgentRoleTag role={roleLabel} title={`${roleLabel} role`} /> : null}
+          </span>
           <span className="agent-role truncate">{role}</span>
         </div>
         <StatusChip status={agent.status} />

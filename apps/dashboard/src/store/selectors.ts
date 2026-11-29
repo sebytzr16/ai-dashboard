@@ -1,7 +1,8 @@
 import type {
-  AgentGroup, AgentInstance, AgentStatus, DashboardPanel, DashboardSnapshot, Id, MetricRollup,
+  AgentGroup, AgentInstance, AgentRole, AgentStatus, DashboardPanel, DashboardSnapshot, Id, MetricRollup,
   MetricSample, MetricScope, PanelTarget, Project, Quality,
 } from '@aidash/contracts';
+import { DEFAULT_AGENT_ROLES, catalogIntegrationId } from '@aidash/contracts';
 import type { ConnectionState, DashboardStore } from './index';
 import type { MetricPoint } from './metrics';
 import { METRIC_NAMES, seriesKey } from './metrics';
@@ -116,6 +117,48 @@ export interface CostEstimate {
 
 export function isBusyStatus(status: AgentStatus): boolean {
   return BUSY_STATUSES.has(status);
+}
+
+export type AgentRoleLabel = 'Orchestrator' | 'Worker' | 'Reviewer' | 'Subagent';
+
+export interface AgentRoleSettings {
+  agentRoles?: Readonly<Record<string, AgentRole>> | null;
+}
+
+/**
+ * The integration a connection belongs to; agent ids carry it before the first
+ * colon. Adapter ids resolve to their catalog id, because settings and the host
+ * snapshot are keyed on the catalog id (`claude`, not the `claude-code` adapter).
+ */
+export function agentIntegrationId(
+  snapshot: Pick<DashboardSnapshot, 'connections'> | null,
+  agent: Pick<AgentInstance, 'connectionId' | 'id'>,
+): string | null {
+  const connection = snapshot?.connections.find((candidate) => candidate.id === agent.connectionId);
+  const integrationId = connection?.integrationId ?? agent.id.split(':')[0];
+  return integrationId ? catalogIntegrationId(integrationId) : null;
+}
+
+/**
+ * Card role for one agent. A child of another agent is always a Subagent; every
+ * other agent uses the configured role for its integration, and `none` renders
+ * no chip at all.
+ */
+export function agentRole(
+  agent: Pick<AgentInstance, 'parentAgentId'>,
+  integrationId: string | null | undefined,
+  settings?: AgentRoleSettings | null,
+): AgentRoleLabel | null {
+  if (agent.parentAgentId) return 'Subagent';
+  const roles = settings?.agentRoles ?? DEFAULT_AGENT_ROLES;
+  const catalogId = integrationId ? catalogIntegrationId(integrationId) : null;
+  const configured = (catalogId ? roles[catalogId] : undefined) ?? 'none';
+  switch (configured) {
+    case 'orchestrator': return 'Orchestrator';
+    case 'worker': return 'Worker';
+    case 'reviewer': return 'Reviewer';
+    default: return null;
+  }
 }
 
 export function findRollup(
@@ -379,11 +422,61 @@ export function contextFromRollup(rollup: MetricRollup | null): ContextUsage | n
   };
 }
 
-function busyScore(agent: AgentInstance, rollups: Map<string, MetricRollup>): number {
-  const rollup = rollups.get(`agent:${agent.id}`);
-  const rate = rollup?.tokensPerSecond.value ?? 0;
-  const tokens = rollup?.totalTokens.value ?? 0;
-  return rate * 1000 + tokens + (isBusyStatus(agent.status) ? 1_000_000 : 0);
+const ORCHESTRATOR_WINDOW_MS = 10 * 60 * 1000;
+const RECENT_BUSY_WINDOW_MS = 2 * 60 * 1000;
+const RATE_FRESH_WINDOW_MS = 2 * 60 * 1000;
+
+function observedAtMs(agent: AgentInstance): number {
+  const parsed = agent.lastObservedAt ? Date.parse(agent.lastObservedAt) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function observedWithin(agent: AgentInstance, nowMs: number, windowMs: number): boolean {
+  if (!Number.isFinite(nowMs)) return false;
+  const observed = observedAtMs(agent);
+  if (!Number.isFinite(observed)) return false;
+  // A timestamp ahead of the host clock is not evidence of recent activity.
+  const age = nowMs - observed;
+  return age >= 0 && age <= windowMs;
+}
+
+/**
+ * A rollup rate is only a live signal while its asOf is fresh; a finished agent
+ * keeps publishing its last rate long after it stopped working.
+ */
+function freshRate(agent: AgentInstance, rollups: Map<string, MetricRollup>, nowMs: number): number {
+  const measured = rollups.get(`agent:${agent.id}`)?.tokensPerSecond;
+  const value = measured?.value;
+  if (value === null || value === undefined || !Number.isFinite(value)) return 0;
+  // A timestamped rate older than the recent window is a finished agent's last
+  // rate, not a live signal. Older payloads without asOf keep their derived rate.
+  const asOfRaw = measured?.asOf;
+  if (asOfRaw !== undefined) {
+    const asOf = Date.parse(asOfRaw);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(asOf)) return 0;
+    // A rate timestamped in the future cannot stay fresh forever on a skewed clock.
+    const age = nowMs - asOf;
+    if (age < 0 || age > RATE_FRESH_WINDOW_MS) return 0;
+  }
+  return value;
+}
+
+/**
+ * Auto-slot priority: orchestrators first, then agents that are provably working
+ * now. A rate whose asOf is stale never lifts a finished agent above a runner.
+ */
+function autoRank(
+  agent: AgentInstance,
+  snapshot: DashboardSnapshot,
+  roles: Readonly<Record<string, AgentRole>>,
+  nowMs: number,
+): number {
+  const role = agentRole(agent, agentIntegrationId(snapshot, agent), { agentRoles: roles });
+  const busy = isBusyStatus(agent.status);
+  if (role === 'Orchestrator' && (busy || observedWithin(agent, nowMs, ORCHESTRATOR_WINDOW_MS))) return 0;
+  if (busy && observedWithin(agent, nowMs, RECENT_BUSY_WINDOW_MS)) return 1;
+  if (busy) return 2;
+  return 3;
 }
 
 interface GroupCandidate {
@@ -418,10 +511,15 @@ function groupCandidates(snapshot: DashboardSnapshot): GroupCandidate[] {
       left.group.name.localeCompare(right.group.name));
 }
 
-function autoTargets(snapshot: DashboardSnapshot | null): PanelTarget[] {
+function autoTargets(
+  snapshot: DashboardSnapshot | null,
+  agentRoles?: Readonly<Record<string, AgentRole>> | null,
+): PanelTarget[] {
   if (!snapshot) return [];
   const targets: PanelTarget[] = [];
   const shown = new Set<Id>();
+  const roles = agentRoles ?? DEFAULT_AGENT_ROLES;
+  const agentsById = new Map(snapshot.agents.map((agent) => [agent.id, agent]));
 
   for (const candidate of groupCandidates(snapshot)) {
     if (targets.length >= PANEL_SLOTS.length) break;
@@ -430,17 +528,37 @@ function autoTargets(snapshot: DashboardSnapshot | null): PanelTarget[] {
     if (candidate.group.agentIds.some((id) => shown.has(id))) continue;
     targets.push({ kind: 'group', id: candidate.group.id });
     for (const id of candidate.group.agentIds) shown.add(id);
-    // The group title already represents its parent agent.
-    if (candidate.parentId) shown.add(candidate.parentId);
+    // The group title already represents its parent agent, except an orchestrator
+    // parent: the spec wants both its team tile and its own Orchestrator tile.
+    if (candidate.parentId) {
+      const parent = agentsById.get(candidate.parentId);
+      const parentRole = parent
+        ? agentRole(parent, agentIntegrationId(snapshot, parent), { agentRoles: roles })
+        : null;
+      if (parentRole !== 'Orchestrator') shown.add(candidate.parentId);
+    }
   }
   if (targets.length >= PANEL_SLOTS.length) return targets;
 
   const rollups = new Map(snapshot.rollups.map((rollup) => [`${rollup.scope.kind}:${rollup.scope.id}`, rollup]));
+  const nowMs = Date.parse(snapshot.asOf);
+  const originalOrder = new Map(snapshot.agents.map((agent, index) => [agent.id, index]));
   const sorted = snapshot.agents
     .filter((agent) => !shown.has(agent.id))
-    .sort((a, b) =>
-      busyScore(b, rollups) - busyScore(a, rollups) ||
-      (b.lastObservedAt ?? '').localeCompare(a.lastObservedAt ?? ''));
+    .sort((a, b) => {
+      const rankA = autoRank(a, snapshot, roles, nowMs);
+      const rankB = autoRank(b, snapshot, roles, nowMs);
+      if (rankA !== rankB) return rankA - rankB;
+      // Only "busy in the last two minutes" ranks by throughput; everything else
+      // is recent first, so a stale high rate cannot outrank a running agent.
+      const rateA = rankA === 1 ? freshRate(a, rollups, nowMs) : 0;
+      const rateB = rankB === 1 ? freshRate(b, rollups, nowMs) : 0;
+      if (rateB !== rateA) return rateB - rateA;
+      const observedA = observedAtMs(a);
+      const observedB = observedAtMs(b);
+      if (observedA !== observedB) return observedB > observedA ? 1 : -1;
+      return (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0);
+    });
   for (const agent of sorted) {
     if (targets.length >= PANEL_SLOTS.length) break;
     targets.push({ kind: 'agent', id: agent.id });
@@ -468,12 +586,13 @@ function targetKey(target: PanelTarget): string {
 /**
  * Panel targets in slot order. A configured target whose agent/group is still in
  * the snapshot is pinned to its slot. Every other slot auto-fills: teams (a parent
- * with at least two worker children) from the largest down, then the busiest agents,
- * skipping anything a pinned or earlier panel already shows.
+ * with at least two worker children) from the largest down, then orchestrators and
+ * agents that are working now, skipping anything a pinned or earlier panel shows.
  */
 export function resolvePanels(
   snapshot: DashboardSnapshot | null,
   configured: readonly DashboardPanel[] | null,
+  agentRoles?: Readonly<Record<string, AgentRole>> | null,
 ): ResolvedPanel[] {
   const source = configured ?? snapshot?.panels ?? [];
   const pinned = new Map<number, DashboardPanel & { target: PanelTarget }>();
@@ -494,7 +613,7 @@ export function resolvePanels(
     }
   }
   const knownGroups = snapshot?.groups ?? [];
-  const available = autoTargets(snapshot).filter((target) => {
+  const available = autoTargets(snapshot, agentRoles).filter((target) => {
     if (used.has(targetKey(target))) return false;
     if (target.kind === 'agent') return !usedAgents.has(target.id);
     const group = knownGroups.find((candidate) => candidate.id === target.id);
@@ -533,5 +652,5 @@ export function pinPanelTarget(
 }
 
 export function selectPanels(state: DashboardStore): ResolvedPanel[] {
-  return resolvePanels(state.snapshot, state.configuredPanels);
+  return resolvePanels(state.snapshot, state.configuredPanels, state.agentRoles);
 }

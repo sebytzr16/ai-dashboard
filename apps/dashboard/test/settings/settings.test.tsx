@@ -123,6 +123,22 @@ describe('integrations card', () => {
     expect(html).not.toContain('aria-label="Enable Cursor"');
     expect(html).toContain('Last seen');
   });
+
+  it('shows the saved role for a connected tool keyed by its catalog id', () => {
+    const html = renderToStaticMarkup(
+      <IntegrationsCard
+        data={enabledFixture}
+        fallback={[]}
+        loading={false}
+        error={null}
+        onRefresh={noop}
+        settings={settingsFixture}
+        onSaved={noop}
+      />,
+    );
+    expect(html).toContain('id="integration-role-claude"');
+    expect(html).toMatch(/<option[^>]*selected=""[^>]*>Orchestrator<\/option>/);
+  });
 });
 
 describe('pairing is host-only', () => {

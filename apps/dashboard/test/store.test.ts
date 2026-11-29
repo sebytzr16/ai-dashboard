@@ -8,7 +8,8 @@ import { useDashboard } from '../src/store';
 import { maskAgentName, maskPath, maskProjectName, maskWorktreeLabel, PRIVACY_PLACEHOLDER } from '../src/store/privacy';
 import { pointsFromSamples, appendPoints, CHART_WINDOW_MS } from '../src/store/metrics';
 import {
-  connectionPill, pinPanelTarget, resolvePanels, selectGroupAggregate, selectWorkSessionCost, selectWorkSessionCostSample,
+  agentIntegrationId, agentRole, connectionPill, pinPanelTarget, resolvePanels, selectGroupAggregate, selectPanels,
+  selectWorkSessionCost, selectWorkSessionCostSample,
 } from '../src/store/selectors';
 
 const WORK_SESSION = {
@@ -49,7 +50,12 @@ function makeSnapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnap
   };
 }
 
-function agent(id: string, status: AgentInstance['status'], parentAgentId: string | null = null): AgentInstance {
+function agent(
+  id: string,
+  status: AgentInstance['status'],
+  parentAgentId: string | null = null,
+  overrides: Partial<AgentInstance> = {},
+): AgentInstance {
   return {
     id,
     workSessionId: 'ws1',
@@ -60,6 +66,7 @@ function agent(id: string, status: AgentInstance['status'], parentAgentId: strin
     status,
     statusProvenance: { quality: 'exact', method: 'reported' },
     lastObservedAt: '2026-11-28T09:59:00.000Z',
+    ...overrides,
   };
 }
 
@@ -198,6 +205,12 @@ function agentRollup(id: string, totals: RollupTotals): MetricRollup {
 
 function groupRollup(id: string, totals: RollupTotals): MetricRollup {
   return { ...agentRollup(id, totals), scope: { kind: 'group', id } };
+}
+
+/** Rollup with an explicit asOf so the auto-panel freshness rule is testable. */
+function rateRollup(id: string, rate: number, asOf: string): MetricRollup {
+  const rollup = agentRollup(id, { rate });
+  return { ...rollup, tokensPerSecond: { value: rate, quality: 'derived', asOf } };
 }
 
 function costSample(amount: number, seconds: number, scope: MetricSample['scope'] = { kind: 'workSession', id: 'ws1' }): MetricSample {
@@ -361,7 +374,181 @@ describe('privacy masking', () => {
   });
 });
 
+describe('agent roles', () => {
+  const settings = { agentRoles: { claude: 'orchestrator' as const, codex: 'worker' as const } };
+
+  it('marks any agent with a parent as a subagent, whatever its integration says', () => {
+    expect(agentRole(agent('child', 'active', 'parent'), 'claude', settings)).toBe('Subagent');
+  });
+
+  it('uses the configured role for the agent integration', () => {
+    expect(agentRole(agent('a1', 'active'), 'claude', settings)).toBe('Orchestrator');
+    expect(agentRole(agent('a1', 'active'), 'codex', settings)).toBe('Worker');
+    expect(agentRole(agent('a1', 'active'), 'claude', {
+      agentRoles: { claude: 'reviewer' },
+    })).toBe('Reviewer');
+  });
+
+  it('returns no chip for none and for integrations without a role', () => {
+    expect(agentRole(agent('a1', 'active'), 'claude', { agentRoles: { claude: 'none' } })).toBeNull();
+    expect(agentRole(agent('a1', 'active'), 'custom-tool', settings)).toBeNull();
+  });
+
+  it('falls back to the catalog defaults when settings are missing', () => {
+    expect(agentRole(agent('a1', 'active'), 'claude', null)).toBe('Orchestrator');
+    expect(agentRole(agent('a1', 'active'), 'opencode', undefined)).toBe('Worker');
+    expect(agentRole(agent('a1', 'active'), 'custom-tool', null)).toBeNull();
+  });
+
+  it('normalizes the claude adapter id to the catalog id before the lookup', () => {
+    expect(agentIntegrationId(null, { connectionId: 'connection:1', id: 'claude-code:adapter:s1' })).toBe('claude');
+    expect(agentRole(agent('a1', 'active'), 'claude-code', null)).toBe('Orchestrator');
+  });
+
+  it('derives the integration from the connection, then from the agent id prefix', () => {
+    const connected = agent('agent-1', 'active');
+    const snapshot = makeSnapshot({
+      connections: [{
+        id: 'connection:1',
+        integrationId: 'codex',
+        label: 'Codex',
+        health: { status: 'healthy', lastEventAt: null },
+      }],
+    });
+    expect(agentIntegrationId(snapshot, connected)).toBe('codex');
+    expect(agentIntegrationId(null, { ...connected, id: 'opencode:conn:agent:session' })).toBe('opencode');
+  });
+});
+
 describe('panel resolution', () => {
+  const targetsOf = (panels: ReturnType<typeof resolvePanels>) =>
+    panels.flatMap((panel) => (panel.target ? [panel.target] : []));
+
+  // selectPanels and the role test below use the shared zustand singleton; clear it
+  // so later describes never inherit this suite's snapshot or role map.
+  beforeEach(() => {
+    useDashboard.getState().reset();
+    useDashboard.getState().applySettingsPanels(null);
+    useDashboard.getState().applyAgentRoles(null);
+  });
+
+  it('keeps a running agent ahead of a finished one with a stale high rate', () => {
+    const stale = agent('stale', 'completed', null, { lastObservedAt: '2026-11-28T09:45:00.000Z' });
+    const running = agent('running', 'active', null, { lastObservedAt: '2026-11-28T09:59:30.000Z' });
+    const snapshot = makeSnapshot({
+      asOf: '2026-11-28T10:00:00.000Z',
+      agents: [stale, running],
+      // Above 1000: the old busy bonus (1e6) could not lift the runner over rate * 1000.
+      rollups: [
+        rateRollup('stale', 5000, '2026-11-28T09:45:00.000Z'),
+        rateRollup('running', 1, '2026-11-28T09:59:30.000Z'),
+      ],
+    });
+    expect(targetsOf(resolvePanels(snapshot, null))[0]).toEqual({ kind: 'agent', id: 'running' });
+  });
+
+  it('ignores a busy agent rollup rate whose asOf is more than two minutes old', () => {
+    const staleRate = agent('stale-rate', 'active', null, { lastObservedAt: '2026-11-28T09:59:40.000Z' });
+    const liveRate = agent('live-rate', 'active', null, { lastObservedAt: '2026-11-28T09:59:30.000Z' });
+    const snapshot = makeSnapshot({
+      asOf: '2026-11-28T10:00:00.000Z',
+      agents: [staleRate, liveRate],
+      rollups: [
+        rateRollup('stale-rate', 999, '2026-11-28T09:50:00.000Z'),
+        rateRollup('live-rate', 5, '2026-11-28T09:59:30.000Z'),
+      ],
+    });
+    expect(targetsOf(resolvePanels(snapshot, null))[0]).toEqual({ kind: 'agent', id: 'live-rate' });
+  });
+
+  it('keeps an orchestrator that parents a team as its own tile', () => {
+    const orchestrator = agent('claude:conn:s1', 'idle', null, { lastObservedAt: '2026-11-28T09:55:00.000Z' });
+    const w1 = agent('w1', 'active', 'claude:conn:s1');
+    const w2 = agent('w2', 'active', 'claude:conn:s1');
+    const groups: AgentGroup[] = [
+      { id: 'group:claude', name: 'Claude Code team', agentIds: ['w1', 'w2'], runtimeSessionIds: [] },
+    ];
+    const targets = targetsOf(resolvePanels(makeSnapshot({ agents: [orchestrator, w1, w2], groups }), null));
+    expect(targets[0]).toEqual({ kind: 'group', id: 'group:claude' });
+    // The team panel does not swallow the orchestrator's own Orchestrator tile.
+    expect(targets[1]).toEqual({ kind: 'agent', id: 'claude:conn:s1' });
+  });
+
+  it('does not rank an orchestrator whose last observation is in the future', () => {
+    const skewed = agent('claude:conn:s1', 'idle', null, { lastObservedAt: '2026-11-28T10:05:00.000Z' });
+    const worker = agent('codex:conn:s2', 'active', null, { lastObservedAt: '2026-11-28T09:59:30.000Z' });
+    const snapshot = makeSnapshot({
+      asOf: '2026-11-28T10:00:00.000Z',
+      agents: [skewed, worker],
+      rollups: [rateRollup('codex:conn:s2', 5, '2026-11-28T09:59:30.000Z')],
+    });
+    expect(targetsOf(resolvePanels(snapshot, null))[0]).toEqual({ kind: 'agent', id: 'codex:conn:s2' });
+  });
+
+  it('ignores a busy agent rate whose asOf is in the future', () => {
+    const futureRate = agent('future-rate', 'active', null, { lastObservedAt: '2026-11-28T09:59:10.000Z' });
+    const liveRate = agent('live-rate', 'active', null, { lastObservedAt: '2026-11-28T09:59:30.000Z' });
+    const snapshot = makeSnapshot({
+      asOf: '2026-11-28T10:00:00.000Z',
+      agents: [liveRate, futureRate],
+      rollups: [
+        rateRollup('future-rate', 999, '2026-11-28T10:05:00.000Z'),
+        rateRollup('live-rate', 5, '2026-11-28T09:59:30.000Z'),
+      ],
+    });
+    expect(targetsOf(resolvePanels(snapshot, null))[0]).toEqual({ kind: 'agent', id: 'live-rate' });
+  });
+
+  it('gives an orchestrator a slot ahead of a busier worker', () => {
+    const orchestrator = agent('claude-code:adapter:claude-code:s1', 'idle', null, {
+      lastObservedAt: '2026-11-28T09:55:00.000Z',
+    });
+    const worker = agent('codex:conn:agent:s2', 'active', null, { lastObservedAt: '2026-11-28T09:59:50.000Z' });
+    const snapshot = makeSnapshot({
+      asOf: '2026-11-28T10:00:00.000Z',
+      agents: [worker, orchestrator],
+      rollups: [rateRollup('codex:conn:agent:s2', 100, '2026-11-28T09:59:50.000Z')],
+    });
+    const roles = { claude: 'orchestrator' as const, codex: 'worker' as const };
+    expect(targetsOf(resolvePanels(snapshot, null, roles))[0]).toEqual({
+      kind: 'agent',
+      id: 'claude-code:adapter:claude-code:s1',
+    });
+  });
+
+  it('prioritizes the default orchestrator from its catalog integration id', () => {
+    const orchestrator = agent('agent:claude:s1', 'idle', null, {
+      connectionId: 'conn:claude',
+      lastObservedAt: '2026-11-28T09:55:00.000Z',
+    });
+    const worker = agent('codex:conn:agent:s2', 'active', null, { lastObservedAt: '2026-11-28T09:59:50.000Z' });
+    const snapshot = makeSnapshot({
+      asOf: '2026-11-28T10:00:00.000Z',
+      agents: [worker, orchestrator],
+      connections: [{
+        id: 'conn:claude',
+        integrationId: 'claude',
+        label: 'Claude Code',
+        health: { status: 'healthy', lastEventAt: '2026-11-28T09:55:00.000Z' },
+      }],
+      rollups: [rateRollup('codex:conn:agent:s2', 100, '2026-11-28T09:59:50.000Z')],
+    });
+    expect(targetsOf(resolvePanels(snapshot, null))[0]).toEqual({ kind: 'agent', id: 'agent:claude:s1' });
+  });
+
+  it('selectPanels applies the stored roles, matching the overview screen', () => {
+    const orchestrator = agent('qwen:conn:agent:s1', 'idle', null, { lastObservedAt: '2026-11-28T09:55:00.000Z' });
+    const worker = agent('codex:conn:agent:s2', 'active', null, { lastObservedAt: '2026-11-28T09:59:50.000Z' });
+    const store = useDashboard.getState();
+    store.applySnapshot(makeSnapshot({
+      asOf: '2026-11-28T10:00:00.000Z',
+      agents: [worker, orchestrator],
+      rollups: [rateRollup('codex:conn:agent:s2', 100, '2026-11-28T09:59:50.000Z')],
+    }));
+    store.applyAgentRoles({ qwen: 'orchestrator' });
+    expect(selectPanels(useDashboard.getState())[0]?.target).toEqual({ kind: 'agent', id: 'qwen:conn:agent:s1' });
+  });
+
   it('promotes a team only when it has two or more worker children', () => {
     const agents = [
       agent('orchestrator', 'active'),

@@ -1,13 +1,15 @@
 import { Loader2, RefreshCw, Terminal } from 'lucide-react';
 import { useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
-import type { IntegrationsResponse, ToolIntegration } from '@aidash/contracts';
+import type { AgentRole, IntegrationsResponse, SettingsResponse, ToolIntegration } from '@aidash/contracts';
 import { EmptyState, Panel, StatusChip, Tag, formatRelativeAge } from '../../../components/ui';
 import { connectIntegration } from '../api';
 import {
-  INTEGRATION_STATE_CHIP, buildIntegrationRows, capabilitySummary, errorText, isDetectOnlyRow,
+  AGENT_ROLE_OPTIONS, INTEGRATION_STATE_CHIP, agentRolePatch, buildIntegrationRows, capabilitySummary, errorText,
+  isDetectOnlyRow,
 } from '../logic';
 import type { IntegrationRow } from '../logic';
+import { useSettingsSave } from '../useSettingsSave';
 import { SettingsError, Switch } from '../ui';
 
 export interface IntegrationsCardProps {
@@ -16,11 +18,47 @@ export interface IntegrationsCardProps {
   loading: boolean;
   error: string | null;
   onRefresh: () => void | Promise<void>;
+  /** Settings are optional so the card keeps rendering before the document loads. */
+  settings?: SettingsResponse | null;
+  onSaved?: (settings: SettingsResponse) => void;
 }
 
-export function IntegrationsCard({ data, fallback, loading, error, onRefresh }: IntegrationsCardProps) {
+interface IntegrationRoleProps {
+  row: IntegrationRow;
+  value: AgentRole;
+  savingKey: string | null;
+  onSelect: (role: AgentRole) => void;
+}
+
+/** Per-tool role select; the same save path as the other settings controls. */
+function IntegrationRole({ row, value, savingKey, onSelect }: IntegrationRoleProps) {
+  return (
+    <span className="integration-role">
+      <label className="integration-role-label" htmlFor={`integration-role-${row.id}`}>Role</label>
+      <select
+        id={`integration-role-${row.id}`}
+        className="settings-select integration-role-select"
+        value={value}
+        disabled={savingKey !== null}
+        onChange={(event) => onSelect(event.target.value as AgentRole)}
+      >
+        {AGENT_ROLE_OPTIONS.map((option) => (
+          <option key={option.value} value={option.value}>{option.label}</option>
+        ))}
+      </select>
+    </span>
+  );
+}
+
+const noop = (): void => undefined;
+
+export function IntegrationsCard({
+  data, fallback, loading, error, onRefresh, settings = null, onSaved,
+}: IntegrationsCardProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  // One saver for the whole role map: two rows must not race each other's patches.
+  const { savingKey, error: roleError, save } = useSettingsSave(settings, onSaved ?? noop);
   const rows = buildIntegrationRows(data, fallback);
   const liveRows = rows.filter((row) => !isDetectOnlyRow(row));
   const detectionRows = rows.filter(isDetectOnlyRow);
@@ -79,6 +117,16 @@ export function IntegrationsCard({ data, fallback, loading, error, onRefresh }: 
                 : row.state === 'missing' && !detectOnly ? 'Not installed' : 'Never observed'}
             </span>
           </span>
+          {!detectOnly && settings && onSaved ? (
+            <IntegrationRole
+              row={row}
+              value={(settings.agentRoles ?? {})[row.id] ?? 'none'}
+              savingKey={savingKey}
+              onSelect={(role) => {
+                void save(`agentRoles.${row.id}`, agentRolePatch(settings, row.id, role));
+              }}
+            />
+          ) : null}
           {row.reason ? <span className="xs settings-reason">{row.reason}</span> : null}
         </span>
         <span className="integration-action">{action}</span>
@@ -106,6 +154,7 @@ export function IntegrationsCard({ data, fallback, loading, error, onRefresh }: 
     >
       <SettingsError message={error} />
       <SettingsError message={actionError} />
+      <SettingsError message={roleError} />
       {rows.length === 0 ? (
         <EmptyState
           title="No coding tools detected"

@@ -37,6 +37,8 @@
   text-transform: uppercase;
 }
 .agent-identity { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.agent-name-row { display: flex; align-items: center; gap: var(--space-1); min-width: 0; flex-wrap: nowrap; }
+.agent-name-row .agent-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-name { font-size: var(--text-lg); font-weight: var(--weight-semibold); }
 .agent-role { color: var(--text-muted); font-size: var(--text-sm); }
 .agent-status-row {

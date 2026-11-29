@@ -55,6 +55,12 @@ export function DashboardSettingsScreen() {
     return () => { cancelled = true; };
   }, [connection, retryTick]);
 
+  const applySavedSettings = useCallback((next: SettingsResponse): void => {
+    setSettings(next);
+    // Agent cards read roles from the live store, not just this screen.
+    useDashboard.getState().applyAgentRoles(next.agentRoles ?? null);
+  }, []);
+
   const refreshIntegrations = useCallback(async (): Promise<void> => {
     setIntegrationsLoading(true);
     try {
@@ -109,7 +115,7 @@ export function DashboardSettingsScreen() {
           hostname={hostname}
           snapshotMode={mode}
           settings={settings}
-          onSaved={setSettings}
+          onSaved={applySavedSettings}
           onFinish={closeWizard}
         />
       </div>
@@ -168,12 +174,14 @@ export function DashboardSettingsScreen() {
           loading={integrationsLoading}
           error={integrationsError}
           onRefresh={refreshIntegrations}
+          settings={settings}
+          onSaved={applySavedSettings}
         />
-        <WifiCard settings={settings} hostname={hostname} onSaved={setSettings} />
-        <PrivacyCard settings={settings} onSaved={setSettings} />
-        <NotificationsCard settings={settings} hostname={hostname} onSaved={setSettings} />
-        <ConversationsCard settings={settings} onSaved={setSettings} />
-        <SessionCard settings={settings} snapshotSession={session} onSaved={setSettings} />
+        <WifiCard settings={settings} hostname={hostname} onSaved={applySavedSettings} />
+        <PrivacyCard settings={settings} onSaved={applySavedSettings} />
+        <NotificationsCard settings={settings} hostname={hostname} onSaved={applySavedSettings} />
+        <ConversationsCard settings={settings} onSaved={applySavedSettings} />
+        <SessionCard settings={settings} snapshotSession={session} onSaved={applySavedSettings} />
       </div>
     </div>
   );

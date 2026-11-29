@@ -106,6 +106,31 @@ describe('settings routes', () => {
     expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject({ privacyMode: true, maxContentMB: 128 });
   });
 
+  it('saves per-integration agent roles through the settings route', async () => {
+    const { app, settingsFile } = await makeApp();
+    const agentRoles = { claude: 'orchestrator', codex: 'reviewer', 'custom-tool': 'none' };
+    const response = await app.inject({
+      method: 'PATCH', url: '/api/v1/settings', remoteAddress: '127.0.0.1',
+      headers: { host: LOOPBACK_HOST }, payload: { agentRoles },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ agentRoles });
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject({ agentRoles });
+  });
+
+  it('keeps the other tool roles when a patch changes only one role', async () => {
+    const { app, settings, settingsFile } = await makeApp();
+    const response = await app.inject({
+      method: 'PATCH', url: '/api/v1/settings', remoteAddress: '127.0.0.1',
+      headers: { host: LOOPBACK_HOST }, payload: { agentRoles: { codex: 'reviewer' } },
+    });
+    expect(response.statusCode).toBe(200);
+    const expected = { claude: 'orchestrator', codex: 'reviewer', opencode: 'worker' };
+    expect(response.json()).toMatchObject({ agentRoles: expected });
+    expect(settings.read().agentRoles).toEqual(expected);
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject({ agentRoles: expected });
+  });
+
   it('restricts sensitive changes to the host while accepting device preferences', async () => {
     const { app, auth, settings } = await makeApp();
     const token = await pairToken(auth);

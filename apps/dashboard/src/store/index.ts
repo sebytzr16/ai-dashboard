@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type {
-  Alert, DashboardPanel, DashboardSnapshot, MetricSample, NormalizedEvent, StreamCursor,
+  AgentRole, Alert, DashboardPanel, DashboardSnapshot, MetricSample, NormalizedEvent, StreamCursor,
 } from '@aidash/contracts';
 import {
   appendPoints, buildSeries, metricKey,
@@ -18,6 +18,8 @@ export interface DashboardStore {
   series: Readonly<Record<string, readonly MetricPoint[]>>;
   /** Panels from settings when available; `null` means use the snapshot panels. */
   configuredPanels: readonly DashboardPanel[] | null;
+  /** Agent roles from settings; `null` until GET /settings resolves (or after a failed load, defaults are stored). */
+  agentRoles: Readonly<Record<string, AgentRole>> | null;
   cursor: StreamCursor;
   connection: ConnectionState;
   hasGap: boolean;
@@ -28,6 +30,7 @@ export interface DashboardStore {
   setPrivacyMode(privacyMode: boolean): void;
   applySnapshot(snapshot: DashboardSnapshot): void;
   applySettingsPanels(panels: readonly DashboardPanel[] | null): void;
+  applyAgentRoles(agentRoles: Readonly<Record<string, AgentRole>> | null): void;
   setGap(hasGap: boolean): void;
   /** Merge a streamed event batch. Events at or below the applied cursor are dropped. */
   applyEventBatch(events: readonly NormalizedEvent[], cursor: StreamCursor): void;
@@ -56,6 +59,7 @@ export const useDashboard = create<DashboardStore>((set, get) => ({
   samples: [],
   series: {},
   configuredPanels: null,
+  agentRoles: null,
   cursor: EMPTY_CURSOR,
   connection: 'connecting',
   hasGap: false,
@@ -66,6 +70,7 @@ export const useDashboard = create<DashboardStore>((set, get) => ({
   selectProject: (projectId) => set({ projectId }),
   setPrivacyMode: (privacyMode) => set({ privacyMode }),
   applySettingsPanels: (configuredPanels) => set({ configuredPanels }),
+  applyAgentRoles: (agentRoles) => set({ agentRoles }),
   setGap: (hasGap) => set({ hasGap }),
 
   applySnapshot: (snapshot) => set((state) => {

@@ -239,6 +239,35 @@ describe('compact KPI tiles', () => {
 });
 
 describe('agent panel card layout', () => {
+  it('renders the configured role chip next to the agent name', () => {
+    holder.state = storeState({
+      agentRoles: { claude: 'orchestrator' },
+      snapshot: snapshot({
+        agents: [agent('a1', 'active')],
+        connections: [{
+          id: 'mock:demo',
+          integrationId: 'claude',
+          label: 'Claude Code',
+          health: { status: 'healthy', lastEventAt: null },
+        }],
+      }),
+    });
+    const html = renderToStaticMarkup(<AgentPanel agentId="a1" />);
+    expect(html).toContain('class="tag agent-role-chip"');
+    expect(html).toContain('data-tone="iris"');
+    expect(html).toContain('>Orchestrator<');
+  });
+
+  it('renders a subagent as the neutral Subagent chip', () => {
+    holder.state = storeState({
+      agentRoles: { claude: 'orchestrator' },
+      snapshot: snapshot({ agents: [agent('a1', 'active'), agent('child', 'active', 'a1')] }),
+    });
+    const html = renderToStaticMarkup(<AgentPanel agentId="child" />);
+    expect(html).toContain('>Subagent<');
+    expect(html).toContain('data-tone="neutral"');
+  });
+
   it('renders a compact metric header and puts the chart underneath at full width', () => {
     const base = Date.UTC(2026, 10, 28, 10, 0, 0);
     holder.state = storeState({

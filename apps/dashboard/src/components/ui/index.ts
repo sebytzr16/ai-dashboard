@@ -21,6 +21,8 @@ export { StatusChip } from './StatusChip';
 export type { StatusChipProps } from './StatusChip';
 export { Tag } from './Tag';
 export type { TagProps } from './Tag';
+export { AgentRoleTag } from './AgentRoleTag';
+export type { AgentRoleTagProps } from './AgentRoleTag';
 export { Toast, ToastRegion } from './Toast';
 export type { ToastProps, ToastRegionProps } from './Toast';
 export { Tooltip } from './Tooltip';

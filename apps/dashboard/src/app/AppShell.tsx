@@ -4,6 +4,7 @@ import {
 import { useEffect, useState } from 'react';
 import type { MouseEvent, ReactNode } from 'react';
 import type { EndWorkSessionRequest, EndWorkSessionResponse, SettingsResponse } from '@aidash/contracts';
+import { DEFAULT_AGENT_ROLES } from '@aidash/contracts';
 import { Agent } from '../screens/agent';
 import { Overview } from '../screens/overview';
 import { Pair } from '../screens/pair';
@@ -37,6 +38,9 @@ function ConnectionIcon({ status }: { status: ConnectionPillStatus }) {
 
 const CONFIRMATION_TEXT = 'End this monitoring session and delete its collected prompts, responses, timeline details, temporary notes and session data? '
   + 'Original coding-tool histories, source code, and Git worktrees will not be touched.';
+
+/** Warn once per page load when saved roles cannot be fetched. */
+let agentRolesFallbackWarned = false;
 
 function DoneButton({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
   return (
@@ -126,10 +130,22 @@ export function AppShell() {
     let cancelled = false;
     getJson<SettingsResponse>('/api/v1/settings')
       .then((settings) => {
-        if (!cancelled) useDashboard.getState().applySettingsPanels(settings.panels);
+        if (cancelled) return;
+        const state = useDashboard.getState();
+        state.applySettingsPanels(settings.panels);
+        state.applyAgentRoles(settings.agentRoles ?? null);
       })
       .catch(() => {
-        if (!cancelled) useDashboard.getState().applySettingsPanels(null);
+        if (cancelled) return;
+        const state = useDashboard.getState();
+        state.applySettingsPanels(null);
+        // Built-in defaults only after a failed load; until then the dashboard keeps
+        // role chips and role-based panel ordering off to avoid a reorder flicker.
+        state.applyAgentRoles({ ...DEFAULT_AGENT_ROLES });
+        if (!agentRolesFallbackWarned) {
+          agentRolesFallbackWarned = true;
+          console.warn('Agent role settings could not be loaded; using the built-in defaults.');
+        }
       });
     return () => { cancelled = true; };
   }, [connection]);

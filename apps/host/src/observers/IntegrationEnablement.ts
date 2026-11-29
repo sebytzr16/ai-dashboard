@@ -1,4 +1,5 @@
 import { statSync } from 'node:fs';
+import { catalogIntegrationId } from '@aidash/contracts';
 import type { AdapterEvent, Connection, Id } from '@aidash/contracts';
 import { TOOL_CATALOG } from '../discovery/catalog.js';
 import { readJsonIfExists, writeJsonAtomic } from '../settings/storage.js';
@@ -24,31 +25,28 @@ const MAX_PERSISTED_BYTES = 64 * 1024;
 const MAX_PERSISTED_ENTRIES = 128;
 const MAX_LABEL_LENGTH = 128;
 
-/** Adapter ids that differ from their catalog integration id, mapped explicitly. */
-const ADAPTER_INTEGRATION_LABELS: ReadonlyMap<Id, Id> = new Map([['claude-code', 'claude']]);
-
 const KNOWN_INTEGRATION_IDS: ReadonlySet<Id> = new Set(TOOL_CATALOG.map((entry) => entry.integrationId));
 
 /**
  * Resolves an adapter id or an event integration id to the catalog integration
  * label the user opts in and out of. Discovery reports the Claude integration as
- * `claude` while its passive adapter registers as `claude-code`, so aliases are
- * listed explicitly: look-alike ids such as `claude-desktop` or `copilot-chat`
- * never resolve to another tool's label.
+ * `claude` while its passive adapter registers as `claude-code`, so aliases come
+ * from the shared contract: look-alike ids such as `claude-desktop` or
+ * `copilot-chat` never resolve to another tool's label.
  */
 export function integrationLabelFor(integrationId: Id, mode: 'demo' | 'live' = 'live'): Id | null {
   if (mode === 'demo') {
     const demoLabel = DEMO_INTEGRATIONS.get(integrationId);
     if (demoLabel !== undefined) return demoLabel;
   }
-  const alias = ADAPTER_INTEGRATION_LABELS.get(integrationId);
-  if (alias !== undefined) return alias;
-  return KNOWN_INTEGRATION_IDS.has(integrationId) ? integrationId : null;
+  const catalogId = catalogIntegrationId(integrationId);
+  if (catalogId !== integrationId) return catalogId;
+  return KNOWN_INTEGRATION_IDS.has(catalogId) ? catalogId : null;
 }
 
 /**
  * Whether a registered adapter serves an integration label. Both sides resolve
- * through the explicit label map, so no string-prefix match can leak one tool's
+ * through the shared catalog alias, so no string-prefix match can leak one tool's
  * events into another.
  */
 export function adapterServesIntegration(adapterId: Id, integrationId: Id): boolean {

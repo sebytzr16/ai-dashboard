@@ -14,7 +14,7 @@ export interface SettingsRouteOptions {
 }
 
 const DEVICE_PREFERENCES = new Set([
-  'theme', 'reducedMotion', 'panels',
+  'theme', 'reducedMotion', 'panels', 'agentRoles',
 ]);
 
 export function registerSettingsRoutes(

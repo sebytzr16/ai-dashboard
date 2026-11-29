@@ -5,8 +5,9 @@ import { AGENT_STATUSES } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { maskAgentName } from '../../store/privacy';
 import { agentPseudonymIndex, buildPseudonymIndex, groupPseudonymIndex } from '../../lib/pseudonyms';
-import { isBusyStatus } from '../../store/selectors';
-import { MeasuredValue, Panel, QualityBadge, StatusChip } from '../../components/ui';
+import { agentIntegrationId, agentRole, isBusyStatus } from '../../store/selectors';
+import type { AgentRoleLabel } from '../../store/selectors';
+import { AgentRoleTag, MeasuredValue, Panel, QualityBadge, StatusChip } from '../../components/ui';
 import { navigate } from '../../app/router';
 import { contextFor } from './helpers';
 
@@ -19,6 +20,7 @@ interface SidebarEntry {
   contextQuality: Quality | null;
   agent?: AgentInstance;
   group?: AgentGroup;
+  roleLabel: AgentRoleLabel | null;
   subagentCount: number;
   busyCount: number;
 }
@@ -72,6 +74,7 @@ export function AgentContext({ percent, quality }: { percent: number | null; qua
 export function AgentsSidebar({ activeId }: { activeId: string }) {
   const snapshot = useDashboard((state) => state.snapshot);
   const privacyMode = useDashboard((state) => state.privacyMode);
+  const agentRoles = useDashboard((state) => state.agentRoles);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState<AgentStatus | 'all'>('all');
 
@@ -90,6 +93,7 @@ export function AgentsSidebar({ activeId }: { activeId: string }) {
         contextPercent: context?.percent ?? null,
         contextQuality: context?.quality ?? null,
         agent,
+        roleLabel: agentRoles ? agentRole(agent, agentIntegrationId(snapshot, agent), { agentRoles }) : null,
         subagentCount: children.length,
         busyCount: children.filter((child) => isBusyStatus(child.status)).length,
       };
@@ -107,12 +111,13 @@ export function AgentsSidebar({ activeId }: { activeId: string }) {
         contextPercent: null,
         contextQuality: null,
         group,
+        roleLabel: null,
         subagentCount: members.length,
         busyCount: members.filter((member) => isBusyStatus(member.status)).length,
       });
     }
     return list;
-  }, [snapshot, privacyMode]);
+  }, [snapshot, privacyMode, agentRoles]);
 
   const query = search.trim().toLowerCase();
   const visible = entries.filter((entry) => {
@@ -170,7 +175,10 @@ export function AgentsSidebar({ activeId }: { activeId: string }) {
                   {entry.kind === 'group' ? <Users size={15} /> : <Bot size={15} />}
                 </span>
                 <span className="dr-sidebar-main">
-                  <span className="dr-sidebar-name truncate">{entry.name}</span>
+                  <span className="dr-sidebar-name-row">
+                    <span className="dr-sidebar-name truncate">{entry.name}</span>
+                    {entry.roleLabel ? <AgentRoleTag role={entry.roleLabel} title={`${entry.roleLabel} role`} /> : null}
+                  </span>
                   <span className="dr-sidebar-sub">
                     {entry.kind === 'group'
                       ? `${entry.busyCount} subagents active`

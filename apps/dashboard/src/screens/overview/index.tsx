@@ -36,6 +36,7 @@ export function Overview() {
   const snapshot = useDashboard((state) => state.snapshot);
   const connection = useDashboard((state) => state.connection);
   const configuredPanels = useDashboard((state) => state.configuredPanels);
+  const agentRoles = useDashboard((state) => state.agentRoles);
   const { rootRef, landscape } = useOverviewFit<HTMLDivElement>();
   const hasData = Boolean(snapshot && (
     snapshot.agents.length > 0 ||
@@ -45,8 +46,10 @@ export function Overview() {
   ));
 
   const panels = useMemo(
-    () => resolvePanels(snapshot, configuredPanels),
-    [snapshot, configuredPanels],
+    // Before settings load, `agentRoles` is null; an empty map gives neutral ordering
+    // instead of applying the built-in defaults and reordering once saved roles arrive.
+    () => resolvePanels(snapshot, configuredPanels, agentRoles ?? {}),
+    [snapshot, configuredPanels, agentRoles],
   );
   // Empty slots collapse into one add-panel placeholder so filled panels can span.
   // Only kinds this screen renders count as filled: a configured project/connection/
