@@ -40,12 +40,7 @@ export function PairForm({ secret, signal, blocked = false, onBusyChange, onPair
     active.current = true;
     return () => {
       active.current = false;
-      if (sent.current) return;
-      // Deferred so StrictMode's immediate re-mount can keep this invitation alive;
-      // aborting a request that already left would orphan a redeemed device.
-      queueMicrotask(() => {
-        if (!active.current) signal?.abort();
-      });
+      // A request that already left is never aborted: the host may have redeemed it.
     };
   }, [signal]);
 
