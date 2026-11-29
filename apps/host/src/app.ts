@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import { STREAM_PATH } from '@aidash/contracts';
 import type {
   AdapterHealthPayload, Connection, DashboardSettings, IntegrationDetectionView, StartWorkSessionRequest,
@@ -10,6 +11,7 @@ import type {
 import { AuthService, requireAuth } from './auth/AuthService.js';
 import { DEFAULT_PORT, resolveLanAddress, resolveMode } from './app/config.js';
 import type { AppConfig } from './app/config.js';
+import { createHostListeners } from './app/listen.js';
 import { AdapterRegistry, registerBuiltInAdapters } from './adapters/registry.js';
 import { DiscoveryService } from './discovery/DiscoveryService.js';
 import { GitWatcher } from './git/GitWatcher.js';
@@ -48,6 +50,7 @@ export async function buildApp(config: AppConfig = {}) {
   let currentSettings: DashboardSettings = settingsService.read();
   const port = config.port ?? currentSettings.port ?? DEFAULT_PORT;
   const lanAddress = resolveLanAddress(currentSettings, config.bindAddress);
+  const listeners = createHostListeners(app, lanAddress);
   let hub: RealtimeHub | null = null;
   const auth = new AuthService(config.allowedOrigins ?? [
     `http://127.0.0.1:${port}`, `http://localhost:${port}`,
@@ -174,6 +177,7 @@ export async function buildApp(config: AppConfig = {}) {
       adaptersRegistered = true;
       await registerBuiltInAdapters(registry);
     }
+    if (signal.aborted) return;
     for (const adapterId of registry.ids()) {
       void registry.supervise(adapterId, async (adapter) => {
         await adapter.connect({
@@ -258,7 +262,7 @@ export async function buildApp(config: AppConfig = {}) {
     content.count(session.id) === 0 && store.count() === 0 && projection.isEmpty() &&
     metrics.count() === 0 && alerts.count() === 0);
 
-  app.addHook('onRequest', async (request, reply) => {
+  async function authorizeRequest(request: FastifyRequest, reply: FastifyReply) {
     const path = request.url.split('?')[0] ?? request.url;
     const isApi = path.startsWith('/api/');
     if (isApi) reply.header('Cache-Control', 'no-store');
@@ -275,7 +279,7 @@ export async function buildApp(config: AppConfig = {}) {
       return;
     }
     await authenticate(request, reply);
-  });
+  }
   app.setErrorHandler((error, _request, reply) => {
     const status = typeof error === 'object' && error !== null && 'statusCode' in error ? error.statusCode : undefined;
     if (typeof status === 'number' && status >= 400 && status < 500) {
@@ -288,6 +292,7 @@ export async function buildApp(config: AppConfig = {}) {
     unsubscribeSettings();
     stopSources();
     hub?.close();
+    await listeners.close();
   });
   app.addHook('onClose', async () => {
     await mock.disconnect();
@@ -316,6 +321,12 @@ export async function buildApp(config: AppConfig = {}) {
 
   try {
     await app.register(websocket, {
+      async preClose() {
+        for (const socket of app.websocketServer.clients) socket.terminate();
+        await new Promise<void>((resolve, reject) => {
+          app.websocketServer.close((error) => error ? reject(error) : resolve());
+        });
+      },
       options: {
         maxPayload: 4096,
         handleProtocols: (protocols: Set<string>) => {
@@ -324,6 +335,8 @@ export async function buildApp(config: AppConfig = {}) {
         },
       },
     });
+    // Let the plugin identify upgrades before auth can send an HTTP rejection.
+    app.addHook('onRequest', authorizeRequest);
     registerHealthRoutes(app, diagnostics, {
       mode,
       lan: lanAddress !== null,
@@ -352,7 +365,7 @@ export async function buildApp(config: AppConfig = {}) {
     await startSession();
     sweepTimer = setInterval(sweepAlerts, ALERT_SWEEP_MS).unref();
     await app.ready();
-    return app;
+    return Object.assign(app, { listenHost: () => listeners.listen(port) });
   } catch (error) {
     if (sweepTimer) clearInterval(sweepTimer);
     unsubscribeSettings();

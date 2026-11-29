@@ -1,12 +1,12 @@
 import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
 import { once } from 'node:events';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import type { DashboardSnapshot, PairBeginResponse, PairCompleteResponse, ServerMessage } from '@aidash/contracts';
 import { buildApp } from '../src/app.js';
-import { listenHost } from '../src/app/listen.js';
 import { primaryLanAddress } from '../src/settings/LanInterfaces.js';
 import { SettingsService } from '../src/settings/SettingsService.js';
 
@@ -27,8 +27,11 @@ beforeAll(async () => {
   base = await app.listen({ host: '127.0.0.1', port: 0 });
 });
 
+afterEach(async () => {
+  await Promise.all([...sockets].map(terminateSocket));
+});
+
 afterAll(async () => {
-  for (const socket of sockets) socket.terminate();
   await app?.close();
   removeDataDir(dataDir);
 });
@@ -36,6 +39,15 @@ afterAll(async () => {
 function removeDataDir(directory: string): void {
   for (const name of ['settings.json', 'devices.json']) rmSync(join(directory, name), { force: true });
   rmdirSync(directory);
+}
+
+async function terminateSocket(socket: WebSocket): Promise<void> {
+  if (socket.readyState === WebSocket.CLOSED) return;
+  const closed = new Promise<void>((resolve) => socket.once('close', () => resolve()));
+  // Aborting a still-pending handshake emits an error before close.
+  socket.once('error', () => {});
+  socket.terminate();
+  await closed;
 }
 
 function connect(protocols: string[], origin?: string): WebSocket {
@@ -97,12 +109,15 @@ describe('loopback demo', () => {
     if (snapshotMessage?.type !== 'snapshot') throw new Error('expected a snapshot message');
     expect(snapshotMessage.snapshot.mode).toBe('demo');
     expect(snapshotMessage.snapshot.recentEvents.some((event) => event.type === 'agent.started')).toBe(true);
+    const closed = once(socket, 'close');
     socket.close();
+    await closed;
   });
 
   it('rejects a foreign Origin', async () => {
     const response = await fetch(`${base}/api/v1/snapshot`, { headers: { origin: 'https://foreign.example' } });
     expect(response.status).toBe(403);
+    await response.json();
   });
 
   it('rejects DNS rebinding Host headers on authenticated and public routes', async () => {
@@ -126,14 +141,14 @@ describe('loopback demo', () => {
       const socket = connect(protocols, origin);
       const status = new Promise<number | undefined>((resolve, reject) => {
         socket.once('unexpected-response', (_request, response) => {
+          response.socket.once('close', () => resolve(response.statusCode));
           response.resume();
-          resolve(response.statusCode);
         });
         socket.once('error', reject);
         socket.once('open', () => reject(new Error('Unexpected upgrade')));
       });
       expect(await status).toBe(403);
-      socket.terminate();
+      await terminateSocket(socket);
     }
   });
 
@@ -199,7 +214,9 @@ describe('loopback demo', () => {
     expect(revoked.statusCode).toBe(200);
     await currentClosed;
     expect(local.readyState).toBe(WebSocket.OPEN);
+    const localClosed = once(local, 'close');
     local.close();
+    await localClosed;
   });
 
   it('denies sensitive operations to paired devices and lets them end a session', async () => {
@@ -247,21 +264,46 @@ describe('loopback demo', () => {
   });
 });
 
+it('closes an active stream and a stalled HTTP connection during host shutdown', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aidash-shutdown-'));
+  const host = await buildApp({ mode: 'demo', dataDir: directory, port: 0, bindAddress: null });
+  const address = await host.listenHost();
+  const url = new URL(address);
+  const stream = new WebSocket(address.replace('http:', 'ws:') + '/api/v1/stream', ['aidash.v1'], { origin: address });
+  const stalled = createConnection({ host: url.hostname, port: Number(url.port) });
+  let shutdown: Promise<void> | undefined;
+  try {
+    await Promise.all([once(stream, 'open'), once(stalled, 'connect')]);
+    stalled.write('GET /api/v1/health HTTP/1.1\r\n');
+    // Destroying a TCP connection with a partial request can reset it on Windows.
+    stalled.on('error', () => {});
+    const stalledClosed = new Promise<void>((resolve) => stalled.once('close', () => resolve()));
+    const closed = Promise.all([once(stream, 'close'), stalledClosed]);
+    shutdown = host.close();
+    await Promise.all([shutdown, closed]);
+  } finally {
+    stalled.destroy();
+    await terminateSocket(stream);
+    await (shutdown ?? host.close());
+    removeDataDir(directory);
+  }
+});
+
 const localLan = primaryLanAddress();
 it.skipIf(localLan === null)('serves the pairing URL on the bound LAN interface', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'aidash-listen-'));
-  const host = await buildApp({ mode: 'demo', dataDir: directory, bindAddress: localLan });
-  let listener: Awaited<ReturnType<typeof listenHost>> | undefined;
+  const host = await buildApp({ mode: 'demo', dataDir: directory, port: 0, bindAddress: localLan });
+  let shutdown: Promise<void> | undefined;
   try {
-    listener = await listenHost(host, 0, localLan);
-    const response = await fetch(`${listener.address}/api/v1/pair/begin`, {
+    const address = await host.listenHost();
+    const response = await fetch(`${address}/api/v1/pair/begin`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
     });
     expect(response.status).toBe(200);
     const { pairingUrl, code } = await response.json() as PairBeginResponse;
     const url = new URL(pairingUrl);
     expect(url.hostname).toBe(localLan);
-    expect(url.port).toBe(new URL(listener.address).port);
+    expect(url.port).toBe(new URL(address).port);
     const paired = await fetch(new URL('/api/v1/pair/complete', url), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code: url.hash.slice(1), confirmationCode: code, deviceName: 'LAN tablet' }),
@@ -274,12 +316,15 @@ it.skipIf(localLan === null)('serves the pairing URL on the bound LAN interface'
     try {
       await once(socket, 'open');
       expect(socket.protocol).toBe('aidash.v1');
+      const closed = once(socket, 'close');
+      shutdown = host.close();
+      await Promise.all([shutdown, closed]);
+      await expect(fetch(new URL('/api/v1/health', url))).rejects.toThrow();
     } finally {
-      socket.terminate();
+      await terminateSocket(socket);
     }
   } finally {
-    if (listener) await listener.close();
-    else await host.close();
+    await (shutdown ?? host.close());
     removeDataDir(directory);
   }
 });
