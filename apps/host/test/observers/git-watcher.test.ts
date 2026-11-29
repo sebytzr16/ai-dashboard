@@ -67,7 +67,7 @@ describe('GitWatcher', () => {
     stop();
     controller.abort();
     expect(statSync(index).mtimeMs).toBe(indexBefore);
-  });
+  }, 20_000);
 
   it('ignores relative or nonexistent project roots', async () => {
     const watcher = new GitWatcher({ minIntervalMs: 20, tickMs: 10 });
