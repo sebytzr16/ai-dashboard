@@ -1,67 +1,231 @@
 import { CAPABILITY_KEYS, SCHEMA_VERSION } from '@aidash/contracts';
 import type {
-  Adapter, AdapterBackfill, AdapterCapabilities, AdapterEvent, AdapterHealthPayload, ConnectionOptions,
-  EventPayloads, EventType, RuntimeSession, Scope,
+  Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload,
+  ConnectionOptions, ConversationMessage, ConversationPage, EventPayloads, EventType, Provenance, Quality,
+  RuntimeSession, Severity, UsagePayload,
 } from '@aidash/contracts';
+import { ManualClock, systemClock } from './clock.js';
+import type { MockClock, MockTimer } from './clock.js';
+import { createRng, hashSeed } from './prng.js';
+import type { MockRng } from './prng.js';
+import { agentSpecsFor, tasksFor } from './scenarios.js';
+import type { DemoAgentSpec, DemoToolId } from './scenarios.js';
 
-export const MOCK_SCENARIOS = ['solo', 'founder', 'swarm20', 'unsupported-telemetry'] as const;
+export const MOCK_SCENARIOS = ['solo', 'founder', 'swarm20', 'unsupported'] as const;
 export type MockScenario = (typeof MOCK_SCENARIOS)[number];
+/** Historic scenario name retained as an input alias only. */
+export type MockScenarioInput = MockScenario | 'unsupported-telemetry';
 
-interface MockAgent {
-  name: string;
-  key: string;
-  parentKey?: string;
-  role?: string;
-  model?: string;
-  worktree?: string;
+export const SCENARIO_ENV_VAR = 'AIDASH_SCENARIO';
+export const DEFAULT_SCENARIO: MockScenario = 'founder';
+
+export function listScenarios(): readonly MockScenario[] {
+  return MOCK_SCENARIOS;
 }
 
-function agentsFor(scenario: MockScenario): MockAgent[] {
-  switch (scenario) {
-    case 'solo': return [{ name: 'Demo agent', key: 'solo' }];
-    case 'unsupported-telemetry': return [{ name: 'Metadata-only demo agent', key: 'unsupported' }];
-    case 'swarm20': return Array.from({ length: 20 }, (_, i) => ({ name: `Demo agent ${i + 1}`, key: `swarm-${i + 1}` }));
-    case 'founder': return [
-      { name: 'Claude Code', key: 'orchestrator', role: 'Orchestrator' },
-      { name: 'Codex', key: 'reviewer', role: 'Reviewer' },
-      ...Array.from({ length: 8 }, (_, i) => ({
-        name: `OpenCode worker ${i + 1}`, key: `worker-${i + 1}`, parentKey: 'orchestrator',
-        role: 'Worker', model: 'DeepSeek', worktree: `demo/worktree-${i + 1}`,
-      })),
-    ];
+/** Resolves config or environment input; unknown values fall back deterministically. */
+export function resolveScenario(input: unknown, fallback: MockScenario = DEFAULT_SCENARIO): MockScenario {
+  const normalized = typeof input === 'string' ? input.trim().toLowerCase() : '';
+  for (const scenario of MOCK_SCENARIOS) {
+    if (scenario === normalized) return scenario;
   }
+  if (normalized === 'unsupported-telemetry') return 'unsupported';
+  return fallback;
 }
 
-/** Deterministic, bounded synthetic metadata. W3 owns time-varying scenario streams. */
+export interface MockSourceOptions {
+  /** Numeric or text seed; identical seeds produce identical event streams. */
+  seed?: number | string;
+  /** Injectable time source; defaults to the system clock. */
+  clock?: MockClock;
+  /** Environment map used when no scenario argument is supplied. Defaults to `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
+}
+
+interface UsageCounters {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+}
+
+interface AgentState {
+  spec: DemoAgentSpec;
+  id: string;
+  runtimeSessionId: string;
+  projectId: string;
+  worktreeId: string | null;
+  usage: UsageCounters;
+  contextUsed: number;
+  contextMax: number | null;
+  messages: ConversationMessage[];
+  messageCount: number;
+  currentTool: string;
+  gitChangedFiles: number;
+  gitInsertions: number;
+  gitDeletions: number;
+}
+
+interface StreamingMessage {
+  id: string;
+  deltasLeft: number;
+  chunks: number;
+}
+
+interface PendingTool {
+  tool: string;
+  invocationId: string;
+  failing: boolean;
+}
+
+type TaskPhase = 'queued' | 'working' | 'streaming' | 'self_audit' | 'peer_review' | 'rework' | 'completed';
+
+interface FounderTask {
+  id: string;
+  baseTitle: string;
+  title: string;
+  workerKey: string;
+  worktreeId: string;
+  branch: string;
+  phase: TaskPhase;
+  cycle: number;
+  toolsDone: number;
+  toolsTarget: number;
+  prompted: boolean;
+  message: StreamingMessage | null;
+  pendingTool: PendingTool | null;
+  rejections: number;
+  completedAtTick: number;
+  changedFiles: number;
+  insertions: number;
+  deletions: number;
+}
+
+interface EmitSpec<K extends EventType> {
+  type: K;
+  payload: EventPayloads[K];
+  agent: AgentState | null;
+  sourceTool?: DemoToolId;
+  projectId?: string;
+  taskId?: string;
+  worktreeId?: string;
+  severity?: Severity;
+  quality?: Quality;
+  sensitive?: boolean;
+  provenance?: Provenance;
+}
+
+const REPORTED: Provenance = { quality: 'exact', method: 'reported' };
+const GIT_ATTRIBUTION: Provenance = {
+  quality: 'derived', method: 'derived',
+  note: 'Synthetic demo worktree counts derived from simulated edits.',
+};
+const PRICING_NOTE =
+  'Token counts are synthetic demo values; any cost shown is an estimate from published list prices, never a billed amount.';
+const TOOL_NAMES = ['edit', 'bash', 'read', 'grep'] as const;
+const REVIEW_REASONS = [
+  'Rejected: the demo auth edge case needs an orchestration decision.',
+  'Rejected: coverage for the demo worktree regression is still missing.',
+  'Rejected: reuse the bounded helper instead of a second scan.',
+  'Rejected: the demo perf change needs a measured before/after.',
+] as const;
+const MESSAGE_BUFFER_LIMIT = 6;
+const HEALTH_DEGRADED_AT = 120;
+const HEALTH_RECOVERED_AT = 150;
+
+/** Deterministic synthetic adapter. Emits demo-labeled metadata through the adapter boundary. */
 export class MockSource implements Adapter {
   readonly id = 'mock';
   readonly name = 'Synthetic demo';
   readonly supportedVersions = ['1'];
+  readonly scenario: MockScenario;
+
+  private readonly clock: MockClock;
+  private readonly seed: number;
+  private rng: MockRng;
   private options: ConnectionOptions | null = null;
+  private listener: ((event: AdapterEvent) => void) | null = null;
+  private timer: MockTimer | null = null;
+  private abortHandler: (() => void) | null = null;
 
-  constructor(readonly scenario: MockScenario = 'solo') {}
+  private readonly agents = new Map<string, AgentState>();
+  private founderTasks: FounderTask[] = [];
+  private swarmAgents: AgentState[] = [];
+  private readonly swarmStep = new Map<string, number>();
+  private taskCursor = 0;
+  private orchestratorStep = 0;
+  private reviewerStep = 0;
+  private soloStep = 0;
+  private unsupportedStep = 0;
+  private tickCount = 0;
+  private eventCount = 0;
+  private forcedRejectionPending = true;
+  private healthBlipDone = false;
+  private healthStatus: AdapterHealthPayload['status'] = 'disconnected';
+  private healthReason: string | null = null;
+  private lastEventAt: string | null = null;
+  private burst = true;
+  private burstTicks = 0;
 
-  async detect() {
+  constructor(scenario?: MockScenarioInput | null, options: MockSourceOptions = {}) {
+    const env = options.env ?? process.env;
+    this.scenario = resolveScenario(scenario ?? env[SCENARIO_ENV_VAR], DEFAULT_SCENARIO);
+    this.clock = options.clock ?? systemClock;
+    const seedSource = options.seed;
+    this.seed = typeof seedSource === 'number'
+      ? seedSource >>> 0
+      : hashSeed(seedSource ?? `aidash-demo:${this.scenario}`);
+    this.rng = createRng(this.seed);
+  }
+
+  async detect(): Promise<AdapterDetection> {
     return { detected: true, sourceVersion: '1', permissionRequired: false };
   }
 
   async connect(options: ConnectionOptions): Promise<void> {
+    if (!options || typeof options !== 'object') throw new TypeError('Connection options are required');
+    if (typeof options.workSessionId !== 'string' || options.workSessionId.length === 0 || options.workSessionId.length > 128) {
+      throw new TypeError('Invalid WorkSession id');
+    }
+    if (typeof options.connectionId !== 'string' || options.connectionId.length === 0 || options.connectionId.length > 128) {
+      throw new TypeError('Invalid connection id');
+    }
+    if (!options.boundary || typeof options.boundary.startedAt !== 'string') throw new TypeError('Invalid boundary');
+    if (!options.signal || typeof options.signal.aborted !== 'boolean') throw new TypeError('An AbortSignal is required');
+
+    this.stop();
+    if (this.options && this.abortHandler) this.options.signal.removeEventListener('abort', this.abortHandler);
     this.options = options;
+    this.abortHandler = () => this.stop();
+    options.signal.addEventListener('abort', this.abortHandler, { once: true });
+    this.resetState();
+    this.healthStatus = 'connecting';
+    this.healthReason = null;
   }
 
   async disconnect(): Promise<void> {
+    this.stop();
+    if (this.options && this.abortHandler) this.options.signal.removeEventListener('abort', this.abortHandler);
+    this.abortHandler = null;
     this.options = null;
+    this.healthStatus = 'disconnected';
+    this.healthReason = null;
   }
 
   async listSessions(): Promise<readonly RuntimeSession[]> {
     const options = this.options;
     if (!options || options.signal.aborted) return [];
-    const scopeId = (key: string) => `mock:${options.connectionId}:${key}`;
-    return agentsFor(this.scenario).map((agent) => ({
-      id: scopeId(agent.key), workSessionId: options.workSessionId, connectionId: options.connectionId,
-      sourceSessionId: agent.key, agentIds: [scopeId(agent.key)],
-      startedAt: options.boundary.startedAt, lastObservedAt: null,
-      ...(agent.worktree ? { worktreeId: scopeId(agent.worktree) } : {}),
+    return [...this.agents.values()].map((agent) => ({
+      id: agent.runtimeSessionId,
+      workSessionId: options.workSessionId,
+      connectionId: options.connectionId,
+      sourceSessionId: agent.spec.key,
+      agentIds: [agent.id],
+      projectId: agent.projectId,
+      ...(agent.worktreeId ? { worktreeId: agent.worktreeId } : {}),
+      startedAt: options.boundary.startedAt,
+      lastObservedAt: this.lastEventAt,
     }));
   }
 
@@ -72,62 +236,910 @@ export class MockSource implements Adapter {
   async subscribe(onEvent: (event: AdapterEvent) => void): Promise<() => void> {
     const options = this.options;
     if (!options || options.signal.aborted) throw new Error('Mock source is disconnected');
-
-    const scopeId = (key: string) => `mock:${options.connectionId}:${key}`;
-    const statusProvenance = { quality: 'exact', method: 'reported' } as const;
-    const emit = <K extends EventType>(type: K, key: string, payload: EventPayloads[NoInfer<K>], scope: Partial<Scope> = {}): void => {
-      if (options.signal.aborted) return;
-      const agentId = scopeId(key);
-      const event = {
-        ...scope, type, payload, eventId: `${agentId}:${type}:${scope.taskId ?? 'root'}`, schemaVersion: SCHEMA_VERSION,
-        source: { integrationId: 'mock', sourceVersion: '1', connectionId: options.connectionId, sourceSessionId: key, method: 'synthetic' },
-        workSessionId: options.workSessionId, runtimeSessionId: agentId, agentId, sourceTimestamp: options.boundary.startedAt,
-        severity: type === 'review.rejected' ? 'warning' : 'info', quality: 'exact', containsSensitiveContent: false,
-      } as AdapterEvent;
-      onEvent(event);
-    };
-
-    for (const agent of agentsFor(this.scenario)) {
-      const worktreeId = agent.worktree ? scopeId(agent.worktree) : null;
-      emit('agent.started', agent.key, {
-        name: agent.name, status: 'active', statusProvenance,
-        ...(agent.role ? { role: agent.role } : {}),
-        ...(agent.model ? { model: agent.model, provider: 'DeepSeek' } : {}),
-      }, {
-        ...(agent.parentKey ? { parentAgentId: scopeId(agent.parentKey) } : {}),
-        ...(worktreeId ? { worktreeId } : {}),
-      });
-      if (worktreeId) {
-        emit('git.changed', agent.key, {
-          branch: agent.worktree ?? null, dirty: true, changedFiles: 1, insertions: 12, deletions: 3,
-          attribution: statusProvenance,
-        }, { worktreeId });
-      }
-    }
-
-    if (this.scenario === 'founder') {
-      const scope = { taskId: scopeId('task:auth'), worktreeId: scopeId('demo/worktree-1') };
-      emit('task.assigned', 'orchestrator', { title: 'Implement authentication', ownerAgentId: scopeId('worker-1') }, scope);
-      emit('task.started', 'worker-1', { stage: 'implementation' }, scope);
-      emit('review.passed', 'worker-1', { stage: 'self-audit', reviewerAgentId: scopeId('worker-1'), provenance: statusProvenance }, scope);
-      emit('review.requested', 'worker-1', { stage: 'peer review', reviewerAgentId: scopeId('reviewer'), provenance: statusProvenance }, scope);
-      emit('review.rejected', 'reviewer', {
-        stage: 'peer review', reviewerAgentId: scopeId('reviewer'), escalationAgentId: scopeId('orchestrator'),
-        summary: 'Authentication edge case needs an orchestration decision.', provenance: statusProvenance,
-      }, scope);
-    }
-    return () => {};
+    if (this.listener) throw new Error('Mock source is already subscribed');
+    this.listener = onEvent;
+    this.healthStatus = 'healthy';
+    this.healthReason = null;
+    this.emitInitial();
+    this.schedule();
+    return () => this.stop();
   }
 
   getCapabilities(): AdapterCapabilities {
-    const supported = new Set<string>(['sessions', 'status']);
-    if (this.scenario === 'founder') {
-      for (const key of ['subagents', 'fileChanges', 'worktrees', 'taskRelationships', 'reviewEvents']) supported.add(key);
+    const supported = new Set<string>(['sessions', 'status', 'toolCalls']);
+    const add = (keys: readonly string[]): void => {
+      for (const key of keys) supported.add(key);
+    };
+    switch (this.scenario) {
+      case 'founder':
+        add(['messageContents', 'messageMetadata', 'tokenTotals', 'streamDeltas', 'contextCapacity',
+          'subagents', 'taskRelationships', 'fileChanges', 'worktrees', 'reviewEvents']);
+        break;
+      case 'solo':
+        add(['messageContents', 'messageMetadata', 'tokenTotals', 'streamDeltas', 'fileChanges']);
+        break;
+      case 'swarm20':
+        add(['messageContents', 'messageMetadata', 'tokenTotals', 'streamDeltas', 'contextCapacity', 'fileChanges']);
+        break;
+      case 'unsupported':
+        break;
     }
     return Object.fromEntries(CAPABILITY_KEYS.map((key) => [key, supported.has(key)])) as AdapterCapabilities;
   }
 
   getHealth(): AdapterHealthPayload {
-    return { status: this.options ? 'healthy' : 'disconnected', lastEventAt: null };
+    if (!this.options) return { status: 'disconnected', lastEventAt: null };
+    return {
+      status: this.healthStatus,
+      lastEventAt: this.lastEventAt,
+      ...(this.healthReason ? { reason: this.healthReason } : {}),
+    };
+  }
+
+  async getMessageHistory(runtimeSessionId: string, cursor: string | null, limit: number): Promise<ConversationPage> {
+    const options = this.options;
+    if (!options || this.scenario === 'unsupported') {
+      return { messages: [], nextCursor: null, availability: 'unsupported' };
+    }
+    const agent = this.findAgent(runtimeSessionId);
+    if (!agent) return { messages: [], nextCursor: null, availability: 'unsupported' };
+    if (!options.captureContent) return { messages: [], nextCursor: null, availability: 'capture_disabled' };
+
+    const boundedLimit = Math.min(Math.max(Number.isSafeInteger(limit) ? limit : 20, 1), 50);
+    const start = cursor === null ? 0 : this.parseCursor(cursor, agent.messages.length);
+    const page = agent.messages.slice(start, start + boundedLimit).map((message) => ({ ...message }));
+    const next = start + page.length < agent.messages.length ? String(start + page.length) : null;
+    return { messages: page, nextCursor: next, availability: 'available' };
+  }
+
+  async getUsage(runtimeSessionId: string): Promise<UsagePayload | null> {
+    if (this.scenario === 'unsupported') return null;
+    const agent = this.findAgent(runtimeSessionId);
+    if (!agent) return null;
+    return this.usagePayload(agent);
+  }
+
+  private parseCursor(cursor: string, size: number): number {
+    const parsed = Number.parseInt(cursor, 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) return 0;
+    return Math.min(parsed, size);
+  }
+
+  private findAgent(runtimeSessionId: string): AgentState | null {
+    if (typeof runtimeSessionId !== 'string' || runtimeSessionId.length === 0) return null;
+    for (const agent of this.agents.values()) {
+      if (agent.runtimeSessionId === runtimeSessionId) return agent;
+    }
+    return null;
+  }
+
+  private stop(): void {
+    if (this.timer !== null) {
+      this.clock.clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.listener = null;
+  }
+
+  private resetState(): void {
+    this.agents.clear();
+    this.founderTasks = [];
+    this.swarmAgents = [];
+    this.swarmStep.clear();
+    this.taskCursor = 0;
+    this.orchestratorStep = 0;
+    this.reviewerStep = 0;
+    this.soloStep = 0;
+    this.unsupportedStep = 0;
+    this.tickCount = 0;
+    this.eventCount = 0;
+    this.forcedRejectionPending = true;
+    this.healthBlipDone = false;
+    this.healthReason = null;
+    this.lastEventAt = null;
+    this.burst = true;
+    this.burstTicks = 0;
+    this.rng = createRng(this.seed);
+
+    for (const spec of agentSpecsFor(this.scenario)) {
+      const agent: AgentState = {
+        spec,
+        id: this.idPart('agent', spec.key),
+        runtimeSessionId: this.idPart('runtime', spec.key),
+        projectId: this.idPart('project', spec.projectKey),
+        worktreeId: spec.worktreeSlug ? this.idPart('worktree', spec.worktreeSlug) : null,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+        contextUsed: this.initialContextUsed(spec),
+        contextMax: this.initialContextMax(spec),
+        messages: [],
+        messageCount: 0,
+        currentTool: 'read',
+        gitChangedFiles: 0,
+        gitInsertions: 0,
+        gitDeletions: 0,
+      };
+      this.agents.set(spec.key, agent);
+    }
+
+    this.swarmAgents = [...this.agents.values()].filter((agent) => agent.spec.key.startsWith('swarm-'));
+    this.founderTasks = tasksFor(this.scenario).map((task): FounderTask => ({
+      id: this.idPart('task', task.key),
+      baseTitle: task.title,
+      title: task.title,
+      workerKey: task.workerKey,
+      worktreeId: this.idPart('worktree', task.key),
+      branch: task.branch,
+      phase: 'queued',
+      cycle: 0,
+      toolsDone: 0,
+      toolsTarget: 0,
+      prompted: false,
+      message: null,
+      pendingTool: null,
+      rejections: 0,
+      completedAtTick: 0,
+      changedFiles: 0,
+      insertions: 0,
+      deletions: 0,
+    }));
+  }
+
+  private initialContextUsed(spec: DemoAgentSpec): number {
+    switch (this.scenario) {
+      case 'founder':
+        if (spec.key === 'orchestrator') return 42_000;
+        if (spec.key === 'reviewer') return 18_500;
+        if (spec.key === 'opencode-group') return 0;
+        return this.rng.int(6_500, 9_800);
+      case 'swarm20':
+        return this.rng.int(2_000, 42_000);
+      default:
+        return 0;
+    }
+  }
+
+  private initialContextMax(spec: DemoAgentSpec): number | null {
+    if (this.scenario === 'founder') {
+      return spec.key === 'orchestrator' || spec.key === 'reviewer' ? 200_000 : null;
+    }
+    if (this.scenario === 'swarm20') return spec.tool === 'opencode' ? null : 200_000;
+    return null;
+  }
+
+  private idPart(kind: string, key: string): string {
+    return `demo:${this.scenario}:${kind}:${key}`;
+  }
+
+  private agentState(key: string): AgentState {
+    const agent = this.agents.get(key);
+    if (!agent) throw new Error(`Unknown demo agent ${key}`);
+    return agent;
+  }
+
+  private captureContent(): boolean {
+    return this.options?.captureContent === true;
+  }
+
+  private isoNow(): string {
+    return new Date(this.clock.now()).toISOString();
+  }
+
+  private schedule(): void {
+    if (!this.listener) return;
+    this.timer = this.clock.setTimeout(() => {
+      this.timer = null;
+      this.tick();
+    }, this.nextDelay());
+  }
+
+  private nextDelay(): number {
+    switch (this.scenario) {
+      case 'founder':
+        return this.rng.int(36, 52);
+      case 'solo':
+        return this.rng.int(140, 210);
+      case 'unsupported':
+        return this.rng.int(150, 220);
+      case 'swarm20': {
+        this.burstTicks -= 1;
+        if (this.burstTicks <= 0) {
+          this.burst = !this.burst;
+          this.burstTicks = this.burst ? this.rng.int(16, 34) : this.rng.int(6, 12);
+        }
+        return this.burst ? this.rng.int(25, 34) : this.rng.int(140, 210);
+      }
+    }
+  }
+
+  private tick(): void {
+    if (!this.options || !this.listener) return;
+    this.tickCount += 1;
+    this.maybeHealthBlip();
+    switch (this.scenario) {
+      case 'founder': this.founderTick(); break;
+      case 'solo': this.soloTick(); break;
+      case 'swarm20': this.swarmTick(); break;
+      case 'unsupported': this.unsupportedTick(); break;
+    }
+    this.schedule();
+  }
+
+  private emitInitial(): void {
+    for (const agent of this.agents.values()) this.emitAgentStarted(agent);
+    if (this.scenario !== 'founder') return;
+    const orchestrator = this.agentState('orchestrator');
+    for (const task of this.founderTasks) {
+      const worker = this.agentState(task.workerKey);
+      this.emit({
+        type: 'git.changed', agent: worker, taskId: task.id, worktreeId: task.worktreeId, quality: 'derived',
+        payload: { branch: task.branch, dirty: false, changedFiles: 0, insertions: 0, deletions: 0, attribution: GIT_ATTRIBUTION },
+      });
+      this.emit({
+        type: 'task.assigned', agent: orchestrator, taskId: task.id, worktreeId: task.worktreeId,
+        payload: { title: task.title, stage: 'queued', ownerAgentId: worker.id, relationshipProvenance: REPORTED },
+      });
+    }
+  }
+
+  private emitAgentStarted(agent: AgentState): void {
+    const spec = agent.spec;
+    this.emit({
+      type: 'agent.started',
+      agent,
+      payload: {
+        name: spec.name,
+        status: 'active',
+        statusProvenance: REPORTED,
+        role: spec.role,
+        ...(spec.model ? { model: spec.model } : {}),
+        ...(spec.provider ? { provider: spec.provider } : {}),
+      },
+    });
+  }
+
+  private emit<K extends EventType>(spec: EmitSpec<K>): void {
+    const options = this.options;
+    const listener = this.listener;
+    if (!options || !listener || options.signal.aborted) return;
+
+    const agent = spec.agent;
+    const taskId = spec.taskId ?? null;
+    const worktreeId = spec.worktreeId ?? agent?.worktreeId ?? null;
+    const projectId = spec.projectId ?? agent?.projectId ?? null;
+    const tool: DemoToolId = spec.sourceTool ?? agent?.spec.tool ?? 'custom';
+    const sourceTimestamp = this.isoNow();
+    this.eventCount += 1;
+
+    // The event union correlates `type` with `payload`; this factory keeps that pairing
+    // by construction, which TypeScript cannot express through the generic parameter alone.
+    const event = {
+      eventId: `${agent?.id ?? this.idPart('session', 'connection')}:${spec.type}:${this.eventCount}`,
+      schemaVersion: SCHEMA_VERSION,
+      source: {
+        integrationId: `demo-${tool}`,
+        sourceVersion: '1',
+        connectionId: options.connectionId,
+        sourceSessionId: agent?.spec.key ?? null,
+        method: 'synthetic',
+      },
+      workSessionId: options.workSessionId,
+      ...(projectId ? { projectId } : {}),
+      ...(agent ? { runtimeSessionId: agent.runtimeSessionId, agentId: agent.id } : {}),
+      ...(agent?.spec.parentKey ? { parentAgentId: this.idPart('agent', agent.spec.parentKey) } : {}),
+      ...(taskId ? { taskId } : {}),
+      ...(worktreeId ? { worktreeId } : {}),
+      type: spec.type,
+      payload: spec.payload,
+      sourceTimestamp,
+      severity: spec.severity ?? 'info',
+      quality: spec.quality ?? 'exact',
+      containsSensitiveContent: spec.sensitive ?? false,
+      ...(spec.provenance ? { provenance: spec.provenance } : {}),
+    } as unknown as AdapterEvent;
+
+    this.lastEventAt = sourceTimestamp;
+    listener(event);
+  }
+
+  private maybeHealthBlip(): void {
+    if (this.scenario !== 'founder') return;
+    if (!this.healthBlipDone && this.eventCount >= HEALTH_DEGRADED_AT) {
+      this.healthBlipDone = true;
+      this.healthStatus = 'degraded';
+      this.healthReason = 'Demo backpressure blip on the synthetic reviewer connection.';
+      this.emit({
+        type: 'adapter.health', agent: null, sourceTool: 'codex', severity: 'warning',
+        payload: {
+          status: 'degraded',
+          lastEventAt: this.isoNow(),
+          reason: this.healthReason,
+          retryAt: new Date(this.clock.now() + 5_000).toISOString(),
+        },
+      });
+      return;
+    }
+    if (this.healthStatus === 'degraded' && this.eventCount >= HEALTH_RECOVERED_AT) {
+      this.healthStatus = 'healthy';
+      this.healthReason = null;
+      this.emit({
+        type: 'adapter.health', agent: null, sourceTool: 'codex',
+        payload: { status: 'healthy', lastEventAt: this.isoNow() },
+      });
+    }
+  }
+
+  private founderTick(): void {
+    const roll = this.rng.next();
+    if (roll < 0.16) {
+      this.orchestratorTick();
+      return;
+    }
+    if (roll < 0.22) {
+      this.reviewerTick();
+      return;
+    }
+    this.founderTaskTick(this.nextFounderTask());
+  }
+
+  private nextFounderTask(): FounderTask {
+    const tasks = this.founderTasks;
+    if (tasks.length === 0) throw new Error('Founder scenario has no tasks');
+    const task = tasks[this.taskCursor % tasks.length]!;
+    this.taskCursor = (this.taskCursor + 1) % tasks.length;
+    return task;
+  }
+
+  private founderTaskTick(task: FounderTask): void {
+    const worker = this.agentState(task.workerKey);
+    const reviewer = this.agentState('reviewer');
+    const orchestrator = this.agentState('orchestrator');
+    const capture = this.captureContent();
+    const model = worker.spec.model;
+
+    switch (task.phase) {
+      case 'queued': {
+        this.emit({
+          type: 'task.started', agent: worker, taskId: task.id, worktreeId: task.worktreeId,
+          payload: { stage: 'implementation', ownerAgentId: worker.id, relationshipProvenance: REPORTED },
+        });
+        task.phase = 'working';
+        task.toolsDone = 0;
+        task.toolsTarget = this.rng.int(2, 4);
+        task.prompted = false;
+        return;
+      }
+      case 'working': {
+        const pending = task.pendingTool;
+        if (pending) {
+          task.pendingTool = null;
+          if (pending.failing) {
+            this.emit({
+              type: 'tool.failed', agent: worker, taskId: task.id, worktreeId: task.worktreeId, severity: 'warning',
+              payload: {
+                tool: pending.tool, invocationId: pending.invocationId, durationMs: this.rng.int(180, 1_200),
+                summary: 'Synthetic demo tool failure; the worker retries in the same worktree.',
+              },
+            });
+            return;
+          }
+          this.emit({
+            type: 'tool.completed', agent: worker, taskId: task.id, worktreeId: task.worktreeId,
+            payload: {
+              tool: pending.tool, invocationId: pending.invocationId, durationMs: this.rng.int(180, 2_400),
+              summary: pending.tool === 'edit' ? 'Edited files in the demo worktree.' : 'Read-only demo inspection.',
+            },
+          });
+          if (pending.tool === 'edit' || pending.tool === 'bash') this.emitGitChanged(task, worker);
+          return;
+        }
+        if (task.toolsDone < task.toolsTarget) {
+          const tool = this.rng.pick(TOOL_NAMES);
+          task.toolsDone += 1;
+          const invocationId = `${worker.id}:tool:${this.eventCount}`;
+          task.pendingTool = { tool, invocationId, failing: this.rng.chance(0.09) };
+          this.emit({
+            type: 'tool.started', agent: worker, taskId: task.id, worktreeId: task.worktreeId,
+            payload: { tool, invocationId },
+          });
+          return;
+        }
+        if (!task.prompted) {
+          const messageId = `${task.id}:prompt:${task.cycle}:${task.rejections}`;
+          this.emit({
+            type: 'prompt.created', agent: worker, taskId: task.id, worktreeId: task.worktreeId, sensitive: capture,
+            payload: { messageId, ...(model ? { model } : {}), redacted: !capture },
+          });
+          this.rememberMessage(worker, 'prompt', `Demo prompt: ${task.title} in the ${task.branch} demo worktree.`);
+          task.prompted = true;
+          return;
+        }
+        const messageId = `${task.id}:response:${task.cycle}:${task.rejections}`;
+        task.message = { id: messageId, deltasLeft: this.rng.int(2, 4), chunks: 0 };
+        this.emit({
+          type: 'response.started', agent: worker, taskId: task.id, worktreeId: task.worktreeId, sensitive: capture,
+          payload: { messageId, ...(model ? { model } : {}), redacted: !capture },
+        });
+        task.phase = 'streaming';
+        return;
+      }
+      case 'streaming': {
+        const message = task.message;
+        if (!message) {
+          task.phase = 'self_audit';
+          return;
+        }
+        if (message.deltasLeft > 0) {
+          message.deltasLeft -= 1;
+          message.chunks += 1;
+          this.emit({
+            type: 'response.delta', agent: worker, taskId: task.id, worktreeId: task.worktreeId, sensitive: capture,
+            payload: { messageId: message.id, chunkCount: message.chunks },
+          });
+          return;
+        }
+        const durationMs = this.rng.int(900, 2_600);
+        this.emit({
+          type: 'response.completed', agent: worker, taskId: task.id, worktreeId: task.worktreeId, sensitive: capture,
+          payload: {
+            messageId: message.id, ...(model ? { model } : {}), chunkCount: message.chunks,
+            durationMs, redacted: !capture,
+          },
+        });
+        this.addUsage(worker, this.rng.int(220, 760), this.rng.int(160, 520), this.rng.int(160, 600));
+        this.emitUsage(worker);
+        this.emitContext(worker);
+        this.rememberMessage(worker, 'response', `Demo response: updated ${task.title} with a small, reviewed patch.`);
+        task.message = null;
+        task.phase = 'self_audit';
+        return;
+      }
+      case 'self_audit': {
+        this.emit({
+          type: 'review.passed', agent: worker, taskId: task.id, worktreeId: task.worktreeId,
+          payload: {
+            stage: 'self-audit', reviewerAgentId: worker.id,
+            summary: 'Demo self-audit passed: types, lint and focused tests.', provenance: REPORTED,
+          },
+        });
+        this.emit({
+          type: 'review.requested', agent: worker, taskId: task.id, worktreeId: task.worktreeId,
+          payload: { stage: 'peer review', reviewerAgentId: reviewer.id, provenance: REPORTED },
+        });
+        task.phase = 'peer_review';
+        return;
+      }
+      case 'peer_review': {
+        const reject = this.forcedRejectionPending || (task.rejections < 2 && !this.rng.chance(0.72));
+        this.forcedRejectionPending = false;
+        if (!reject) {
+          this.emit({
+            type: 'review.passed', agent: reviewer, taskId: task.id, worktreeId: task.worktreeId,
+            payload: {
+              stage: 'peer review', reviewerAgentId: reviewer.id,
+              summary: 'Demo peer review passed.', provenance: REPORTED,
+            },
+          });
+          this.addUsage(reviewer, this.rng.int(120, 320), this.rng.int(40, 140), this.rng.int(60, 260));
+          this.emitUsage(reviewer);
+          this.emit({
+            type: 'task.completed', agent: worker, taskId: task.id, worktreeId: task.worktreeId,
+            payload: { stage: 'complete', ownerAgentId: worker.id, relationshipProvenance: REPORTED },
+          });
+          task.phase = 'completed';
+          task.completedAtTick = this.tickCount;
+          task.cycle += 1;
+          return;
+        }
+        const reason = this.rng.pick(REVIEW_REASONS);
+        this.emit({
+          type: 'review.rejected', agent: reviewer, taskId: task.id, worktreeId: task.worktreeId, severity: 'warning',
+          payload: {
+            stage: 'peer review', reviewerAgentId: reviewer.id, escalationAgentId: orchestrator.id,
+            summary: reason, provenance: REPORTED,
+          },
+        });
+        this.emit({
+          type: 'task.blocked', agent: orchestrator, taskId: task.id, worktreeId: task.worktreeId, severity: 'warning',
+          payload: {
+            stage: 'blocked', ownerAgentId: worker.id, waitingForAgentId: orchestrator.id, reason,
+          },
+        });
+        this.emit({
+          type: 'task.updated', agent: orchestrator, taskId: task.id, worktreeId: task.worktreeId,
+          payload: {
+            stage: 'investigating', ownerAgentId: worker.id, reason: `Investigating: ${reason}`,
+            relationshipProvenance: REPORTED,
+          },
+        });
+        this.emit({
+          type: 'task.assigned', agent: orchestrator, taskId: task.id, worktreeId: task.worktreeId,
+          payload: { stage: 'reassigned', ownerAgentId: worker.id, reason, relationshipProvenance: REPORTED },
+        });
+        task.rejections += 1;
+        task.phase = 'rework';
+        task.toolsDone = 0;
+        task.prompted = false;
+        task.message = null;
+        task.pendingTool = null;
+        return;
+      }
+      case 'rework': {
+        this.emit({
+          type: 'task.started', agent: worker, taskId: task.id, worktreeId: task.worktreeId,
+          payload: { stage: 'rework', ownerAgentId: worker.id, relationshipProvenance: REPORTED },
+        });
+        task.phase = 'working';
+        task.toolsTarget = this.rng.int(1, 2);
+        task.toolsDone = 0;
+        return;
+      }
+      case 'completed': {
+        if (this.tickCount < task.completedAtTick + 10) return;
+        const followUp = `${task.baseTitle} (follow-up ${task.cycle})`;
+        this.emit({
+          type: 'task.assigned', agent: orchestrator, taskId: task.id, worktreeId: task.worktreeId,
+          payload: { title: followUp, stage: 'queued', ownerAgentId: worker.id, relationshipProvenance: REPORTED },
+        });
+        task.title = followUp;
+        task.phase = 'queued';
+        task.rejections = 0;
+        task.prompted = false;
+        task.message = null;
+        task.pendingTool = null;
+        return;
+      }
+    }
+  }
+
+  private orchestratorTick(): void {
+    const orchestrator = this.agentState('orchestrator');
+    const capture = this.captureContent();
+    const model = orchestrator.spec.model;
+    const cycle = Math.floor(this.orchestratorStep / 6);
+    const promptId = `${orchestrator.id}:prompt:${cycle}`;
+    const messageId = `${orchestrator.id}:response:${cycle}`;
+    const step = this.orchestratorStep % 6;
+    this.orchestratorStep += 1;
+
+    switch (step) {
+      case 0:
+        this.emit({
+          type: 'prompt.created', agent: orchestrator, sensitive: capture,
+          payload: { messageId: promptId, ...(model ? { model } : {}), redacted: !capture },
+        });
+        this.rememberMessage(orchestrator, 'prompt', 'Demo prompt: split the next slice of work across the worker group.');
+        return;
+      case 1:
+        this.emit({
+          type: 'response.started', agent: orchestrator, sensitive: capture,
+          payload: { messageId, ...(model ? { model } : {}), redacted: !capture },
+        });
+        return;
+      case 2:
+      case 3:
+        this.emit({
+          type: 'response.delta', agent: orchestrator, sensitive: capture,
+          payload: { messageId, chunkCount: step - 1 },
+        });
+        return;
+      case 4:
+        this.emit({
+          type: 'response.completed', agent: orchestrator, sensitive: capture,
+          payload: { messageId, ...(model ? { model } : {}), chunkCount: 2, durationMs: this.rng.int(900, 2_400), redacted: !capture },
+        });
+        this.addUsage(orchestrator, this.rng.int(260, 620), this.rng.int(120, 380), this.rng.int(180, 520));
+        this.emitUsage(orchestrator);
+        this.rememberMessage(orchestrator, 'response', 'Demo response: delegated the next slice to the worker group.');
+        return;
+      default:
+        this.emitContext(orchestrator);
+        return;
+    }
+  }
+
+  private reviewerTick(): void {
+    const reviewer = this.agentState('reviewer');
+    const step = this.reviewerStep % 4;
+    this.reviewerStep += 1;
+    switch (step) {
+      case 0:
+        this.emit({
+          type: 'agent.status', agent: reviewer,
+          payload: {
+            status: 'awaiting_other_agent', statusProvenance: REPORTED, role: reviewer.spec.role,
+            activity: 'Reviewing queued demo changes',
+          },
+        });
+        return;
+      case 1:
+        this.emitContext(reviewer);
+        return;
+      case 2:
+        this.emit({
+          type: 'agent.status', agent: reviewer,
+          payload: { status: 'active', statusProvenance: REPORTED, activity: 'Reading the demo patch' },
+        });
+        return;
+      default:
+        this.addUsage(reviewer, this.rng.int(80, 220), this.rng.int(30, 110), this.rng.int(40, 180));
+        this.emitUsage(reviewer);
+        return;
+    }
+  }
+
+  private soloTick(): void {
+    const agent = this.agentState('solo');
+    const capture = this.captureContent();
+    const model = agent.spec.model;
+    const cycle = Math.floor(this.soloStep / 10);
+    const step = this.soloStep % 10;
+    const messageId = `${agent.id}:response:${cycle}`;
+    this.soloStep += 1;
+
+    switch (step) {
+      case 0:
+        this.emit({
+          type: 'prompt.created', agent, sensitive: capture,
+          payload: { messageId: `${agent.id}:prompt:${cycle}`, ...(model ? { model } : {}), redacted: !capture },
+        });
+        this.rememberMessage(agent, 'prompt', 'Demo prompt: tighten the release checklist for the demo session.');
+        return;
+      case 1:
+        this.emit({
+          type: 'response.started', agent, sensitive: capture,
+          payload: { messageId, ...(model ? { model } : {}), redacted: !capture },
+        });
+        return;
+      case 2:
+      case 3:
+      case 4:
+        this.emit({
+          type: 'response.delta', agent, sensitive: capture,
+          payload: { messageId, chunkCount: step - 1 },
+        });
+        return;
+      case 5:
+        this.emit({
+          type: 'response.completed', agent, sensitive: capture,
+          payload: { messageId, ...(model ? { model } : {}), chunkCount: 3, durationMs: this.rng.int(800, 2_200), redacted: !capture },
+        });
+        this.addUsage(agent, this.rng.int(180, 420), this.rng.int(120, 320), this.rng.int(90, 260));
+        this.emitUsage(agent);
+        this.rememberMessage(agent, 'response', 'Demo response: checklist tightened, two checks added.');
+        return;
+      case 6:
+        this.emit({ type: 'tool.started', agent, payload: { tool: 'read', invocationId: `${agent.id}:tool:${cycle}:read` } });
+        return;
+      case 7:
+        this.emit({
+          type: 'tool.completed', agent,
+          payload: { tool: 'read', invocationId: `${agent.id}:tool:${cycle}:read`, durationMs: this.rng.int(60, 400) },
+        });
+        return;
+      case 8:
+        this.emit({ type: 'tool.started', agent, payload: { tool: 'edit', invocationId: `${agent.id}:tool:${cycle}:edit` } });
+        return;
+      default:
+        this.emit({
+          type: 'tool.completed', agent,
+          payload: { tool: 'edit', invocationId: `${agent.id}:tool:${cycle}:edit`, durationMs: this.rng.int(120, 700) },
+        });
+        agent.gitChangedFiles += this.rng.int(1, 2);
+        agent.gitInsertions += this.rng.int(4, 30);
+        agent.gitDeletions += this.rng.int(0, 12);
+        this.emit({
+          type: 'git.changed', agent, quality: 'derived',
+          payload: {
+            branch: 'demo/solo', dirty: true, changedFiles: agent.gitChangedFiles,
+            insertions: agent.gitInsertions, deletions: agent.gitDeletions, attribution: GIT_ATTRIBUTION,
+          },
+        });
+        return;
+    }
+  }
+
+  private swarmTick(): void {
+    if (this.swarmAgents.length === 0) return;
+    const agent = this.swarmAgents[this.rng.int(0, this.swarmAgents.length - 1)]!;
+    const step = this.swarmStep.get(agent.key) ?? 0;
+    this.swarmStep.set(agent.key, step + 1);
+    const capture = this.captureContent();
+    const model = agent.spec.model;
+    const cycle = Math.floor(step / 8);
+    const messageId = `${agent.id}:response:${cycle}`;
+
+    switch (step % 8) {
+      case 0:
+        this.emit({
+          type: 'agent.status', agent,
+          payload: {
+            status: 'active', statusProvenance: REPORTED, role: agent.spec.role,
+            ...(agent.spec.provider ? { provider: agent.spec.provider } : {}),
+            activity: 'Working on an independent demo task',
+          },
+        });
+        return;
+      case 1:
+        agent.currentTool = this.rng.pick(TOOL_NAMES);
+        this.emit({
+          type: 'tool.started', agent,
+          payload: { tool: agent.currentTool, invocationId: `${agent.id}:tool:${cycle}` },
+        });
+        return;
+      case 2:
+        this.emit({
+          type: 'tool.completed', agent,
+          payload: { tool: agent.currentTool, invocationId: `${agent.id}:tool:${cycle}`, durationMs: this.rng.int(90, 1_800) },
+        });
+        return;
+      case 3:
+        this.emit({
+          type: 'response.started', agent, sensitive: capture,
+          payload: { messageId, ...(model ? { model } : {}), redacted: !capture },
+        });
+        return;
+      case 4:
+        this.emit({
+          type: 'response.delta', agent, sensitive: capture,
+          payload: { messageId, chunkCount: 1 },
+        });
+        return;
+      case 5:
+        this.emit({
+          type: 'response.completed', agent, sensitive: capture,
+          payload: { messageId, ...(model ? { model } : {}), chunkCount: 1, durationMs: this.rng.int(600, 2_400), redacted: !capture },
+        });
+        this.addUsage(agent, this.rng.int(140, 560), this.rng.int(80, 340), this.rng.int(60, 380));
+        this.emitUsage(agent);
+        return;
+      case 6:
+        this.emitContext(agent);
+        return;
+      default:
+        if (this.rng.chance(0.35)) {
+          agent.gitChangedFiles += this.rng.int(1, 3);
+          agent.gitInsertions += this.rng.int(4, 40);
+          agent.gitDeletions += this.rng.int(0, 18);
+          this.emit({
+            type: 'git.changed', agent, quality: 'derived',
+            payload: {
+              branch: `demo/${agent.spec.key}`, dirty: true, changedFiles: agent.gitChangedFiles,
+              insertions: agent.gitInsertions, deletions: agent.gitDeletions, attribution: GIT_ATTRIBUTION,
+            },
+          });
+          return;
+        }
+        this.emit({
+          type: 'tool.started', agent,
+          payload: { tool: 'edit', invocationId: `${agent.id}:tool:${cycle}:edit` },
+        });
+        return;
+    }
+  }
+
+  private unsupportedTick(): void {
+    const agent = this.agentState('metadata-only');
+    const cycle = Math.floor(this.unsupportedStep / 6);
+    const step = this.unsupportedStep % 6;
+    this.unsupportedStep += 1;
+
+    switch (step) {
+      case 0:
+        this.emit({
+          type: 'agent.status', agent,
+          payload: { status: 'active', statusProvenance: REPORTED, activity: 'Reading local project files' },
+        });
+        return;
+      case 1:
+        this.emit({
+          type: 'tool.started', agent,
+          payload: { tool: 'read', invocationId: `${agent.id}:tool:${cycle}:read` },
+        });
+        return;
+      case 2:
+        this.emit({
+          type: 'tool.completed', agent,
+          payload: { tool: 'read', invocationId: `${agent.id}:tool:${cycle}:read` },
+        });
+        return;
+      case 3:
+        this.emit({
+          type: 'agent.status', agent,
+          payload: { status: 'awaiting_tool', statusProvenance: REPORTED, activity: 'Waiting on a local command' },
+        });
+        return;
+      case 4:
+        this.emit({
+          type: 'tool.started', agent,
+          payload: { tool: 'bash', invocationId: `${agent.id}:tool:${cycle}:bash` },
+        });
+        return;
+      default:
+        this.emit({
+          type: 'tool.completed', agent,
+          payload: { tool: 'bash', invocationId: `${agent.id}:tool:${cycle}:bash` },
+        });
+        return;
+    }
+  }
+
+  private emitGitChanged(task: FounderTask, worker: AgentState): void {
+    task.changedFiles += this.rng.int(1, 3);
+    task.insertions += this.rng.int(6, 70);
+    task.deletions += this.rng.int(0, 28);
+    this.emit({
+      type: 'git.changed', agent: worker, taskId: task.id, worktreeId: task.worktreeId, quality: 'derived',
+      payload: {
+        branch: task.branch, dirty: true, changedFiles: task.changedFiles,
+        insertions: task.insertions, deletions: task.deletions, attribution: GIT_ATTRIBUTION,
+      },
+    });
+  }
+
+  private addUsage(agent: AgentState, input: number, output: number, cacheRead: number): void {
+    agent.usage.input += input;
+    agent.usage.output += output;
+    agent.usage.cacheRead += cacheRead;
+    agent.contextUsed = Math.min(agent.contextUsed + this.rng.int(500, 1_800), agent.contextMax ?? 240_000);
+  }
+
+  private usagePayload(agent: AgentState): UsagePayload {
+    const usage = agent.usage;
+    return {
+      usageMode: 'cumulative',
+      inputTokens: usage.input,
+      outputTokens: usage.output,
+      cacheReadTokens: usage.cacheRead,
+      cacheWriteTokens: usage.cacheWrite,
+      reasoningTokens: usage.reasoning,
+      usageKey: `${agent.id}:usage:session`,
+      counterEpoch: 'demo-epoch-1',
+      attribution: 'self',
+      ...(agent.spec.model ? { model: agent.spec.model } : {}),
+      ...(agent.spec.provider ? { provider: agent.spec.provider } : {}),
+      billing: this.billingFor(agent.spec.tool),
+    };
+  }
+
+  private billingFor(tool: DemoToolId): 'api' | 'subscription' | 'unknown' {
+    if (tool === 'opencode') return 'api';
+    if (tool === 'custom') return 'unknown';
+    return 'subscription';
+  }
+
+  private emitUsage(agent: AgentState): void {
+    if (this.scenario === 'unsupported') return;
+    this.emit({
+      type: 'metric.usage', agent, provenance: { quality: 'exact', method: 'reported', note: PRICING_NOTE },
+      payload: this.usagePayload(agent),
+    });
+  }
+
+  private emitContext(agent: AgentState): void {
+    if (this.scenario === 'solo' || this.scenario === 'unsupported') return;
+    if (agent.contextUsed <= 0) return;
+    this.emit({
+      type: 'metric.context', agent,
+      payload: { usedTokens: agent.contextUsed, maxTokens: agent.contextMax },
+    });
+  }
+
+  private rememberMessage(agent: AgentState, kind: 'prompt' | 'response', text: string): void {
+    if (!this.captureContent()) return;
+    agent.messageCount += 1;
+    agent.messages.push({
+      id: `${agent.id}:message:${agent.messageCount}`,
+      kind,
+      observedAt: this.isoNow(),
+      text,
+      state: 'complete',
+      ...(agent.spec.model ? { model: agent.spec.model } : {}),
+    });
+    if (agent.messages.length > MESSAGE_BUFFER_LIMIT) {
+      agent.messages.splice(0, agent.messages.length - MESSAGE_BUFFER_LIMIT);
+    }
   }
 }
+
+export { ManualClock, systemClock };
+export type { MockClock, MockTimer };
