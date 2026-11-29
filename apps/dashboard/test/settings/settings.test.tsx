@@ -134,7 +134,7 @@ describe('pairing is host-only', () => {
 
     const lan = renderToStaticMarkup(
       <WifiCard
-        settings={{ ...settingsFixture, lanEnabled: true, lanInterfaces: [{ name: 'Wi-Fi', address: '192.168.1.42' }] }}
+        settings={{ ...settingsFixture, lanEnabled: true, lanInterfaces: [{ name: 'Wi-Fi', address: '192.168.1.42', family: 'IPv4' }] }}
         hostname="127.0.0.1"
         onSaved={noop}
       />,
@@ -149,7 +149,7 @@ describe('pairing is host-only', () => {
         settings={{
           ...settingsFixture,
           lanInterface: '192.168.1.25',
-          lanInterfaces: [{ name: 'Wi-Fi', address: '192.168.1.42' }],
+          lanInterfaces: [{ name: 'Wi-Fi', address: '192.168.1.42', family: 'IPv4' }],
         }}
         hostname="127.0.0.1"
         onSaved={noop}
@@ -159,6 +159,42 @@ describe('pairing is host-only', () => {
     expect(html).toContain('<option value="192.168.1.42">Wi-Fi (192.168.1.42)</option>');
     expect(html).toContain('192.168.1.25 (unavailable)');
     expect(html).not.toMatch(/<select[^>]*disabled/);
+  });
+
+  it('labels virtual interfaces and shows the Automatic address when available', () => {
+    const lanInterfaces = [
+      { name: 'Wi-Fi', address: '192.168.1.42', family: 'IPv4' },
+      { name: 'WireGuard', address: '10.0.0.2', family: 'IPv4', virtual: true },
+    ] as const;
+    const render = (lanResolvable: boolean, automaticLanAddress: string | null) => renderToStaticMarkup(
+      <WifiCard
+        settings={{ ...settingsFixture, lanEnabled: true, lanInterfaces, lanResolvable, automaticLanAddress }}
+        hostname="127.0.0.1"
+        onSaved={noop}
+      />,
+    );
+
+    const available = render(true, '192.168.1.42');
+    expect(available).toContain('Automatic (192.168.1.42)');
+    expect(available).toContain('WireGuard (10.0.0.2) — virtual — manual only');
+    const unavailable = render(false, null);
+    expect(unavailable).toContain('Automatic (primary interface)');
+    expect(unavailable).toContain('LAN interface unavailable');
+  });
+
+  it('uses the interface family when an older payload omits LAN resolvability', () => {
+    const html = renderToStaticMarkup(
+      <WifiCard
+        settings={{
+          ...settingsFixture,
+          lanEnabled: true,
+          lanInterfaces: [{ name: 'Wi-Fi', address: 'fd12::1', family: 'IPv6' }],
+        }}
+        hostname="127.0.0.1"
+        onSaved={noop}
+      />,
+    );
+    expect(html).toContain('LAN interface unavailable');
   });
 });
 

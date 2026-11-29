@@ -4,7 +4,6 @@ import { requireAuth } from '../../auth/AuthService.js';
 import type { AuthService } from '../../auth/AuthService.js';
 import type { SettingsPatch, SettingsService } from '../../settings/SettingsService.js';
 import { LanUnavailableError } from '../../settings/SettingsService.js';
-import { listLanInterfaces } from '../../settings/LanInterfaces.js';
 import { SettingsValidationError } from '../../settings/schema.js';
 
 export interface SettingsRouteOptions {
@@ -26,10 +25,15 @@ export function registerSettingsRoutes(
   // The snapshot provider stays in the signature for W1 composition; the
   // persisted settings document is the source of truth for the panels list.
   void snapshot;
-  function response(current: DashboardSettings): SettingsResponse {
+  async function response(current: DashboardSettings): Promise<SettingsResponse> {
+    const { interfaces, automaticLanAddress } = await settings.discoverLan();
     return {
       ...current,
-      lanInterfaces: listLanInterfaces().map(({ name, address, virtual }) => ({ name, address, virtual })),
+      lanInterfaces: interfaces.map(({ name, address, family, virtual }) => ({ name, address, family, virtual })),
+      automaticLanAddress: current.lanInterface === null ? automaticLanAddress : null,
+      lanResolvable: current.lanInterface === null
+        ? automaticLanAddress !== null
+        : interfaces.some(({ address }) => address === current.lanInterface),
       restartRequired: current.lanEnabled !== startupNetworkSettings.lanEnabled ||
         current.lanInterface !== startupNetworkSettings.lanInterface || current.port !== startupNetworkSettings.port,
     };
@@ -59,7 +63,7 @@ export function registerSettingsRoutes(
       const body = request.body;
       if (body === undefined) throw new SettingsValidationError('body', 'Settings body must be a JSON object');
       const updated = await settings.update(body as SettingsPatch);
-      return reply.send(response(updated));
+      return reply.send(await response(updated));
     } catch (error) {
       return reject(reply, error);
     }

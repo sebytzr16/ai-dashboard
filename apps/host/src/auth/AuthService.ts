@@ -171,7 +171,7 @@ export class AuthService {
     }
     const lanAddress = this.options.lanAddress?.();
     if (!lanAddress || !isLanAddress(lanAddress)) {
-      throw new AuthError('lan_unavailable', 409, 'Enable LAN access on a network interface and restart the host before pairing');
+      throw new AuthError('lan_unavailable', 409, 'Check that LAN access is enabled and restart the host with an available LAN interface before pairing');
     }
     const now = this.now();
     this.purgeExpiredInvitations(now);

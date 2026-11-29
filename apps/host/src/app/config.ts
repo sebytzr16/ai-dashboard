@@ -40,10 +40,9 @@ export function resolveMode(value: string | undefined = process.env.AIDASH_MODE)
 export const DEFAULT_BIND_ADDRESS = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
 
-export function resolveLanAddress(settings: DashboardSettings, override?: string | null): string | null {
-  const address = override === undefined
-    ? (settings.lanEnabled ? settings.lanInterface ?? primaryLanAddress() : null)
-    : override;
+export async function resolveLanAddress(settings: DashboardSettings, override?: string | null): Promise<string | null> {
+  if (override === undefined && !settings.lanEnabled) return null;
+  const address = override === undefined ? settings.lanInterface ?? await primaryLanAddress() : override;
   if (address !== null && !isLanAddress(address)) {
     throw new Error('The LAN listener requires a private interface address');
   }

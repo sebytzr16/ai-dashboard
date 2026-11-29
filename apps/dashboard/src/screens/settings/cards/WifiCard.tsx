@@ -127,9 +127,10 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
   const saving = savingKey !== null;
   const selectedInterface = settings.lanInterface;
   const interfaceAvailable = settings.lanInterfaces.some(({ address }) => address === selectedInterface);
-  const lanUnavailable = settings.lanEnabled && (selectedInterface === null
-    ? settings.lanInterfaces.length === 0
-    : !interfaceAvailable);
+  const lanResolvable = settings.lanResolvable ?? (selectedInterface === null
+    ? settings.lanInterfaces.some(({ family, virtual }) => !virtual && family === 'IPv4')
+    : interfaceAvailable);
+  const lanUnavailable = settings.lanEnabled && !lanResolvable;
 
   return (
     <Panel
@@ -169,12 +170,14 @@ export function WifiCard({ settings, hostname, onSaved }: WifiCardProps) {
             disabled={!host || saving}
             onChange={(event) => { void save('lanInterface', { lanInterface: event.target.value || null }); }}
           >
-            <option value="">Automatic (primary interface)</option>
+            <option value="">Automatic ({settings.automaticLanAddress ?? 'primary interface'})</option>
             {selectedInterface && !interfaceAvailable
               ? <option value={selectedInterface}>{selectedInterface} (unavailable)</option>
               : null}
-            {settings.lanInterfaces.map(({ name, address }) => (
-              <option key={`${name}:${address}`} value={address}>{name} ({address})</option>
+            {settings.lanInterfaces.map(({ name, address, virtual }) => (
+              <option key={`${name}:${address}`} value={address}>
+                {name} ({address}){virtual ? ' — virtual — manual only' : ''}
+              </option>
             ))}
           </select>
         </FieldRow>

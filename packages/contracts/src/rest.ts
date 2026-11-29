@@ -9,6 +9,7 @@ export interface ApiError { code: string; message: string }
 export interface HealthResponse { status: 'ok' | 'degraded'; version: string; schemaVersion: typeof SCHEMA_VERSION }
 export interface CapabilitiesResponse {
   mode: 'demo' | 'live';
+  /** Whether this host startup configured a LAN listener. */
   lan: boolean;
   secureChat: boolean;
   resourceSampling: boolean;
@@ -99,7 +100,11 @@ export interface DashboardSettings {
   suppressedAlertRules: readonly Id[];
 }
 export type SettingsResponse = DashboardSettings & {
-  lanInterfaces: readonly { name: string; address: string; virtual?: boolean }[];
+  lanInterfaces: readonly { name: string; address: string; family: 'IPv4' | 'IPv6'; virtual?: boolean }[];
+  /** Whether the saved interface choice currently resolves to an address, even with LAN disabled. */
+  lanResolvable?: boolean;
+  /** Address resolved when Automatic is selected and available. */
+  automaticLanAddress?: string | null;
   /** Saved listener settings differ from the settings loaded at host startup. */
   restartRequired?: boolean;
 };

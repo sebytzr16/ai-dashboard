@@ -54,7 +54,10 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   const startupSettings = settingsService.read();
   let currentSettings: DashboardSettings = startupSettings;
   const port = config.port ?? currentSettings.port ?? DEFAULT_PORT;
-  const lanAddress = resolveLanAddress(currentSettings, config.bindAddress);
+  const lanAddress = await resolveLanAddress(currentSettings, config.bindAddress);
+  if (startupSettings.lanEnabled && lanAddress === null) {
+    console.warn('LAN access is enabled, but no LAN listener address resolved at startup. Restart the host with an available LAN interface.');
+  }
   const listeners = createHostListeners(app, lanAddress);
   let hub: RealtimeHub | null = null;
   const auth = new AuthService(config.allowedOrigins ?? (config.dev

@@ -23,6 +23,7 @@ const sockets = new Set<WebSocket>();
 
 vi.mock('../src/settings/LanInterfaces.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/settings/LanInterfaces.js')>(),
+  primaryLanAddress: vi.fn(async (): Promise<string | null> => LAN_ADDRESS),
   listLanInterfaces: () => [
     { name: 'Test LAN', address: LAN_ADDRESS, family: 'IPv4', netmask: '255.255.255.0', cidr: null, mac: '', virtual: false },
     { name: 'Test LAN', address: LAN_ULA, family: 'IPv6', netmask: 'ffff:ffff:ffff:ffff::', cidr: null, mac: '', virtual: false },
@@ -348,7 +349,34 @@ it('closes an active stream and a stalled HTTP connection during host shutdown',
   }
 });
 
-const localLan = primaryLanAddress();
+it('reports LAN unavailable when a saved Automatic selection cannot be resolved at startup', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aidash-lan-unavailable-'));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  let host: Awaited<ReturnType<typeof buildApp>> | undefined;
+  try {
+    await new SettingsService({ dataDir: directory }).update({ lanEnabled: true });
+    vi.mocked(primaryLanAddress).mockResolvedValue(null);
+    host = await buildApp({ mode: 'demo', dataDir: directory });
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('no LAN listener address resolved at startup'));
+    expect((await host.inject('/api/v1/health')).json()).not.toHaveProperty('lanAvailable');
+    expect((await host.inject('/api/v1/capabilities')).json()).toMatchObject({ lan: false });
+    expect((await host.inject('/api/v1/settings')).json()).toMatchObject({
+      lanEnabled: true, lanResolvable: false, automaticLanAddress: null, restartRequired: false,
+    });
+    const pairing = await host.inject({ method: 'POST', url: '/api/v1/pair/begin', payload: {} });
+    expect(pairing.statusCode).toBe(409);
+    expect(pairing.json()).toMatchObject({
+      code: 'lan_unavailable', message: expect.stringContaining('restart the host with an available LAN interface'),
+    });
+  } finally {
+    warn.mockRestore();
+    vi.mocked(primaryLanAddress).mockResolvedValue(LAN_ADDRESS);
+    await host?.close();
+    removeDataDir(directory);
+  }
+});
+
 it.each([false, true])('gates Vite origins on dev=%s and refuses pairing without LAN', async (dev) => {
   const directory = mkdtempSync(join(tmpdir(), 'aidash-dev-origins-'));
   const host = await buildApp({ mode: 'demo', dataDir: directory, dev, bindAddress: null });
@@ -381,6 +409,7 @@ it.each([LAN_ADDRESS, LAN_ULA])('validates the configured LAN Host header for %s
     const request = { url: '/api/v1/health', remoteAddress };
     const allowed = await host.inject({ ...request, headers: { host: `${formatUrlHost(lanAddress)}:4317` } });
     expect(allowed.statusCode).toBe(200);
+    expect(Object.keys(allowed.json()).sort()).toEqual(['schemaVersion', 'status', 'version']);
     for (const rejectedHost of ['127.0.0.1:4317', `${formatUrlHost(remoteAddress)}:4317`]) {
       const rejected = await host.inject({ ...request, headers: { host: rejectedHost } });
       expect(rejected.statusCode).toBe(403);
@@ -391,8 +420,15 @@ it.each([LAN_ADDRESS, LAN_ULA])('validates the configured LAN Host header for %s
   }
 });
 
-it.skipIf(localLan === null)('serves the pairing URL on the bound LAN interface', async () => {
-  if (localLan === null) return;
+it('serves the pairing URL on the bound LAN interface', async (context) => {
+  const { listLanInterfaces } = await vi.importActual<typeof import('../src/settings/LanInterfaces.js')>(
+    '../src/settings/LanInterfaces.js',
+  );
+  const localLan = listLanInterfaces().find(({ family, virtual }) => family === 'IPv4' && !virtual)?.address;
+  if (!localLan) {
+    context.skip();
+    return;
+  }
   const directory = mkdtempSync(join(tmpdir(), 'aidash-listen-'));
   const host = await buildApp({ mode: 'demo', dataDir: directory, port: 0, bindAddress: localLan });
   let shutdown: Promise<void> | undefined;

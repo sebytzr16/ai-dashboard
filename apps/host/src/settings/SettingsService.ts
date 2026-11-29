@@ -3,7 +3,8 @@ import {
   SettingsValidationError, defaultSettings, sanitizePersistedSettings, validateSettingsPatch,
 } from './schema.js';
 import type { HostSettings } from './schema.js';
-import { listLanInterfaces } from './LanInterfaces.js';
+import { listLanInterfaces, primaryLanAddress } from './LanInterfaces.js';
+import type { LanInterface } from './LanInterfaces.js';
 import { readJsonIfExists, resolveDataDir, writeJsonAtomic } from './storage.js';
 
 export { listLanInterfaces, primaryLanAddress } from './LanInterfaces.js';
@@ -31,6 +32,13 @@ export interface SettingsServiceOptions {
   dataDir?: string;
 }
 
+interface LanDiscovery {
+  interfaces: readonly LanInterface[];
+  automaticLanAddress: string | null;
+}
+
+const LAN_DISCOVERY_TTL_MS = 30_000;
+
 /**
  * Validates and applies configuration changes transactionally. Updates are
  * serialized, written atomically to <dataDir>/settings.json and only then
@@ -42,6 +50,7 @@ export class SettingsService {
   private current: HostSettings;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<SettingsChangeListener>();
+  private lanDiscovery: { expiresAt: number; value: Promise<LanDiscovery> } | undefined;
 
   constructor(options: SettingsServiceOptions = {}) {
     const dataDir = resolveDataDir(options.dataDir);
@@ -51,6 +60,21 @@ export class SettingsService {
 
   read(): HostSettings {
     return structuredClone(this.current);
+  }
+
+  discoverLan(): Promise<LanDiscovery> {
+    if (this.lanDiscovery && Date.now() < this.lanDiscovery.expiresAt) return this.lanDiscovery.value;
+    const interfaces = listLanInterfaces();
+    const value = primaryLanAddress(interfaces).then((automaticLanAddress) => ({ interfaces, automaticLanAddress }));
+    // Share the in-flight lookup. The TTL starts when discovery finishes.
+    const entry = { expiresAt: Infinity, value };
+    this.lanDiscovery = entry;
+    void value.then(() => {
+      entry.expiresAt = Date.now() + LAN_DISCOVERY_TTL_MS;
+    }, () => {
+      if (this.lanDiscovery === entry) this.lanDiscovery = undefined;
+    });
+    return value;
   }
 
   /** Subscribe to committed changes; returns an unsubscribe function. */
@@ -73,15 +97,20 @@ export class SettingsService {
   private async apply(patch: Partial<HostSettings>): Promise<HostSettings> {
     const previous = this.current;
     const next = Object.assign(structuredClone(previous), patch);
-    if (next.lanEnabled && (patch.lanEnabled !== undefined || patch.lanInterface !== undefined) &&
-        !listLanInterfaces().some(({ address }) => next.lanInterface === null || address === next.lanInterface)) {
-      throw new LanUnavailableError();
+    if (next.lanEnabled && (patch.lanEnabled !== undefined || patch.lanInterface !== undefined)) {
+      const { interfaces, automaticLanAddress } = await this.discoverLan();
+      const available = next.lanInterface === null
+        ? automaticLanAddress !== null
+        : interfaces.some(({ address }) => address === next.lanInterface);
+      if (!available) throw new LanUnavailableError();
     }
     // The legacy contract fields mirror the canonical values.
     if (patch.notifications !== undefined && patch.alertSound === undefined) next.alertSound = next.notifications.sound;
     if (patch.alertSound !== undefined) next.notifications = { ...next.notifications, sound: patch.alertSound };
     await writeJsonAtomic(this.filePath, next);
     this.current = next;
+    if (next.lanEnabled !== previous.lanEnabled || next.lanInterface !== previous.lanInterface ||
+        next.port !== previous.port) this.lanDiscovery = undefined;
     const changedKeys = Object.keys(patch);
     const change: SettingsChange = { previous: structuredClone(previous), current: structuredClone(next), changedKeys };
     for (const listener of this.listeners) {
