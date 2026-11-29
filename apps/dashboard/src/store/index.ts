@@ -41,7 +41,8 @@ export interface DashboardStore {
 export const EMPTY_CURSOR: StreamCursor = { workSessionId: null, lastHostSequence: null };
 const MAX_EVENTS = 256;
 const MAX_SAMPLES = 600;
-const MAX_SERIES_POINTS = 600;
+/* Two minutes at the host's fastest 0.5 s tick stays well under this cap. */
+const MAX_SERIES_POINTS = 240;
 
 function mergeEvents(previous: readonly NormalizedEvent[], next: readonly NormalizedEvent[]): readonly NormalizedEvent[] {
   if (!next.length) return previous;

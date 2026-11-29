@@ -4,7 +4,7 @@ import type {
 } from '@aidash/contracts';
 import { useDashboard } from '../src/store';
 import { maskAgentName, maskPath, maskProjectName, maskWorktreeLabel, PRIVACY_PLACEHOLDER } from '../src/store/privacy';
-import { pointsFromSamples } from '../src/store/metrics';
+import { pointsFromSamples, appendPoints, CHART_WINDOW_MS } from '../src/store/metrics';
 import {
   connectionPill, resolvePanels, selectGroupAggregate, selectWorkSessionCost, selectWorkSessionCostSample,
 } from '../src/store/selectors';
@@ -239,6 +239,22 @@ describe('dashboard state', () => {
     expect(state.cursor).toEqual({ workSessionId: null, lastHostSequence: null });
     // The privacy preference is a device setting, not session data.
     expect(state.privacyMode).toBe(true);
+  });
+
+  it('drops points older than the 1 minute chart window when appending', () => {
+    expect(CHART_WINDOW_MS).toBe(60 * 1000);
+    const first = appendPoints(undefined, [
+      sample('tokensPerSecond', 3, 0), // 10:00:00, outside the window of 10:01:15
+      sample('tokensPerSecond', 5, 45),
+      sample('tokensPerSecond', 8, 75),
+    ], 240);
+    expect(first.map((point) => point.v)).toEqual([5, 8]);
+
+    // Points already in the store age out too, not just the incoming batch.
+    const kept = appendPoints(first, [sample('tokensPerSecond', 9, 100)], 240);
+    expect(kept.map((point) => point.v)).toEqual([5, 8, 9]);
+    const aged = appendPoints(kept, [sample('tokensPerSecond', 10, 150)], 240);
+    expect(aged.map((point) => point.v)).toEqual([9, 10]);
   });
 
   it('skips unavailable metric values so charts show a gap, not a zero', () => {

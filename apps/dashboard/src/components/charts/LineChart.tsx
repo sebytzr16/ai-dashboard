@@ -57,7 +57,7 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit, fi
     const options = {
       width,
       height: heightFor(),
-      padding: [8, 8, 0, 0] as [number, number, number, number],
+      padding: [8, 18, 0, 0] as [number, number, number, number],
       legend: { show: false },
       cursor: { show: false },
       scales: { x: { time: true } },

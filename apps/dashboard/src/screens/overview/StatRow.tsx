@@ -109,7 +109,7 @@ export function StatRow({ compact = false }: StatRowProps = {}) {
           </>
         )}
         spark={tokenSeries.length > 1
-          ? <Sparkline values={tokenValues} label="Total tokens trend" width={compact ? 56 : 120} height={compact ? 28 : 26} />
+          ? <Sparkline values={tokenValues} label="Total tokens trend" height={compact ? 38 : 26} />
           : null}
       />
       <StatTile
@@ -131,7 +131,7 @@ export function StatRow({ compact = false }: StatRowProps = {}) {
           />
         )}
         spark={rateSeries.length > 1
-          ? <Sparkline values={rateValues} label="Throughput trend" tone="cyan" width={compact ? 56 : 120} height={compact ? 28 : 26} />
+          ? <Sparkline values={rateValues} label="Throughput trend" tone="cyan" height={compact ? 38 : 26} />
           : null}
       />
       <StatTile

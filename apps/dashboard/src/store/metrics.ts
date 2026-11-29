@@ -26,6 +26,9 @@ export const METRIC_NAMES = {
 
 export type MetricName = (typeof METRIC_NAMES)[keyof typeof METRIC_NAMES] | (string & {});
 
+/** Every chart plots only the newest minute of samples. */
+export const CHART_WINDOW_MS = 60 * 1000;
+
 export function scopeKey(scope: MetricScope): string {
   return `${scope.kind}:${scope.id}`;
 }
@@ -44,9 +47,18 @@ function sampleTime(sample: MetricSample): number {
   return Number.isFinite(parsed) ? parsed : Date.parse(sample.periodStart);
 }
 
+/**
+ * Sort oldest-first, drop points older than CHART_WINDOW_MS relative to the newest
+ * point (never relative to the wall clock, so a paused session keeps its chart) and
+ * cap the count.
+ */
 function sortAndTrim(points: MetricPoint[], limit: number): MetricPoint[] {
   points.sort((a, b) => a.t - b.t);
-  return points.length > limit ? points.slice(-limit) : points;
+  const newest = points[points.length - 1];
+  const inWindow = newest === undefined
+    ? points
+    : points.filter((point) => point.t >= newest.t - CHART_WINDOW_MS);
+  return inWindow.length > limit ? inWindow.slice(-limit) : inWindow;
 }
 
 /** Samples with unavailable values are skipped so charts show a real gap, never a zero. */

@@ -1,6 +1,7 @@
 import { ArrowUpRight, Activity } from 'lucide-react';
 import { memo } from 'react';
 import { useDashboard } from '../../store';
+import { CHART_WINDOW_MS } from '../../store/metrics';
 import { maskAgentName } from '../../store/privacy';
 import {
   contextFromRollup, findRollup, selectAgent, selectAgentSeries,
@@ -50,7 +51,7 @@ export const AgentPanel = memo(function AgentPanel({ agentId }: { agentId: strin
   const context = contextFromRollup(rollup);
   const latestTime = series.length ? (series[series.length - 1]?.t ?? 0) : 0;
   const recent = latestTime > 0
-    ? series.filter((point) => point.t >= latestTime - 10 * 60 * 1000)
+    ? series.filter((point) => point.t >= latestTime - CHART_WINDOW_MS)
     : series;
   const currentRate = lastValue(recent.map((point) => point.v));
   const firstRate = recent.find((point) => point.v !== null)?.v ?? null;
@@ -97,7 +98,7 @@ export const AgentPanel = memo(function AgentPanel({ agentId }: { agentId: strin
 
       <div className="agent-metrics">
         <div className="metric-block">
-          <span className="metric-label">Tokens/s · last 10 min</span>
+          <span className="metric-label">Tokens/s · last 1 min</span>
           <span className="metric-value">
             <MeasuredValue
               value={currentRate}
@@ -112,16 +113,6 @@ export const AgentPanel = memo(function AgentPanel({ agentId }: { agentId: strin
             ) : null}
             <QualityBadge quality={rateQuality} />
           </span>
-          <div className="agent-chart">
-            <LineChart
-              points={recent}
-              label={`${name} tokens per second, last 10 minutes`}
-              height={60}
-              tone="iris"
-              unit="t/s"
-              fill
-            />
-          </div>
         </div>
 
         <div className="metric-block">
@@ -142,6 +133,17 @@ export const AgentPanel = memo(function AgentPanel({ agentId }: { agentId: strin
             />
           </div>
         </div>
+      </div>
+
+      <div className="agent-chart">
+        <LineChart
+          points={recent}
+          label={`${name} tokens per second, last 1 minutes`}
+          height={60}
+          tone="iris"
+          unit="t/s"
+          fill
+        />
       </div>
     </Panel>
   );

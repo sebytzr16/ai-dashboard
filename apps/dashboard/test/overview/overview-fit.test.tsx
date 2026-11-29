@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { AgentGroup, AgentInstance, DashboardSnapshot, Measured, MetricRollup, Quality } from '@aidash/contracts';
 import { GroupPanel } from '../../src/screens/overview/GroupPanel';
+import { AgentPanel } from '../../src/screens/overview/AgentPanel';
 import { StatRow } from '../../src/screens/overview/StatRow';
 import { Overview } from '../../src/screens/overview';
 import {
@@ -21,6 +22,7 @@ vi.mock('../../src/store', () => ({
 }));
 
 const overviewCss = readFileSync(new URL('../../src/screens/overview/overview.css', import.meta.url), 'utf8');
+const sharedOverviewCss = readFileSync(new URL('../../src/styles/overview.css', import.meta.url), 'utf8');
 
 /** Whole `@media (min-width: Npx)` block, braces included, or '' if absent. */
 function mediaBlock(minWidth: number): string {
@@ -146,12 +148,14 @@ describe('fit-to-viewport root', () => {
     expect(overviewCss).toMatch(/\.page\.overview-fit \.agent-panel,\s*\.page\.overview-fit \.group-panel \{[\s\S]*?container-type: size/);
   });
 
-  it('grows the panel body and the agent chart into the cell so there is no dead space', () => {
+  it('grows the panel body and the full-width agent chart into the cell so there is no dead space', () => {
     // Without a growing body the chart stopped at its 60 px minimum and left the
     // bottom of tall single-agent cells empty.
     expect(overviewCss).toMatch(/\.page\.overview-fit \.panel-body \{[^}]*flex: 1 1 auto/);
-    expect(overviewCss).toMatch(/\.page\.overview-fit \.agent-panel \.agent-chart \{[^}]*flex: 1 1 60px/);
+    expect(overviewCss).toMatch(/\.page\.overview-fit \.agent-panel \.agent-chart \{[^}]*flex: 1 1 auto/);
     expect(overviewCss).toMatch(/\.page\.overview-fit \.agent-panel \.agent-chart \{[^}]*min-height: 60px/);
+    // The header row keeps its content size; only the chart takes the leftover height.
+    expect(overviewCss).toMatch(/\.page\.overview-fit \.agent-panel \.agent-metrics \{[^}]*flex: 0 0 auto/);
   });
 
   it('spans filled panels when fewer than four are configured', () => {
@@ -217,7 +221,7 @@ describe('compact KPI tiles', () => {
     expect(renderToStaticMarkup(<StatRow />)).not.toContain('data-compact');
   });
 
-  it('renders the compact sparkline at a fixed 56x28 box instead of a squashed strip', () => {
+  it('lets the compact sparkline fill the free right part of the tile', () => {
     const base = Date.UTC(2026, 10, 28, 10, 0, 0);
     holder.state = storeState({
       series: {
@@ -226,9 +230,45 @@ describe('compact KPI tiles', () => {
       },
     });
     const html = renderToStaticMarkup(<StatRow compact />);
-    expect((html.match(/width="56"/g) ?? [])).toHaveLength(2);
-    expect((html.match(/height="28"/g) ?? [])).toHaveLength(2);
-    expect(overviewCss).toMatch(/\.stat-spark svg,[^}]*width: 56px;\s*height: 28px;/);
+    // The old fixed 56x28 box squeezed the trend into an unreadable strip.
+    expect((html.match(/height="38"/g) ?? [])).toHaveLength(2);
+    expect(html).not.toContain('width="56"');
+    expect(overviewCss).toMatch(/\.stat-tile\[data-compact="true"\] \.stat-spark \{[^}]*width: 100%/);
+    expect(overviewCss).toMatch(/\.stat-spark svg,[^}]*width: 100%;\s*height: 38px;/);
+  });
+});
+
+describe('agent panel card layout', () => {
+  it('renders a compact metric header and puts the chart underneath at full width', () => {
+    const base = Date.UTC(2026, 10, 28, 10, 0, 0);
+    holder.state = storeState({
+      snapshot: snapshot({ agents: [agent('a1', 'active')] }),
+      series: {
+        'tokensPerSecond|agent:a1': [{ t: base + 1000, v: 4 }, { t: base + 2000, v: 9 }],
+      },
+    });
+    const html = renderToStaticMarkup(<AgentPanel agentId="a1" />);
+    const metrics = html.indexOf('class="agent-metrics"');
+    const chart = html.indexOf('class="agent-chart"');
+    expect(metrics).toBeGreaterThan(-1);
+    expect(chart).toBeGreaterThan(metrics);
+    // The chart is a sibling of the metric header, not nested inside its first block.
+    expect(html).toMatch(/<\/div><\/div><div class="agent-chart">/);
+    expect(html).toContain('Tokens/s · last 1 min');
+    expect(html).toContain('tokens per second, last 1 minutes');
+  });
+});
+
+describe('group panel full-width table', () => {
+  it('uses the whole card width instead of a side summary column', () => {
+    expect(sharedOverviewCss).toMatch(/\.group-table \{[^}]*width: 100%/);
+    expect(sharedOverviewCss).not.toMatch(/\.group-body \{ grid-template-columns/);
+    expect(overviewCss).toMatch(/\.page\.overview-fit \.group-panel \.group-table \{[^}]*overflow: hidden/);
+  });
+
+  it('distributes the member columns so worktree names are not squeezed', () => {
+    expect(sharedOverviewCss).toMatch(/grid-template-columns:[\s\S]*?minmax\(0, 1\.25fr\)[\s\S]*?minmax\(0, 1\.1fr\)/);
+    expect(sharedOverviewCss).toMatch(/\.group-col-trend \.sparkline \{[^}]*width: 100%/);
   });
 });
 

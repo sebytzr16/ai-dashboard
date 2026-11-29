@@ -313,14 +313,14 @@ export function Workflow() {
 
                     <div className="wf-agent-chart">
                       <div className="agent-chart-head">
-                        <span>Tokens/s · last 10 min</span>
+                        <span>Tokens/s · last 1 min</span>
                         <span>
                           Avg: <MeasuredValue value={rateDelta.average} format={formatCompact} unit="t/s" unavailableReason="No throughput samples in this window" />
                         </span>
                       </div>
                       <AgentTrend
                         points={recentRate}
-                        label={`${selectedName ?? 'Agent'} tokens per second, last 10 minutes`}
+                        label={`${selectedName ?? 'Agent'} tokens per second, last 1 minutes`}
                       />
                     </div>
                   </div>

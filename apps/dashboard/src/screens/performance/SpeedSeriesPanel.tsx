@@ -31,7 +31,7 @@ export function SpeedSeriesPanel({ series, foldedCount }: SpeedSeriesPanelProps)
             <RateLegend label={entry.label} latest={entry.latest} />
             <LineChart
               points={entry.points}
-              label={`${entry.label} tokens per second, last 10 minutes`}
+              label={`${entry.label} tokens per second, last 1 minutes`}
               height={110}
               tone={entry.tone}
               unit="t/s"

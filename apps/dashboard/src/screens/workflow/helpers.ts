@@ -1,6 +1,7 @@
 import type {
   AgentInstance, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Quality, Task, Worktree,
 } from '@aidash/contracts';
+import { CHART_WINDOW_MS } from '../../store/metrics';
 import type { MetricPoint } from '../../store/metrics';
 import { isBusyStatus } from '../../store/selectors';
 import { PRIVACY_PLACEHOLDER, maskAgentName, maskPath, maskWorktreeLabel } from '../../store/privacy';
@@ -333,7 +334,7 @@ export function currentTaskFor(
   })[0];
 }
 
-export const WORKFLOW_WINDOW_MS = 10 * 60 * 1000;
+export const WORKFLOW_WINDOW_MS = CHART_WINDOW_MS;
 
 export function lastTenMinutes(points: readonly MetricPoint[]): MetricPoint[] {
   const last = points[points.length - 1];

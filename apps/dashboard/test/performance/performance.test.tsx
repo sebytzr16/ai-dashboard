@@ -8,10 +8,11 @@ import type { MetricPoint } from '../../src/store/metrics';
 import { ContextOccupancyPanel, LatencyPanel, PerformanceKpiRow, QuotaPanel, ResourcesPanel } from '../../src/screens/performance/parts';
 import { BarBreakdown } from '../../src/components/charts/BarBreakdown';
 import {
-  EMPTY_FILTERS, OTHERS_SERIES_ID, RATE_LABEL, contextRows, costSampleForScope, filterAgents, historyRetentionOn,
+  EMPTY_FILTERS, OTHERS_SERIES_ID, RATE_LABEL, SPEED_WINDOW_MS, contextRows, costSampleForScope, filterAgents, historyRetentionOn,
   latestResources, performanceTotals, projectOptionLabel, projectScopedAgents, quotaRows, rateMeasurement,
   scopedSeriesRate, selectResourceEvents, speedSeries, timingValues, uniqueSorted,
 } from '../../src/screens/performance/helpers';
+import { CHART_WINDOW_MS } from '../../src/store/metrics';
 
 const WORK_SESSION = {
   id: 'ws1',
@@ -215,6 +216,11 @@ describe('performance filters', () => {
 });
 
 describe('speed series', () => {
+  it('plots the same 1 minute window as every other chart', () => {
+    expect(SPEED_WINDOW_MS).toBe(CHART_WINDOW_MS);
+    expect(SPEED_WINDOW_MS).toBe(60 * 1000);
+  });
+
   it('caps the chart at six series and folds the rest into Others', () => {
     const many = Array.from({ length: 8 }, (_, index) => agent(`a${index}`, { provider: 'p' }));
     const manySeries: Record<string, MetricPoint[]> = {};

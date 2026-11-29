@@ -2,7 +2,7 @@ import type {
   AgentInstance, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Project, Quality, Timestamp,
 } from '@aidash/contracts';
 import type { MetricPoint } from '../../store/metrics';
-import { METRIC_NAMES, seriesKey } from '../../store/metrics';
+import { CHART_WINDOW_MS, METRIC_NAMES, seriesKey } from '../../store/metrics';
 import type { ContextUsage } from '../../store/selectors';
 import { contextFromRollup, projectDisplayName } from '../../store/selectors';
 import type { ChartTone } from '../../components/charts/palette';
@@ -24,7 +24,7 @@ export const MAX_SPEED_SERIES = 6;
 export const SPEED_GRID_COLUMNS_LANDSCAPE = 4;
 export const SPEED_GRID_COLUMNS_PORTRAIT = 2;
 export const SPEED_GRID_ROWS = 2;
-export const SPEED_WINDOW_MS = 10 * 60 * 1000;
+export const SPEED_WINDOW_MS = CHART_WINDOW_MS;
 export const OTHERS_SERIES_ID = '__others__';
 
 const SERIES_TONES: readonly ChartTone[] = ['iris', 'cyan', 'mint', 'amber', 'coral'];

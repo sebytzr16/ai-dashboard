@@ -60,7 +60,7 @@
   }
 }
 
-/* Compact tiles: value + one subtitle line + a small spark/meter. */
+/* Compact tiles: value + one subtitle line + a readable spark on the right. */
 .page.overview-fit .stat-tile[data-compact="true"] {
   position: relative;
   gap: 1px;
@@ -69,7 +69,21 @@
   overflow: hidden;
 }
 
+/*
+ * Tiles with a spark split into a text column and a spark column: the trend fills
+ * the free right-hand slot (full width, ~38 px tall) instead of a fixed 56x28 box.
+ */
+.page.overview-fit .stat-tile[data-compact="true"]:has(.stat-spark) {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(56px, .9fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-areas: "head spark" "value spark" "meta spark";
+  column-gap: var(--space-2);
+  row-gap: 1px;
+}
+
 .page.overview-fit .stat-tile[data-compact="true"] .stat-head {
+  grid-area: head;
   padding-inline-end: 0;
   font-size: 10px;
   letter-spacing: .04em;
@@ -78,17 +92,15 @@
   text-overflow: ellipsis;
 }
 
-.page.overview-fit .stat-tile[data-compact="true"]:has(.stat-spark) .stat-head {
-  padding-inline-end: 62px;
-}
-
 .page.overview-fit .stat-tile[data-compact="true"] .stat-value {
+  grid-area: value;
   font-size: 1.3rem;
   line-height: 1.15;
   gap: var(--space-1);
 }
 
 .page.overview-fit .stat-tile[data-compact="true"] .stat-meta {
+  grid-area: meta;
   min-height: 0;
   flex-wrap: nowrap;
   font-size: 10px;
@@ -105,28 +117,28 @@
 }
 
 .page.overview-fit .stat-tile[data-compact="true"] .stat-spark {
-  position: absolute;
-  top: 6px;
-  right: 8px;
-  /* Fixed 2:1 box: the old 52x18 squeezed the trend into a flat line. */
-  width: 56px;
-  height: 28px;
+  grid-area: spark;
+  align-self: center;
+  width: 100%;
+  height: 38px;
+  min-width: 0;
   margin: 0;
   overflow: hidden;
 }
 
 .page.overview-fit .stat-tile[data-compact="true"] .stat-spark svg,
 .page.overview-fit .stat-tile[data-compact="true"] .stat-spark .context-meter {
-  width: 56px;
-  height: 28px;
+  width: 100%;
+  height: 38px;
 }
 
 .page.overview-fit .stat-tile[data-compact="true"] .stat-spark .context-meter {
   gap: 0;
+  justify-content: center;
 }
 
 .page.overview-fit .stat-tile[data-compact="true"] .stat-spark .context-meter-segments > span {
-  height: 10px;
+  height: 12px;
 }
 
 /* ---------- panel grid ---------- */
@@ -169,6 +181,23 @@
 
 .page.overview-fit > .overview-panels[data-filled="2"] > .add-panel {
   grid-column: 1 / -1;
+}
+
+/* Three panels: the first (usually the worker group) takes the full left column so
+   every member row fits, and no empty placeholder cell is left in the grid. */
+.page.overview-fit > .overview-panels[data-filled="3"] > .panel:first-child {
+  grid-row: span 2;
+}
+
+.page.overview-fit > .overview-panels[data-filled="3"] > .add-panel {
+  display: none;
+}
+
+/* A tall group cell (three-panel layout) keeps the group totals pinned to the bottom. */
+.page.overview-fit .group-panel .group-body > .group-summary {
+  margin-top: auto;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--outline-soft);
 }
 
 .page.overview-fit > .overview-panels > .add-panel {
@@ -235,25 +264,17 @@
 }
 
 .page.overview-fit .agent-panel .agent-metrics {
-  flex: 1 1 auto;
+  /* Compact header row: tokens/s headline left, TOKENS + context meter right. */
+  flex: 0 0 auto;
   min-height: 0;
   margin-top: 6px;
   gap: var(--space-2);
-  /* Keep the two metric blocks side by side even in the narrow 2x2 cells. */
   grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  align-items: start;
 }
 
 .page.overview-fit .agent-panel .metric-block {
   min-height: 0;
-}
-
-/* Narrow portrait cells stack the metrics: the throughput block (and its chart)
-   takes the leftover height, the tokens/context block keeps its content size. */
-@container panel (max-width: 460px) {
-  .page.overview-fit .agent-panel .agent-metrics {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) auto;
-  }
 }
 
 .page.overview-fit .agent-panel .metric-block:first-child {
@@ -265,11 +286,12 @@
   font-size: var(--text-lg);
 }
 
+/* Full-width chart under the header; it grows into every pixel the card has left. */
 .page.overview-fit .agent-panel .agent-chart {
   display: flex;
-  flex: 1 1 60px;
+  flex: 1 1 auto;
   min-height: 60px;
-  margin-top: 4px;
+  margin-top: 6px;
   min-width: 0;
 }
 

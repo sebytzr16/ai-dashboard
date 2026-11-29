@@ -80,16 +80,20 @@
 /* ---------- group panel ---------- */
 
 .group-head-chip { display: inline-flex; }
-.group-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); min-width: 0; }
-@container panel (min-width: 620px) {
-  .group-body { grid-template-columns: minmax(0, 1fr) minmax(9rem, .45fr); }
-  .group-summary { border-inline-start: 1px solid var(--outline-soft); padding-inline-start: var(--space-4); }
-}
+/* The members table owns the full panel width; the summary is a compact row below
+   it instead of a side column that used to squeeze the table to ~70 %. */
+.group-body { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 
-.group-table { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.group-table { display: flex; flex-direction: column; gap: 2px; min-width: 0; width: 100%; }
 .group-table-head, .group-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(0, .8fr) minmax(0, .9fr) minmax(0, .55fr) minmax(0, .6fr) minmax(2.4rem, .7fr);
+  grid-template-columns:
+    minmax(0, 1.25fr)   /* subagent */
+    minmax(0, 1.1fr)    /* worktree */
+    minmax(4.25rem, auto) /* status */
+    minmax(3.75rem, auto) /* tokens/s */
+    minmax(3.25rem, auto) /* context */
+    minmax(3rem, .8fr);   /* trend */
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
@@ -104,6 +108,8 @@
 .group-cell-name { display: flex; align-items: center; gap: 6px; color: var(--text); }
 .group-cell-tokens { text-align: end; font-variant-numeric: tabular-nums; color: var(--text); }
 .group-cell-context { text-align: end; font-variant-numeric: tabular-nums; }
+.group-col-trend { display: flex; align-items: center; min-width: 0; }
+.group-col-trend .sparkline { width: 100%; height: 20px; }
 .group-more { align-self: flex-start; margin-top: var(--space-1); }
 
 @container panel (max-width: 520px) {
@@ -111,8 +117,17 @@
   .group-table-head, .group-row { grid-template-columns: minmax(0, 1.4fr) minmax(0, .9fr) minmax(0, .8fr); }
 }
 
-.group-summary { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
-.group-summary-metric { display: flex; flex-direction: column; gap: 2px; }
+.group-summary {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2) var(--space-4);
+  min-width: 0;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--outline-soft);
+}
+.group-summary-metric { display: flex; align-items: baseline; gap: var(--space-2); }
 .group-summary-label { color: var(--text-muted); font-size: var(--text-xs); }
 .group-summary-value { font-size: var(--text-base); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
 
