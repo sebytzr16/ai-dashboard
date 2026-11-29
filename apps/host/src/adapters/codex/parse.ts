@@ -49,6 +49,14 @@ export interface CodexToolOutput {
   failed: boolean;
 }
 
+export type CodexTurnKind = 'started' | 'completed' | 'aborted';
+
+/** Turn lifecycle from event_msg: identity and timestamp only, never text. */
+export interface CodexTurnEvent {
+  kind: CodexTurnKind;
+  turnId: string | null;
+}
+
 export interface CodexLine {
   timestamp: string | null;
   ordinal: number | null;
@@ -65,6 +73,8 @@ export interface CodexLine {
   responseId: string | null;
   tool: CodexToolCall | null;
   toolOutput: CodexToolOutput | null;
+  /** Turn lifecycle reported by event_msg task_started/task_complete/abort. */
+  turn: CodexTurnEvent | null;
   /** Per-response usage reported by token_count.info.last_token_usage. */
   lastUsage: CodexUsageSummary | null;
   /** Session-cumulative usage reported by token_count.info.total_token_usage. */
@@ -147,6 +157,7 @@ export function parseCodexLine(value: unknown): CodexLine | null {
     responseId: null,
     tool: null,
     toolOutput: null,
+    turn: null,
     lastUsage: null,
     totalUsage: null,
     contextWindow: null,
@@ -177,6 +188,16 @@ export function parseCodexLine(value: unknown): CodexLine | null {
       line.contextWindow = tokenOrNull(info['model_context_window']);
     }
     line.rateLimits = rateLimits(payload['rate_limits']);
+    return line;
+  }
+
+  if (type === 'event_msg' && payloadType) {
+    // Turn lifecycle only: turn_id plus the record timestamp. Free-text fields
+    // such as last_agent_message are deliberately never read or copied.
+    const turnId = stringOrNull(payload['turn_id']);
+    if (payloadType === 'task_started') line.turn = { kind: 'started', turnId };
+    else if (payloadType === 'task_complete' || payloadType === 'task_completed') line.turn = { kind: 'completed', turnId };
+    else if (/abort|interrupt/i.test(payloadType)) line.turn = { kind: 'aborted', turnId };
     return line;
   }
 

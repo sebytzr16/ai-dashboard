@@ -70,6 +70,16 @@ function turnContextLine(model: string, timestamp: string, ordinal = 2): Record<
   };
 }
 
+function turnLine(
+  type: 'task_started' | 'task_complete' | 'turn_aborted',
+  turnId: string,
+  timestamp: string,
+  ordinal: number,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return { timestamp, ordinal, type: 'event_msg', payload: { type, turn_id: turnId, ...extra } };
+}
+
 function messageLine(role: 'user' | 'assistant', text: string, ordinal: number, id: string, timestamp: string): Record<string, unknown> {
   return {
     timestamp,
@@ -268,6 +278,88 @@ describe('CodexAdapter', () => {
     expect(eventsOfType(events, 'tool.completed')).toHaveLength(0);
     expect(eventsOfType(events, 'agent.started')[0]?.payload).toMatchObject({ model: 'm-3' });
     expect((await adapter.getMessageHistory(RUNTIME_ID, null, 10)).messages).toHaveLength(0);
+  });
+
+  it('reports task_started as active, task_complete as completed, and a new turn as active again', async () => {
+    const home = await makeHome('codex-turn-status');
+    const file = await emptyRollout(home);
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    await appendFile(file, [
+      sessionMetaLine('2026-11-28T09:00:00.000Z'),
+      turnContextLine('m-1', '2026-11-28T09:00:01.000Z', 2),
+      turnLine('task_started', 'turn-a', '2026-11-28T09:00:02.000Z', 3),
+    ].map(jsonLine).join(''), 'utf8');
+    let events = await adapter.collect();
+    const opened = eventsOfType(events, 'agent.status').at(-1);
+    expect(opened?.payload).toMatchObject({ status: 'active', statusProvenance: { quality: 'exact', method: 'reported' } });
+    expect(opened?.eventId).toBe(`agent:${RUNTIME_ID}:turn:turn-a:started`);
+    expect(opened?.sourceTimestamp).toBe('2026-11-28T09:00:02.000Z');
+
+    await appendFile(file, jsonLine(turnLine('task_complete', 'turn-a', '2026-11-28T09:00:09.000Z', 4, {
+      completed_at: 1764316809, duration_ms: 7000,
+    })), 'utf8');
+    events = await adapter.collect();
+    const finished = eventsOfType(events, 'agent.status');
+    expect(finished).toHaveLength(1);
+    expect(finished[0]?.payload).toMatchObject({ status: 'completed' });
+    expect(finished[0]?.eventId).toBe(`agent:${RUNTIME_ID}:turn:turn-a:completed`);
+
+    await appendFile(file, jsonLine(turnLine('task_started', 'turn-b', '2026-11-28T09:05:00.000Z', 5)), 'utf8');
+    events = await adapter.collect();
+    expect(eventsOfType(events, 'agent.status').at(-1)?.payload).toMatchObject({ status: 'active' });
+
+    await appendFile(file, jsonLine(turnLine('turn_aborted', 'turn-b', '2026-11-28T09:05:10.000Z', 6)), 'utf8');
+    events = await adapter.collect();
+    expect(eventsOfType(events, 'agent.status').at(-1)?.payload).toMatchObject({ status: 'idle' });
+  });
+
+  it('keeps the completed status on a model change and never carries last_agent_message text', async () => {
+    const home = await makeHome('codex-turn-model-change');
+    const file = await emptyRollout(home);
+    const { options } = makeConnection({ startedAt: BOUNDARY, captureContent: true });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    const secret = 'Synthetic last agent message that must never leave the adapter.';
+    await appendFile(file, [
+      sessionMetaLine('2026-11-28T09:00:00.000Z'),
+      turnContextLine('m-1', '2026-11-28T09:00:01.000Z', 2),
+      turnLine('task_started', 'turn-c', '2026-11-28T09:00:02.000Z', 3),
+      turnLine('task_complete', 'turn-c', '2026-11-28T09:00:30.000Z', 4, {
+        completed_at: 1764316830, duration_ms: 28000, last_agent_message: secret,
+      }),
+      turnContextLine('m-2', '2026-11-28T09:01:00.000Z', 5),
+    ].map(jsonLine).join(''), 'utf8');
+
+    const events = await adapter.collect();
+    const statuses = eventsOfType(events, 'agent.status').map((event) => event.payload);
+    expect(statuses.map((payload) => payload.status)).toEqual(['active', 'active', 'completed', 'completed']);
+    expect(statuses.at(-1)).toMatchObject({ status: 'completed', model: 'm-2' });
+    expect(JSON.stringify(events)).not.toContain(secret);
+    expect(JSON.stringify(events)).not.toContain('last_agent_message');
+  });
+
+  it('ends a session discovered from a backfilled rollout at its completed status', async () => {
+    const home = await makeHome('codex-turn-backfill');
+    const { options } = makeConnection({ startedAt: BOUNDARY });
+    const adapter = createCodexAdapter({ homeDir: home, discoveryIntervalMs: 0 });
+    await adapter.connect(options);
+
+    const file = join(home, DAY_DIR, ROLLOUT);
+    await mkdir(join(home, DAY_DIR), { recursive: true });
+    await writeFile(file, [
+      sessionMetaLine('2026-11-28T09:00:00.000Z'),
+      turnContextLine('m-1', '2026-11-28T09:00:01.000Z', 2),
+      turnLine('task_started', 'turn-d', '2026-11-28T09:00:02.000Z', 3),
+      turnLine('task_complete', 'turn-d', '2026-11-28T09:00:20.000Z', 4),
+    ].map(jsonLine).join(''), 'utf8');
+
+    const events = await adapter.collect();
+    expect(eventsOfType(events, 'agent.started')).toHaveLength(1);
+    expect(eventsOfType(events, 'agent.status').at(-1)?.payload).toMatchObject({ status: 'completed' });
   });
 
   it('T3 never opens a credential file beside the session log and notes skipped .zst files', async () => {

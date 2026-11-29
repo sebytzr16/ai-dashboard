@@ -5,7 +5,8 @@ import { basename, join } from 'node:path';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
 import type {
   Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload,
-  ConnectionOptions, ConversationPage, EventPayloads, EventType, Id, RuntimeSession, Timestamp, UsagePayload,
+  AgentStatus, ConnectionOptions, ConversationPage, EventPayloads, EventType, Id, RuntimeSession, Timestamp,
+  UsagePayload,
 } from '@aidash/contracts';
 import {
   BoundedContentBuffer, BoundedIdSet, REPORTED_PROVENANCE, addUsage, contentFingerprint, makeEvent, projectIdFor,
@@ -17,7 +18,7 @@ import { createRootGuard, type PassiveAdapterOptions } from '../shared/passiveOp
 import { PollScheduler } from '../shared/pollScheduler.js';
 import {
   SUPPORTED_CODEX_VERSIONS, parseCodexLine, sessionIdFromFilename,
-  type CodexLine, type CodexRateLimitWindow,
+  type CodexLine, type CodexRateLimitWindow, type CodexTurnEvent,
 } from './parse.js';
 import { recoverSeededModel, sourceSessionIdFor } from './seededModel.js';
 
@@ -38,6 +39,8 @@ interface SessionState {
   name: string;
   model: string | null;
   announcedModel: string | null;
+  /** Latest source-reported turn lifecycle state for this session. */
+  status: AgentStatus;
   startedAt: Timestamp | null;
   lastObservedAt: Timestamp | null;
 }
@@ -420,6 +423,8 @@ export class CodexAdapter implements Adapter {
     const sourceSessionId = line.sessionId ?? sessionIdFromFilename(basename(filePath));
     const state = this.ensureSession(sourceSessionId, line, timestamp, events);
 
+    if (line.turn) this.handleTurn(state, sourceSessionId, line.turn, timestamp, events);
+
     if (line.rateLimits) {
       this.quota = {
         sourceReported: true,
@@ -474,12 +479,13 @@ export class CodexAdapter implements Adapter {
         name: 'Codex',
         model: initialModel,
         announcedModel: line.model ? null : initialModel,
+        status: 'active',
         startedAt: timestamp,
         lastObservedAt: timestamp,
       };
       this.sessions.set(runtimeSessionId, state);
       this.push(events, 'agent.started', {
-        status: 'active',
+        status: state.status,
         statusProvenance: REPORTED_PROVENANCE,
         name: state.name,
         ...(initialModel ? { model: initialModel } : {}),
@@ -503,7 +509,7 @@ export class CodexAdapter implements Adapter {
     if (line.model && state.announcedModel !== line.model) {
       state.announcedModel = line.model;
       this.push(events, 'agent.status', {
-        status: 'active',
+        status: state.status,
         statusProvenance: REPORTED_PROVENANCE,
         name: state.name,
         model: line.model,
@@ -516,6 +522,30 @@ export class CodexAdapter implements Adapter {
       }, context);
     }
     return state;
+  }
+
+  /**
+   * Turn lifecycle from event_msg: task_started re-activates a session,
+   * task_complete marks it completed, an abort/interrupt returns it to idle.
+   * Identity is derived from the turn id and record timestamp; no text is read.
+   */
+  private handleTurn(
+    state: SessionState, sourceSessionId: string, turn: CodexTurnEvent, timestamp: Timestamp, events: AdapterEvent[],
+  ): void {
+    const status: AgentStatus = turn.kind === 'completed' ? 'completed' : turn.kind === 'aborted' ? 'idle' : 'active';
+    state.status = status;
+    this.push(events, 'agent.status', {
+      status,
+      statusProvenance: REPORTED_PROVENANCE,
+      name: state.name,
+      ...(state.model ? { model: state.model } : {}),
+    }, {
+      eventId: `agent:${state.runtimeSessionId}:turn:${turn.turnId ?? timestamp}:${turn.kind}`,
+      sourceTimestamp: timestamp,
+      projectId: state.projectId,
+      runtimeSessionId: state.runtimeSessionId,
+      agentId: state.agentId,
+    }, this.eventContext(sourceSessionId));
   }
 
   private handleUsage(state: SessionState, sourceSessionId: string, line: CodexLine, timestamp: Timestamp, events: AdapterEvent[]): void {
