@@ -16,6 +16,8 @@ export interface LineChartProps {
   height?: number;
   tone?: ChartTone;
   unit?: string;
+  /** Grow with the host element instead of the fixed `height` (compact overview panels). */
+  fill?: boolean;
 }
 
 function toAligned(points: readonly ChartPoint[]): [number[], (number | null)[]] {
@@ -33,7 +35,7 @@ function toAligned(points: readonly ChartPoint[]): [number[], (number | null)[]]
  * uPlot canvas chart for larger time series. Repaints at most once per second,
  * pauses while the document is hidden and resizes through ResizeObserver.
  */
-export function LineChart({ points, label, height = 120, tone = 'cyan', unit }: LineChartProps) {
+export function LineChart({ points, label, height = 120, tone = 'cyan', unit, fill = false }: LineChartProps) {
   const host = useRef<HTMLDivElement>(null);
   const chartRef = useRef<uPlot | null>(null);
   const latest = useRef<readonly ChartPoint[]>(points);
@@ -46,12 +48,15 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit }: 
     const element = host.current;
     if (!element) return;
     const width = Math.max(120, Math.floor(element.clientWidth || 320));
+    const heightFor = (): number => (fill
+      ? Math.max(60, Math.floor(element.clientHeight || height))
+      : height);
     const styles = window.getComputedStyle(element);
     const token = styles.getPropertyValue(`--${tone}`).trim();
     const color = token || CHART_COLORS[tone];
     const options = {
       width,
-      height,
+      height: heightFor(),
       padding: [8, 8, 0, 0] as [number, number, number, number],
       legend: { show: false },
       cursor: { show: false },
@@ -92,7 +97,7 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit }: 
       const active = chartRef.current;
       if (!entry || !active) return;
       const nextWidth = Math.floor(entry.contentRect.width);
-      if (nextWidth > 40) active.setSize({ width: nextWidth, height });
+      if (nextWidth > 40) active.setSize({ width: nextWidth, height: heightFor() });
     });
     observer.observe(element);
 
@@ -103,7 +108,7 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit }: 
       chart.destroy();
       chartRef.current = null;
     };
-  }, [height, tone]);
+  }, [fill, height, tone]);
 
   const current = lastValue(points.map((point) => point.v));
   return (

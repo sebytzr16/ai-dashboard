@@ -10,8 +10,8 @@ import {
 import type { TimelineCategory } from './helpers';
 
 const EMPTY_AGENTS: readonly AgentInstance[] = [];
-/** The strip is a glance, not the timeline screen: six rows keep it above the fold. */
-const MAX_ROWS = 6;
+/** The strip is a glance, not the timeline screen: the Overview caps the rows. */
+export const TIMELINE_STRIP_MAX_ROWS = 6;
 
 const FILTERS: readonly { value: TimelineCategory | 'all'; label: string }[] = [
   { value: 'all', label: 'All events' },
@@ -25,7 +25,12 @@ const FILTERS: readonly { value: TimelineCategory | 'all'; label: string }[] = [
   { value: 'git', label: 'Git' },
 ];
 
-export function TimelineStrip() {
+export interface TimelineStripProps {
+  /** Landscape keeps six rows; portrait panels stack the strip with four. */
+  maxRows?: number;
+}
+
+export function TimelineStrip({ maxRows = TIMELINE_STRIP_MAX_ROWS }: TimelineStripProps = {}) {
   const events = useDashboard((state) => state.events);
   const agents = useDashboard((state) => state.snapshot?.agents ?? EMPTY_AGENTS);
   const privacyMode = useDashboard((state) => state.privacyMode);
@@ -35,8 +40,8 @@ export function TimelineStrip() {
   const pill = connectionPill(connection, snapshotMode);
 
   const rows = useMemo(
-    () => timelineRows(events, agents, filter, privacyMode, MAX_ROWS),
-    [events, agents, filter, privacyMode],
+    () => timelineRows(events, agents, filter, privacyMode, maxRows),
+    [events, agents, filter, privacyMode, maxRows],
   );
 
   return (

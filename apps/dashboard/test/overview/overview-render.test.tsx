@@ -238,7 +238,7 @@ describe('group panel', () => {
 });
 
 describe('overview panel slots', () => {
-  it('renders empty slots as an explicit Add panel placeholder', () => {
+  it('collapses empty slots into one Add panel placeholder so panels can span', () => {
     holder.state = {
       snapshot: snapshot({
         agents: [agent('a1', 'active')],
@@ -258,7 +258,8 @@ describe('overview panel slots', () => {
     };
 
     const html = renderToStaticMarkup(<Overview />);
-    expect((html.match(/class="add-panel"/g) ?? [])).toHaveLength(3);
-    expect((html.match(/>Add panel</g) ?? [])).toHaveLength(3);
+    expect(html).toContain('data-filled="1"');
+    expect((html.match(/class="add-panel"/g) ?? [])).toHaveLength(1);
+    expect((html.match(/>Add panel</g) ?? [])).toHaveLength(1);
   });
 });

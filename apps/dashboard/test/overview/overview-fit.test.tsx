@@ -1,0 +1,194 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { AgentGroup, AgentInstance, DashboardSnapshot, Measured, MetricRollup, Quality } from '@aidash/contracts';
+import { GroupPanel } from '../../src/screens/overview/GroupPanel';
+import { StatRow } from '../../src/screens/overview/StatRow';
+import { Overview } from '../../src/screens/overview';
+import { GROUP_FALLBACK_ROWS, groupVisibleRows } from '../../src/screens/overview/helpers';
+
+/**
+ * Same fixed-store approach as overview-render.test.tsx: server rendering cannot
+ * seed zustand, so the hook is swapped for a fixed state and the real selectors
+ * and widgets still run.
+ */
+const holder = vi.hoisted(() => ({ state: {} as Record<string, unknown> }));
+
+vi.mock('../../src/store', () => ({
+  useDashboard: (selector: (state: unknown) => unknown) => selector(holder.state),
+}));
+
+const overviewCss = readFileSync(new URL('../../src/screens/overview/overview.css', import.meta.url), 'utf8');
+
+const WORK_SESSION = {
+  id: 'ws1',
+  startedAt: '2026-11-28T09:00:00.000Z',
+  status: 'active' as const,
+  captureContent: false,
+  retainAnonymousAggregates: false,
+};
+
+function measured<T>(value: T | null, quality: Quality = 'exact'): Measured<T> {
+  return { value, quality };
+}
+
+function snapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnapshot {
+  return {
+    schemaVersion: 1,
+    mode: 'demo',
+    asOf: '2026-11-28T10:00:00.000Z',
+    throughHostSequence: 10,
+    workSession: WORK_SESSION,
+    integrations: [],
+    connections: [],
+    projects: [],
+    runtimeSessions: [],
+    agents: [],
+    groups: [],
+    panels: [
+      { id: 'panel:1', slot: 1, target: null },
+      { id: 'panel:2', slot: 2, target: null },
+      { id: 'panel:3', slot: 3, target: null },
+      { id: 'panel:4', slot: 4, target: null },
+    ],
+    tasks: [],
+    worktrees: [],
+    alerts: [],
+    notes: [],
+    rollups: [],
+    samples: [],
+    recentEvents: [],
+    ...overrides,
+  };
+}
+
+function agent(id: string, status: AgentInstance['status'], parentAgentId: string | null = null): AgentInstance {
+  return {
+    id,
+    workSessionId: 'ws1',
+    connectionId: 'mock:demo',
+    name: `Agent ${id}`,
+    runtimeSessionIds: [],
+    parentAgentId,
+    status,
+    statusProvenance: { quality: 'exact', method: 'reported' },
+    lastObservedAt: '2026-11-28T09:59:00.000Z',
+  };
+}
+
+function agentRollup(id: string, tokens: number | null): MetricRollup {
+  const unavailable = measured<number>(null, 'unavailable');
+  return {
+    scope: { kind: 'agent', id },
+    inputTokens: unavailable,
+    outputTokens: unavailable,
+    totalTokens: measured(tokens, tokens === null ? 'unavailable' : 'exact'),
+    cacheReadTokens: unavailable,
+    cacheWriteTokens: unavailable,
+    reasoningTokens: unavailable,
+    tokensPerSecond: unavailable,
+    firstTokenLatencyMs: unavailable,
+    responseDurationMs: unavailable,
+    contextUsedTokens: unavailable,
+    contextMaxTokens: unavailable,
+    quotaUsedPercent: unavailable,
+    cost: measured<{ amount: number; currency: string }>(null, 'unavailable'),
+    requests: unavailable,
+    errors: unavailable,
+    retries: unavailable,
+    activeAgents: measured(2, 'derived'),
+  };
+}
+
+function storeState(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    snapshot: snapshot({ agents: [agent('a1', 'active')] }),
+    configuredPanels: null,
+    events: [],
+    samples: [],
+    series: {},
+    connection: 'connected',
+    privacyMode: false,
+    ...overrides,
+  };
+}
+
+describe('fit-to-viewport root', () => {
+  it('renders the overview root with the fit class and no page scrolling', () => {
+    holder.state = storeState();
+    const html = renderToStaticMarkup(<Overview />);
+    expect(html).toContain('class="page overview-fit"');
+    expect(overviewCss).toMatch(/\.page\.overview-fit\s*\{[^}]*display: grid/);
+    expect(overviewCss).toMatch(/\.page\.overview-fit\s*\{[^}]*height: var\(--overview-height/);
+    expect(overviewCss).toMatch(/\.page\.overview-fit\s*\{[^}]*overflow: hidden/);
+  });
+
+  it('uses size containers for agent and group panels', () => {
+    expect(overviewCss).toMatch(/\.page\.overview-fit \.agent-panel,\s*\.page\.overview-fit \.group-panel \{[\s\S]*?container-type: size/);
+  });
+
+  it('spans filled panels when fewer than four are configured', () => {
+    expect(overviewCss).toMatch(/\.page\.overview-fit > \.overview-panels\[data-filled="1"\] > \.panel/);
+    expect(overviewCss).toMatch(/\.page\.overview-fit > \.overview-panels\[data-filled="2"\] > \.add-panel/);
+  });
+});
+
+describe('compact KPI tiles', () => {
+  it('renders all six tiles in compact mode', () => {
+    holder.state = storeState({
+      snapshot: snapshot({
+        agents: [agent('a1', 'active'), agent('a2', 'idle')],
+        rollups: [agentRollup('a1', 4000), agentRollup('a2', null)],
+      }),
+    });
+    const html = renderToStaticMarkup(<StatRow compact />);
+    expect((html.match(/class="stat-tile"/g) ?? [])).toHaveLength(6);
+    expect((html.match(/data-compact="true"/g) ?? [])).toHaveLength(6);
+  });
+
+  it('keeps the default tile density for other screens', () => {
+    holder.state = storeState();
+    expect(renderToStaticMarkup(<StatRow />)).not.toContain('data-compact');
+  });
+});
+
+describe('group panel row adaptation', () => {
+  const memberIds = ['w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'w8'];
+  const groups: AgentGroup[] = [
+    { id: 'group:wrapper', name: 'Worker group team', agentIds: memberIds, runtimeSessionIds: [] },
+  ];
+
+  it('computes the visible row count from the available height', () => {
+    expect(groupVisibleRows(220, 10)).toBe(3);
+    expect(groupVisibleRows(420, 10)).toBe(6);
+    expect(groupVisibleRows(420, 2)).toBe(2);
+    expect(groupVisibleRows(null, 10)).toBe(GROUP_FALLBACK_ROWS);
+    expect(groupVisibleRows(0, 10)).toBe(GROUP_FALLBACK_ROWS);
+    expect(groupVisibleRows(220, 0)).toBe(0);
+  });
+
+  it('shows three rows and the remaining ones behind +N more at 220 px', () => {
+    holder.state = storeState({
+      snapshot: snapshot({
+        agents: [agent('wrapper', 'active'), ...memberIds.map((id) => agent(id, 'active', 'wrapper'))],
+        groups,
+      }),
+    });
+    const html = renderToStaticMarkup(<GroupPanel groupId="group:wrapper" availableHeight={220} />);
+    expect((html.match(/class="group-row"/g) ?? [])).toHaveLength(3);
+    expect(html).toContain('+5 more');
+    expect(html).not.toContain('Show fewer');
+  });
+
+  it('expands to six rows at 420 px without forcing a fixed four', () => {
+    holder.state = storeState({
+      snapshot: snapshot({
+        agents: [agent('wrapper', 'active'), ...memberIds.map((id) => agent(id, 'active', 'wrapper'))],
+        groups,
+      }),
+    });
+    const html = renderToStaticMarkup(<GroupPanel groupId="group:wrapper" availableHeight={420} />);
+    expect((html.match(/class="group-row"/g) ?? [])).toHaveLength(6);
+    expect(html).toContain('+2 more');
+  });
+});

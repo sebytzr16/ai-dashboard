@@ -63,6 +63,24 @@ export function eventCategory(type: EventType): TimelineCategory {
   return CATEGORY_BY_TYPE[type];
 }
 
+/** Group panel sizing: one visible subagent row per 70 px of panel height. */
+export const GROUP_ROW_PITCH = 70;
+/** Before the first measurement the panel keeps the historical glance size. */
+export const GROUP_FALLBACK_ROWS = 4;
+
+/**
+ * Visible subagent rows for a panel of `availableHeight` px, capped by the member
+ * count. Height-driven so the group table never forces the Overview to scroll.
+ */
+export function groupVisibleRows(availableHeight: number | null | undefined, memberCount: number): number {
+  if (memberCount <= 0) return 0;
+  if (availableHeight === null || availableHeight === undefined
+    || !Number.isFinite(availableHeight) || availableHeight <= 0) {
+    return Math.min(memberCount, GROUP_FALLBACK_ROWS);
+  }
+  return Math.max(1, Math.min(memberCount, Math.floor(availableHeight / GROUP_ROW_PITCH)));
+}
+
 export function isFeedEvent(event: NormalizedEvent): boolean {
   return EVENT_FEED_CLASS[event.type] === 'render';
 }

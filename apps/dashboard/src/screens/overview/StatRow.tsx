@@ -62,7 +62,12 @@ function contextAverage(rollups: readonly MetricRollup[], agents: readonly Agent
   return { used, max, percent: Math.min(100, (used / max) * 100) };
 }
 
-export function StatRow() {
+export interface StatRowProps {
+  /** Compact one-line tiles for the fit-to-viewport Overview. */
+  compact?: boolean;
+}
+
+export function StatRow({ compact = false }: StatRowProps = {}) {
   const agents = useDashboard((state) => state.snapshot?.agents ?? EMPTY_AGENTS);
   const alerts = useDashboard((state) => state.snapshot?.alerts ?? EMPTY_ALERTS);
   const rollups = useDashboard((state) => state.snapshot?.rollups ?? EMPTY_ROLLUPS);
@@ -90,6 +95,7 @@ export function StatRow() {
   return (
     <section className="stat-grid overview-stats" aria-label="Session summary">
       <StatTile
+        compact={compact}
         label="Total tokens"
         icon={<Hash size={15} />}
         value={<MeasuredValue value={rollup?.totalTokens.value} format={formatCompact} unavailableReason="Token totals are not reported by this source" />}
@@ -103,10 +109,11 @@ export function StatRow() {
           </>
         )}
         spark={tokenSeries.length > 1
-          ? <Sparkline values={tokenValues} label="Total tokens trend" height={26} />
+          ? <Sparkline values={tokenValues} label="Total tokens trend" width={compact ? 52 : 120} height={compact ? 18 : 26} />
           : null}
       />
       <StatTile
+        compact={compact}
         label="Avg tokens/s"
         icon={<Gauge size={15} />}
         value={(
@@ -124,10 +131,11 @@ export function StatRow() {
           />
         )}
         spark={rateSeries.length > 1
-          ? <Sparkline values={rateValues} label="Throughput trend" tone="cyan" height={26} />
+          ? <Sparkline values={rateValues} label="Throughput trend" tone="cyan" width={compact ? 52 : 120} height={compact ? 18 : 26} />
           : null}
       />
       <StatTile
+        compact={compact}
         label="Active agents"
         icon={<Users size={15} />}
         value={<span>{agents.length === 0 ? '—' : activeAgents}</span>}
@@ -143,6 +151,7 @@ export function StatRow() {
         )}
       />
       <StatTile
+        compact={compact}
         label="Estimated cost"
         icon={<Coins size={15} />}
         value={(
@@ -168,6 +177,7 @@ export function StatRow() {
         )}
       />
       <StatTile
+        compact={compact}
         label="Context avg"
         icon={<Activity size={15} />}
         value={context
@@ -187,13 +197,14 @@ export function StatRow() {
                 used={context.used}
                 max={context.max}
                 label=""
-                segments={16}
+                segments={compact ? 8 : 16}
                 showValue={false}
               />
             )
           : null}
       />
       <StatTile
+        compact={compact}
         label="Alerts"
         icon={<Bell size={15} />}
         tone={activeAlerts.length > 0 ? 'danger' : 'neutral'}

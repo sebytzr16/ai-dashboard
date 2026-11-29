@@ -1,5 +1,5 @@
-import { ChevronDown, ChevronUp, Users } from 'lucide-react';
-import { memo, useMemo, useState } from 'react';
+import { Users } from 'lucide-react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useDashboard } from '../../store';
 import { maskAgentName, maskWorktreeLabel } from '../../store/privacy';
 import {
@@ -9,8 +9,7 @@ import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatusChip, Tag, formatCompact,
 } from '../../components/ui';
 import { Sparkline, lastValue } from '../../components/charts';
-
-const VISIBLE_ROWS = 4;
+import { groupVisibleRows } from './helpers';
 
 interface GroupRowProps {
   agentId: string;
@@ -56,11 +55,43 @@ const GroupRow = memo(function GroupRow({ agentId, index }: GroupRowProps) {
   );
 });
 
-export const GroupPanel = memo(function GroupPanel({ groupId }: { groupId: string }) {
+export interface GroupPanelProps {
+  groupId: string;
+  /** Available cell height; the panel otherwise measures its own height. */
+  availableHeight?: number;
+  /** Alias for availableHeight, matching the panel/cell `height` prop convention. */
+  height?: number;
+}
+
+export const GroupPanel = memo(function GroupPanel({ groupId, availableHeight, height }: GroupPanelProps) {
   const group = useDashboard((state) => selectGroup(state, groupId));
   const snapshot = useDashboard((state) => state.snapshot);
   const series = useDashboard((state) => state.series);
-  const [expanded, setExpanded] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
+
+  useEffect(() => {
+    const element = bodyRef.current;
+    const panel = element?.closest<HTMLElement>('.panel');
+    if (!panel) return;
+    const apply = (height: number): void => {
+      if (!Number.isFinite(height) || height <= 0) return;
+      const next = Math.round(height);
+      setMeasuredHeight((previous) => (previous === next ? previous : next));
+    };
+    const measureFallback = (): void => {
+      apply(panel.clientHeight || panel.getBoundingClientRect().height);
+    };
+    measureFallback();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const height = entries[0]?.contentRect.height ?? 0;
+      if (height > 0) apply(height);
+      else measureFallback();
+    });
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, []);
 
   // Streamed events replace the snapshot wrapper but leave rollups/groups/agents
   // untouched, so memoize on those identities instead of the wrapper.
@@ -77,18 +108,20 @@ export const GroupPanel = memo(function GroupPanel({ groupId }: { groupId: strin
 
   if (!group) {
     return (
-      <Panel>
+      <Panel className="group-panel">
         <EmptyState title="Group unavailable" description="This group is not part of the active WorkSession." />
       </Panel>
     );
   }
 
   const members = group.agentIds;
-  const visible = expanded ? members : members.slice(0, VISIBLE_ROWS);
-  const hiddenCount = members.length - visible.length;
+  const visibleCount = groupVisibleRows(availableHeight ?? height ?? measuredHeight, members.length);
+  const visible = members.slice(0, visibleCount);
+  const hiddenCount = members.length - visibleCount;
 
   return (
     <Panel
+      className="group-panel"
       title={group.name}
       subtitle="Worker group"
       badge={(
@@ -98,7 +131,7 @@ export const GroupPanel = memo(function GroupPanel({ groupId }: { groupId: strin
         </Tag>
       )}
     >
-      <div className="group-body">
+      <div className="group-body" ref={bodyRef}>
         <div className="group-table" role="table" aria-label={`${group.name} subagents`}>
           <div className="group-table-head" role="row">
             <span role="columnheader">Subagent</span>
@@ -114,20 +147,10 @@ export const GroupPanel = memo(function GroupPanel({ groupId }: { groupId: strin
           {members.length === 0 ? (
             <p className="muted xs">No subagents reported for this group.</p>
           ) : null}
-          {members.length > VISIBLE_ROWS ? (
-            <button
-              type="button"
-              className="btn btn-quiet xs group-more"
-              onClick={(event) => {
-                event.stopPropagation();
-                setExpanded((value) => !value);
-              }}
-              aria-expanded={expanded}
-            >
-              {expanded
-                ? <><ChevronUp size={13} aria-hidden="true" /> Show fewer</>
-                : <><ChevronDown size={13} aria-hidden="true" /> +{hiddenCount} more</>}
-            </button>
+          {hiddenCount > 0 ? (
+            <span className="group-more xs" role="note">
+              {`+${hiddenCount} more`}
+            </span>
           ) : null}
         </div>
 

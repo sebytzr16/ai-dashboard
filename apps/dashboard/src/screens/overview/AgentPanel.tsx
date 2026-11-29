@@ -113,7 +113,14 @@ export const AgentPanel = memo(function AgentPanel({ agentId }: { agentId: strin
             <QualityBadge quality={rateQuality} />
           </span>
           <div className="agent-chart">
-            <LineChart points={recent} label={`${name} tokens per second, last 10 minutes`} height={92} tone="iris" unit="t/s" />
+            <LineChart
+              points={recent}
+              label={`${name} tokens per second, last 10 minutes`}
+              height={60}
+              tone="iris"
+              unit="t/s"
+              fill
+            />
           </div>
         </div>
 

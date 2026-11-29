@@ -1,5 +1,6 @@
 import { Plus, Sparkles } from 'lucide-react';
 import { useMemo } from 'react';
+import type { RefObject } from 'react';
 import { useDashboard } from '../../store';
 import { resolvePanels } from '../../store/selectors';
 import { navigate } from '../../app/router';
@@ -11,6 +12,7 @@ import { AgentPanel } from './AgentPanel';
 import { GroupPanel } from './GroupPanel';
 import { StatRow } from './StatRow';
 import { TimelineStrip } from './TimelineStrip';
+import { useOverviewFit } from './useOverviewFit';
 import './overview.css';
 
 function AddPanelTile() {
@@ -28,15 +30,15 @@ function AddPanelTile() {
   );
 }
 
-function OverviewSkeleton() {
+function OverviewSkeleton({ rootRef }: { rootRef: RefObject<HTMLDivElement> }) {
   return (
-    <div className="page" aria-busy="true">
+    <div className="page overview-fit overview-fit-message" aria-busy="true" ref={rootRef}>
       <div className="stat-grid overview-stats" aria-hidden="true">
         <SkeletonPanel label="Loading summary" />
         <SkeletonPanel label="Loading summary" />
         <SkeletonPanel label="Loading summary" />
       </div>
-      <div className="overview-panels" aria-hidden="true">
+      <div className="overview-panels" aria-hidden="true" data-filled="2">
         <SkeletonPanel label="Loading panel" />
         <SkeletonPanel label="Loading panel" />
       </div>
@@ -48,6 +50,7 @@ export function Overview() {
   const snapshot = useDashboard((state) => state.snapshot);
   const connection = useDashboard((state) => state.connection);
   const configuredPanels = useDashboard((state) => state.configuredPanels);
+  const { rootRef, landscape } = useOverviewFit<HTMLDivElement>();
   const hasData = Boolean(snapshot && (
     snapshot.agents.length > 0 ||
     snapshot.groups.length > 0 ||
@@ -59,11 +62,13 @@ export function Overview() {
     () => resolvePanels(snapshot, configuredPanels),
     [snapshot, configuredPanels],
   );
+  // Empty slots collapse into one add-panel placeholder so filled panels can span.
+  const filledPanels = panels.filter((panel) => panel.target !== null);
 
   if (!snapshot) {
     if (connection === 'disconnected' || connection === 'reconnecting') {
       return (
-        <div className="page">
+        <div className="page overview-fit overview-fit-message" ref={rootRef}>
           <EmptyState
             title="Waiting for the host"
             description="The dashboard has no snapshot yet. Keep the host service running on this computer and reconnect."
@@ -72,12 +77,12 @@ export function Overview() {
         </div>
       );
     }
-    return <OverviewSkeleton />;
+    return <OverviewSkeleton rootRef={rootRef} />;
   }
 
   if (!hasData) {
     return (
-      <div className="page">
+      <div className="page overview-fit overview-fit-message" ref={rootRef}>
         <EmptyState
           title="No agents detected yet"
           description="Connect a coding tool or start the demo source, then keep a WorkSession open while you work. Panels appear automatically once activity arrives."
@@ -92,10 +97,10 @@ export function Overview() {
   }
 
   return (
-    <div className="page">
-      <StatRow />
-      <div className="overview-panels" aria-label="Monitoring panels">
-        {panels.map((panel) => {
+    <div className="page overview-fit" ref={rootRef}>
+      <StatRow compact />
+      <div className="overview-panels" aria-label="Monitoring panels" data-filled={filledPanels.length}>
+        {filledPanels.map((panel) => {
           if (panel.target?.kind === 'agent') {
             return <AgentPanel key={panel.panelId} agentId={panel.target.id} />;
           }
@@ -104,8 +109,9 @@ export function Overview() {
           }
           return <AddPanelTile key={panel.panelId} />;
         })}
+        {filledPanels.length < panels.length ? <AddPanelTile key="add-panel" /> : null}
       </div>
-      <TimelineStrip />
+      <TimelineStrip maxRows={landscape ? 6 : 4} />
     </div>
   );
 }
