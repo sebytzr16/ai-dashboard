@@ -104,3 +104,27 @@ export function buildSeries(
   for (const [key, bucket] of grouped) series[key] = pointsFromSamples(bucket, limit);
   return series;
 }
+
+/**
+ * Mean tokens per second over the chart window ending at `endMs`, from points that
+ * each hold the tokens seen in one second. The delta compares the newer half of the
+ * window with the older half; null when the older half saw nothing.
+ */
+export function windowRate(points: readonly MetricPoint[], endMs: number): { rate: number | null; deltaPercent: number | null; peak: number | null } {
+  if (points.length === 0 || endMs <= 0) return { rate: null, deltaPercent: null, peak: null };
+  const half = endMs - CHART_WINDOW_MS / 2;
+  let older = 0;
+  let newer = 0;
+  let peak: number | null = null;
+  const start = endMs - CHART_WINDOW_MS;
+  for (const point of points) {
+    if (point.t <= start || point.t > endMs) continue;
+    peak = peak === null ? point.v : Math.max(peak, point.v);
+    if (point.t > half) newer += point.v;
+    else older += point.v;
+  }
+  const seconds = CHART_WINDOW_MS / 1000;
+  const rate = (older + newer) / seconds;
+  const deltaPercent = older > 0 ? ((newer - older) / older) * 100 : null;
+  return { rate, deltaPercent, peak };
+}

@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import type { AgentInstance, Alert, Measured, MetricRollup, Task, Worktree } from '@aidash/contracts';
 import { useDashboard } from '../../store';
-import { METRIC_NAMES, seriesKey } from '../../store/metrics';
+import { METRIC_NAMES, seriesKey, windowRate } from '../../store/metrics';
 import {
   connectionPill, contextFromRollup, isBusyStatus, selectWorkSessionSeries,
 } from '../../store/selectors';
@@ -111,6 +111,7 @@ export function Workflow() {
   );
   const recentRate = useMemo(() => lastTenMinutes(rateSeries), [rateSeries]);
   const rateDelta = useMemo(() => seriesDelta(recentRate), [recentRate]);
+  const minuteRate = useMemo(() => windowRate(rateSeries, rateSeries[rateSeries.length - 1]?.t ?? 0), [rateSeries]);
   const tokenChange = useMemo(() => totalChange(lastTenMinutes(totalSeries)), [totalSeries]);
   const context = contextFromRollup(selectedRollup);
 
@@ -272,17 +273,17 @@ export function Workflow() {
 
                     <div className="wf-agent-stats">
                       <div className="metric-block">
-                        <span className="metric-label">Tokens/s</span>
+                        <span className="metric-label">Tokens/s · last 1 min</span>
                         <span className="metric-value">
                           <MeasuredValue
-                            value={rateDelta.current ?? selectedRollup?.tokensPerSecond.value ?? null}
+                            value={minuteRate.rate ?? selectedRollup?.tokensPerSecond.value ?? null}
                             format={formatCompact}
                             unit="t/s"
                             unavailableReason="No throughput samples in this window"
                           />
-                          {rateDelta.percent !== null ? (
-                            <span className="metric-delta" data-direction={deltaDirection(rateDelta.percent)}>
-                              {rateDelta.percent >= 0 ? '+' : ''}{formatPercent(rateDelta.percent)}
+                          {minuteRate.deltaPercent !== null ? (
+                            <span className="metric-delta" data-direction={deltaDirection(minuteRate.deltaPercent)}>
+                              {minuteRate.deltaPercent >= 0 ? '+' : ''}{formatPercent(minuteRate.deltaPercent)}
                             </span>
                           ) : null}
                         </span>
@@ -315,7 +316,7 @@ export function Workflow() {
                       <div className="agent-chart-head">
                         <span>Tokens/s · last 1 min</span>
                         <span>
-                          Avg: <MeasuredValue value={rateDelta.average} format={formatCompact} unit="t/s" unavailableReason="No throughput samples in this window" />
+                          Busiest second: <MeasuredValue value={minuteRate.peak} format={formatCompact} unit="tokens" unavailableReason="No throughput samples in this window" />
                         </span>
                       </div>
                       <AgentTrend

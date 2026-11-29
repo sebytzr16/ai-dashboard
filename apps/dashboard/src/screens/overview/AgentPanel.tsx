@@ -1,7 +1,7 @@
 import { ArrowUpRight, Activity } from 'lucide-react';
 import { memo } from 'react';
 import { useDashboard } from '../../store';
-import { CHART_WINDOW_MS } from '../../store/metrics';
+import { CHART_WINDOW_MS, windowRate } from '../../store/metrics';
 import { maskAgentName } from '../../store/privacy';
 import {
   contextFromRollup, findRollup, selectAgent, selectAgentSeries,
@@ -10,7 +10,7 @@ import {
   ContextMeter, EmptyState, IconButton, MeasuredValue, Panel, QualityBadge, StatusChip,
   formatCompact, formatPercent,
 } from '../../components/ui';
-import { LineChart, lastValue } from '../../components/charts';
+import { LineChart } from '../../components/charts';
 import { navigate } from '../../app/router';
 import { PanelPinMenu, type PanelPlacement } from './PanelPin';
 
@@ -54,11 +54,9 @@ export const AgentPanel = memo(function AgentPanel({ agentId, placement }: { age
   const recent = latestTime > 0
     ? series.filter((point) => point.t >= latestTime - CHART_WINDOW_MS)
     : series;
-  const currentRate = lastValue(recent.map((point) => point.v));
-  const firstRate = recent.find((point) => point.v !== null)?.v ?? null;
-  const deltaPercent = currentRate !== null && firstRate !== null && firstRate > 0
-    ? ((currentRate - firstRate) / firstRate) * 100
-    : null;
+  // Each point is the tokens seen in one second, and a single turn can land its whole
+  // prompt in one bucket, so the headline is the mean over the minute, not the last bucket.
+  const { rate: currentRate, deltaPercent } = windowRate(recent, latestTime);
   const rateQuality = rollup?.tokensPerSecond.quality ?? (recent.length ? 'derived' : 'unavailable');
 
   function open(): void {

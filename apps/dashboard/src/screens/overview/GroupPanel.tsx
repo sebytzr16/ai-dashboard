@@ -8,7 +8,8 @@ import {
 import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatusChip, Tag, formatCompact,
 } from '../../components/ui';
-import { Sparkline, lastValue } from '../../components/charts';
+import { Sparkline } from '../../components/charts';
+import { windowRate } from '../../store/metrics';
 import { PanelPinMenu, type PanelPlacement } from './PanelPin';
 import { GROUP_ROW_PITCH, groupRowsForTable } from './helpers';
 
@@ -32,7 +33,7 @@ const GroupRow = memo(function GroupRow({ agentId, index }: GroupRowProps) {
   if (!agent) return null;
   const name = maskAgentName(agent.name, index, privacyMode);
   const context = contextFromRollup(rollup);
-  const rate = lastValue(series.map((point) => point.v)) ?? rollup?.tokensPerSecond.value ?? null;
+  const rate = windowRate(series, series[series.length - 1]?.t ?? 0).rate ?? rollup?.tokensPerSecond.value ?? null;
   const label = maskWorktreeLabel(worktreeLabel, index, privacyMode);
 
   return (

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import uPlot from 'uplot';
 import { CHART_COLORS, CHART_FILLS, lastValue } from './palette';
 import type { ChartTone } from './palette';
+import { formatCompact } from '../ui/format';
 
 export interface ChartPoint {
   /** Epoch milliseconds. */
@@ -60,7 +61,11 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit, fi
       padding: [8, 18, 0, 0] as [number, number, number, number],
       legend: { show: false },
       cursor: { show: false },
-      scales: { x: { time: true } },
+      // Token counts and rates are never negative: anchor y at 0 so small changes look small.
+      scales: {
+        // A single point would collapse the axis to one instant (0:00 0:00 0:00): show the minute before it.
+        x: { time: true, range: (_u: unknown, min: number, max: number): [number, number] => (max - min < 1 ? [max - 60, max] : [min, max]) },
+        y: { range: (_u: unknown, _min: number, max: number): [number, number] => [0, max > 0 ? max * 1.1 : 1] } },
       axes: [
         {
           stroke: '#8b9bb4',
@@ -85,7 +90,9 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit, fi
         {
           stroke: '#8b9bb4',
           font: '10px system-ui, sans-serif',
-          size: 34,
+          size: 38,
+          // Compact labels (10K, 1.2M) so six-digit values are never clipped.
+          values: (_u: unknown, splits: number[]) => splits.map((s) => formatCompact(s) ?? ''),
           grid: { stroke: 'rgba(175, 189, 210, .10)', width: 1 },
           ticks: { show: false },
         },

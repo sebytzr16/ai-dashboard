@@ -2,7 +2,7 @@ import type {
   AgentInstance, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Project, Quality, Timestamp,
 } from '@aidash/contracts';
 import type { MetricPoint } from '../../store/metrics';
-import { CHART_WINDOW_MS, METRIC_NAMES, seriesKey } from '../../store/metrics';
+import { CHART_WINDOW_MS, METRIC_NAMES, seriesKey, windowRate } from '../../store/metrics';
 import type { ContextUsage } from '../../store/selectors';
 import { contextFromRollup, projectDisplayName } from '../../store/selectors';
 import type { ChartTone } from '../../components/charts/palette';
@@ -485,7 +485,8 @@ export function speedSeries(
       id: candidate.agent.id,
       label: nameOf(candidate.agent, candidate.index),
       points: recent,
-      latest: latestFinite(recent),
+      // Mean over the minute: one bucket can hold a whole prompt.
+      latest: windowRate(recent, windowEnd).rate,
     };
   });
   entries.sort((left, right) => {
@@ -514,7 +515,7 @@ export function speedSeries(
       id: OTHERS_SERIES_ID,
       label: `Others (${folded.length})`,
       points,
-      latest: latestFinite(points),
+      latest: windowRate(points, windowEnd).rate,
     });
   }
 
