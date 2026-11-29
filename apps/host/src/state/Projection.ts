@@ -113,14 +113,34 @@ function addTokens(target: Tokens, record: UsageRecord): Tokens {
   return mergeTokens(target, record);
 }
 
+/** The additive identity: no observation at all, as opposed to a member that reported an unknown count. */
+function isEmptyTokens(tokens: Tokens): boolean {
+  return tokens.asOf === null && tokens.input === null && tokens.output === null &&
+    tokens.cacheRead === null && tokens.cacheWrite === null && tokens.reasoning === null;
+}
+
 function mergeTokens(target: Tokens, extra: Tokens): Tokens {
+  // A silent member contributes nothing; a member that observed usage but could not report
+  // a count is unknown. Both are all-null, so the timestamp tells them apart: an observation
+  // carries an asOf, while the empty accumulator never does.
+  if (isEmptyTokens(extra)) return target;
+  const targetEmpty = isEmptyTokens(target);
+  // Once any member is unknown, the sum is unknown. Do not let a later known member revive it.
+  const unknown = extra.quality === 'unavailable' || (!targetEmpty && target.quality === 'unavailable');
+  if (unknown) {
+    return {
+      input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null,
+      quality: 'unavailable',
+      asOf: latestTimestamps([target.asOf, extra.asOf]),
+    };
+  }
   return {
     input: sumNullable(target.input, extra.input),
     output: sumNullable(target.output, extra.output),
     cacheRead: sumNullable(target.cacheRead, extra.cacheRead),
     cacheWrite: sumNullable(target.cacheWrite, extra.cacheWrite),
     reasoning: sumNullable(target.reasoning, extra.reasoning),
-    quality: target.quality === 'unavailable' ? extra.quality : worseQuality(target.quality, extra.quality),
+    quality: targetEmpty ? extra.quality : worseQuality(target.quality, extra.quality),
     asOf: latestTimestamps([target.asOf, extra.asOf]),
   };
 }
@@ -357,7 +377,7 @@ export class Projection {
     const agents = closing ? [] : this.materializeAgents(nowMs);
     const rollups = closing ? [] : this.buildRollups(nowMs);
     const computedSamples = closing ? [] : this.buildSamples(nowMs);
-    const mergedSamples = closing ? [] : this.boundSamples([...computedSamples, ...samples]);
+    const mergedSamples = closing ? [] : this.boundSamples(computedSamples, samples);
     const tasks = closing ? [] : [...this.tasks.values()];
     const worktrees = closing ? [] : [...this.worktrees.values()];
     const projects = closing ? [] : [...this.projects.values()];
@@ -925,8 +945,17 @@ export class Projection {
     };
   }
 
-  private boundSamples(samples: readonly MetricSample[]): MetricSample[] {
-    if (samples.length <= MAX_SAMPLES) return [...samples];
-    return [...samples].slice(samples.length - MAX_SAMPLES);
+  /**
+   * The projection's own samples (per-agent context, provider/model aggregates) are kept
+   * first; the aggregator's series are trimmed from the front so their newest points win.
+   * This reserves the headroom the aggregator budget was designed for.
+   */
+  private boundSamples(computed: readonly MetricSample[], external: readonly MetricSample[]): MetricSample[] {
+    const reserved = computed.length > MAX_SAMPLES
+      ? computed.slice(computed.length - MAX_SAMPLES)
+      : computed;
+    const room = Math.max(0, MAX_SAMPLES - reserved.length);
+    const keptExternal = external.length > room ? external.slice(external.length - room) : external;
+    return [...reserved, ...keptExternal];
   }
 }

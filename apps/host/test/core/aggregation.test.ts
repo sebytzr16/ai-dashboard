@@ -47,3 +47,73 @@ describe('parent/child aggregation', () => {
     expect(snapshot.groups.find((group) => group.id === 'group:parent-1')?.agentIds).toHaveLength(8);
   });
 });
+
+describe('unknown member totals', () => {
+  function unknownUsage(agentId: string, sequence: number) {
+    return normalizedEvent('metric.usage', {
+      usageMode: 'cumulative',
+      inputTokens: null,
+      outputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      reasoningTokens: null,
+      usageKey: `turn:${agentId}`,
+      counterEpoch: 'e1',
+    }, { agentId, hostSequence: sequence, quality: 'unavailable' });
+  }
+
+  function snapshotFor(order: readonly ('known' | 'unknown')[]) {
+    resetIds();
+    const projection = new Projection();
+    projection.reset(WS);
+    let sequence = 0;
+    const started = (id: string) => projection.apply(normalizedEvent('agent.started', {
+      name: id, status: 'active', statusProvenance: statusProvenance(),
+    }, { agentId: id, parentAgentId: 'lead', projectId: 'project:1', hostSequence: ++sequence }));
+    projection.apply(normalizedEvent('agent.started', {
+      name: 'lead', status: 'active', statusProvenance: statusProvenance(),
+    }, { agentId: 'lead', projectId: 'project:1', hostSequence: ++sequence }));
+    for (const member of order) started(member === 'known' ? 'a' : 'b');
+
+    let usageSequence = sequence;
+    for (const member of order) {
+      usageSequence += 1;
+      if (member === 'known') {
+        projection.apply(normalizedEvent('metric.usage', usagePayload('cumulative', {
+          usageKey: 'turn:a', counterEpoch: 'e1', inputTokens: 1000,
+        }), { agentId: 'a', hostSequence: usageSequence }));
+      } else {
+        projection.apply(unknownUsage('b', usageSequence));
+      }
+    }
+    return projection.snapshot(null, []);
+  }
+
+  function rollup(snapshot: ReturnType<typeof snapshotFor>, kind: 'agent' | 'group' | 'project' | 'workSession', id: string) {
+    return snapshot.rollups.find((candidate) => candidate.scope.kind === kind && candidate.scope.id === id);
+  }
+
+  for (const order of [
+    ['known', 'unknown'] as const,
+    ['unknown', 'known'] as const,
+  ]) {
+    it(`keeps group, project and WorkSession totals unavailable regardless of member order (${order.join(' then ')})`, () => {
+      const snapshot = snapshotFor(order);
+      for (const [kind, id] of [
+        ['group', 'group:lead'],
+        ['project', 'project:1'],
+        ['workSession', WS],
+      ] as const) {
+        const value = rollup(snapshot, kind, id)?.totalTokens;
+        expect(value?.value).toBeNull();
+        expect(value?.quality).toBe('unavailable');
+      }
+      const known = rollup(snapshot, 'agent', 'a')?.totalTokens;
+      expect(known?.value).toBe(1000);
+      expect(known?.quality).toBe('exact');
+      const unknown = rollup(snapshot, 'agent', 'b')?.totalTokens;
+      expect(unknown?.value).toBeNull();
+      expect(unknown?.quality).toBe('unavailable');
+    });
+  }
+});

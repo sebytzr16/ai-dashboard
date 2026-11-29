@@ -218,8 +218,9 @@ function groupTotalTokens(
 /**
  * Group totals built from member agents. Token totals come from the host group
  * rollup when it exists (so inclusive ancestors are not counted twice), rates are
- * summed over members and context is averaged over members with a known capacity.
- * Quality is the worst member measurement, never a hard-coded `derived`.
+ * summed over members and context is only averaged when every member reports both
+ * sides of the ratio. Quality is the worst member measurement, never a hard-coded
+ * `derived`.
  */
 export function groupAggregate(
   state: Pick<DashboardStore, 'snapshot' | 'series'>,
@@ -274,7 +275,10 @@ export function groupAggregate(
     }
   }
 
-  const context: ContextUsage | null = contextCount > 0 && maxSum > 0
+  // A partial average would present three of five members as the whole group, so the
+  // group context stays unavailable until every member reports used and capacity.
+  const context: ContextUsage | null = memberIds.length > 0 &&
+    contextCount === memberIds.length && maxSum > 0
     ? {
         used: usedSum / contextCount,
         max: maxSum / contextCount,
@@ -397,22 +401,32 @@ function targetInSnapshot(snapshot: DashboardSnapshot, target: PanelTarget): boo
   }
 }
 
+function targetKey(target: PanelTarget): string {
+  return `${target.kind}:${target.id}`;
+}
+
 /**
  * Panel targets in slot order. Configured targets win when their entity is still in
- * the snapshot; stale targets from a previous WorkSession are discarded so auto-
- * assignment is not disabled. With nothing valid configured, the dashboard
- * auto-assigns teams (a parent with at least two worker children) from the largest
- * down, then the busiest agents that no chosen group already shows.
+ * the snapshot; only the slots whose target was invalidated by a WorkSession switch
+ * are auto-filled, so persisted choices in other slots are preserved. With nothing
+ * valid configured, the dashboard auto-assigns teams (a parent with at least two
+ * worker children) from the largest down, then the busiest agents that no chosen
+ * group already shows.
  */
 export function resolvePanels(
   snapshot: DashboardSnapshot | null,
   configured: readonly DashboardPanel[] | null,
 ): ResolvedPanel[] {
   const source = configured ?? snapshot?.panels ?? [];
+  const invalidSlots = new Set<number>();
   const panels: readonly DashboardPanel[] = snapshot
-    ? source.map((panel) => (
-        panel.target && targetInSnapshot(snapshot, panel.target) ? panel : { ...panel, target: null }
-      ))
+    ? source.map((panel) => {
+        if (panel.target && !targetInSnapshot(snapshot, panel.target)) {
+          invalidSlots.add(panel.slot);
+          return { ...panel, target: null };
+        }
+        return panel;
+      })
     : source;
   const hasConfiguredTarget = panels.some((panel) => panel.target !== null);
   if (!hasConfiguredTarget) {
@@ -423,8 +437,34 @@ export function resolvePanels(
       target: targets[index] ?? null,
     }));
   }
+  // Auto-assign only the invalidated slots, skipping targets already kept elsewhere.
+  const used = new Set<string>();
+  const usedAgents = new Set<Id>();
+  for (const panel of panels) {
+    const target = panel.target;
+    if (!target) continue;
+    used.add(targetKey(target));
+    if (target.kind === 'agent') usedAgents.add(target.id);
+    if (target.kind === 'group') {
+      const group = snapshot?.groups.find((candidate) => candidate.id === target.id);
+      for (const id of group?.agentIds ?? []) usedAgents.add(id);
+    }
+  }
+  const knownGroups = snapshot?.groups ?? [];
+  const available = invalidSlots.size > 0 && snapshot
+    ? autoTargets(snapshot).filter((target) => {
+        if (used.has(targetKey(target))) return false;
+        if (target.kind === 'agent') return !usedAgents.has(target.id);
+        const group = knownGroups.find((candidate) => candidate.id === target.id);
+        return !group || !group.agentIds.some((id) => usedAgents.has(id));
+      })
+    : [];
+  let cursor = 0;
   return PANEL_SLOTS.map((slot) => {
     const panel = panels.find((candidate) => candidate.slot === slot);
+    if (!panel?.target && invalidSlots.has(slot)) {
+      return { slot, panelId: `auto-${slot}`, target: available[cursor++] ?? null };
+    }
     return {
       slot,
       panelId: panel?.id ?? `empty-${slot}`,
