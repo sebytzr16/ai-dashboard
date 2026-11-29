@@ -113,10 +113,15 @@ function addTokens(target: Tokens, record: UsageRecord): Tokens {
   return mergeTokens(target, record);
 }
 
+/** True when a token record carries no count at all, whether or not it was observed. */
+function hasNoTokenCounts(tokens: Tokens): boolean {
+  return tokens.input === null && tokens.output === null && tokens.cacheRead === null &&
+    tokens.cacheWrite === null && tokens.reasoning === null;
+}
+
 /** The additive identity: no observation at all, as opposed to a member that reported an unknown count. */
 function isEmptyTokens(tokens: Tokens): boolean {
-  return tokens.asOf === null && tokens.input === null && tokens.output === null &&
-    tokens.cacheRead === null && tokens.cacheWrite === null && tokens.reasoning === null;
+  return tokens.asOf === null && hasNoTokenCounts(tokens);
 }
 
 function mergeTokens(target: Tokens, extra: Tokens): Tokens {
@@ -126,7 +131,9 @@ function mergeTokens(target: Tokens, extra: Tokens): Tokens {
   if (isEmptyTokens(extra)) return target;
   const targetEmpty = isEmptyTokens(target);
   // Once any member is unknown, the sum is unknown. Do not let a later known member revive it.
-  const unknown = extra.quality === 'unavailable' || (!targetEmpty && target.quality === 'unavailable');
+  // An all-null observation stays unknown even when its source claims `exact` quality.
+  const unknown = extra.quality === 'unavailable' || hasNoTokenCounts(extra) ||
+    (!targetEmpty && target.quality === 'unavailable');
   if (unknown) {
     return {
       input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null,
@@ -947,15 +954,22 @@ export class Projection {
 
   /**
    * The projection's own samples (per-agent context, provider/model aggregates) are kept
-   * first; the aggregator's series are trimmed from the front so their newest points win.
-   * This reserves the headroom the aggregator budget was designed for.
+   * first; the aggregator's series are trimmed by the oldest `periodEnd` so a late or
+   * out-of-order delivery cannot displace newer points. This reserves the headroom the
+   * aggregator budget was designed for.
    */
   private boundSamples(computed: readonly MetricSample[], external: readonly MetricSample[]): MetricSample[] {
     const reserved = computed.length > MAX_SAMPLES
       ? computed.slice(computed.length - MAX_SAMPLES)
       : computed;
     const room = Math.max(0, MAX_SAMPLES - reserved.length);
-    const keptExternal = external.length > room ? external.slice(external.length - room) : external;
+    const keptExternal = external.length > room
+      ? [...external]
+        .sort((left, right) =>
+          (timestampMs(left.periodEnd) ?? Number.NEGATIVE_INFINITY) -
+          (timestampMs(right.periodEnd) ?? Number.NEGATIVE_INFINITY))
+        .slice(external.length - room)
+      : external;
     return [...reserved, ...keptExternal];
   }
 }

@@ -3,7 +3,9 @@ import { MetricAggregator } from '../../src/metrics/MetricAggregator.js';
 import { DEMO_PRICE_TABLE } from '../../src/metrics/demoPrices.js';
 import { normalizedEvent, resetIds, usagePayload } from './helpers.js';
 
-const BASE = Date.parse('2026-11-28T00:00:00.000Z');
+// read() prunes against wall-clock time, so observed timestamps must stay inside the
+// default bucket window instead of being a fixed date that ages out of it.
+const BASE = Date.now() - 60_000;
 const DEFAULT_WS = 'ws:series';
 
 interface UsageOptions {
@@ -194,6 +196,59 @@ describe('baseline eviction', () => {
     expect(deltas).toContain(1);
     // Evicting the live baseline would count the full 102-token counter again.
     expect(deltas).not.toContain(102);
+  });
+});
+
+describe('totals eviction', () => {
+  it('refreshes a live totals key so the estimated cost keeps it when the cap is exceeded', () => {
+    resetIds();
+    const aggregator = new MetricAggregator();
+    const price = DEMO_PRICE_TABLE['deepseek-v4.1-flash']!;
+    aggregator.apply(usage({
+      agentId: 'a1', sequence: 1, offsetMs: 0, mode: 'delta', usageKey: 'live:0', counterEpoch: 'e1',
+      input: 1000, model: 'deepseek-v4.1-flash',
+    }));
+    for (let index = 1; index <= 15; index++) {
+      aggregator.apply(usage({
+        agentId: 'a1', sequence: index + 1, offsetMs: index * 1000, mode: 'delta', usageKey: `other:${index}`,
+        counterEpoch: 'e1', input: 10, model: 'deepseek-v4.1-flash',
+      }));
+    }
+    // Refresh the live key while at the 16-key cap; insertion order must move it to the end.
+    aggregator.apply(usage({
+      agentId: 'a1', sequence: 17, offsetMs: 16_000, mode: 'delta', usageKey: 'live:0', counterEpoch: 'e1',
+      input: 1000, model: 'deepseek-v4.1-flash',
+    }));
+    // A new key exceeds the cap and must evict an idle total, not the live one.
+    aggregator.apply(usage({
+      agentId: 'a1', sequence: 18, offsetMs: 17_000, mode: 'delta', usageKey: 'other:16', counterEpoch: 'e1',
+      input: 10, model: 'deepseek-v4.1-flash',
+    }));
+
+    const { samples } = aggregator.read();
+    const cost = samples.find((sample) =>
+      sample.metric === 'cost' && sample.scope.kind === 'agent' && sample.scope.id === 'a1');
+    // live (2000) plus fifteen other keys (150); losing the live total would price only 160 tokens.
+    expect(cost?.measurement.value).toBeCloseTo((2150 * price.inputPerMillion) / 1_000_000, 8);
+  });
+});
+
+describe('wall-clock pruning', () => {
+  it('drops an expired pending bucket once an agent stops reporting, without another event', () => {
+    resetIds();
+    const aggregator = new MetricAggregator(2, 120);
+    const stoppedAt = Date.now() - 120_000;
+    aggregator.apply(normalizedEvent('metric.usage', usagePayload('delta', { inputTokens: 10 }), {
+      agentId: 'a1',
+      hostSequence: 1,
+      workSessionId: DEFAULT_WS,
+      observedTimestamp: new Date(stoppedAt).toISOString(),
+    }));
+
+    // The series' own latest bucket is a minute old, so only wall-clock time can expire it.
+    const { samples } = aggregator.read();
+    expect(samples).toEqual([]);
+    expect(aggregator.count()).toBe(0);
   });
 });
 

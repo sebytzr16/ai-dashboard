@@ -498,6 +498,26 @@ describe('group aggregates', () => {
     expect(aggregate.tokensPerSecond.value).toBe(3);
   });
 
+  it('counts group members missing from the snapshot as unreported for rate and context', () => {
+    // The group still declares w3, but the snapshot no longer lists it: a present member
+    // must not stand in for the missing one.
+    const agents = [agent('w1', 'active', 'lead'), agent('w2', 'active', 'lead')];
+    const groups: AgentGroup[] = [
+      { id: 'group:lead', name: 'Lead team', agentIds: ['w1', 'w2', 'w3'], runtimeSessionIds: [] },
+    ];
+    useDashboard.getState().applySnapshot(makeSnapshot({
+      agents,
+      groups,
+      rollups: [
+        agentRollup('w1', { tokens: 10, rate: 1, context: { used: 100_000, max: 200_000 } }),
+        agentRollup('w2', { tokens: 10, rate: 1, context: { used: 120_000, max: 200_000 } }),
+      ],
+    }));
+    const aggregate = selectGroupAggregate(useDashboard.getState(), 'group:lead');
+    expect(aggregate.tokensPerSecond).toEqual({ value: null, quality: 'unavailable' });
+    expect(aggregate.context).toBeNull();
+  });
+
   it('keeps unknown values null instead of zero', () => {
     const agents = [agent('w1', 'idle', 'lead'), agent('w2', 'idle', 'lead')];
     const groups: AgentGroup[] = [

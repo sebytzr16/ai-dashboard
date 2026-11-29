@@ -21,7 +21,7 @@ function externalSample(index: number): MetricSample {
 }
 
 describe('snapshot sample headroom', () => {
-  it('keeps every projection context sample and trims aggregator samples from the front', () => {
+  it('keeps every projection context sample and trims aggregator samples by oldest periodEnd', () => {
     resetIds();
     const projection = new Projection();
     projection.reset(WS);
@@ -31,7 +31,8 @@ describe('snapshot sample headroom', () => {
         agentId: `agent-${index}`, hostSequence: index + 1,
       }));
     }
-    const external = Array.from({ length: 600 }, (_, index) => externalSample(index));
+    // Delivered newest-first so array position and periodEnd disagree.
+    const external = Array.from({ length: 600 }, (_, index) => externalSample(599 - index));
 
     const snapshot = projection.snapshot(null, [], external);
 
@@ -41,7 +42,7 @@ describe('snapshot sample headroom', () => {
       sample.metric === 'context.percent' && sample.agentId === 'agent-0')).toBe(true);
     const kept = snapshot.samples.filter((sample) => sample.metric === 'agg:test');
     expect(kept).toHaveLength(SAMPLE_CAP - agentCount);
-    // Aggregator samples are trimmed from the front, so the newest ones survive.
+    // Trimming follows periodEnd, not the array front, so the newest samples survive.
     expect(kept[0]?.measurement.value).toBe(600 - kept.length);
     expect(kept[kept.length - 1]?.measurement.value).toBe(599);
   });

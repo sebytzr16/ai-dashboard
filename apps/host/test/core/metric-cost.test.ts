@@ -3,7 +3,9 @@ import { MetricAggregator } from '../../src/metrics/MetricAggregator.js';
 import { DEMO_PRICE_NOTE, DEMO_PRICE_TABLE } from '../../src/metrics/demoPrices.js';
 import { normalizedEvent, resetIds, usagePayload } from './helpers.js';
 
-const BASE = Date.parse('2026-11-28T00:00:00.000Z');
+// read() prunes against wall-clock time, so observed timestamps must stay inside the
+// default bucket window instead of being a fixed date that ages out of it.
+const BASE = Date.now() - 60_000;
 const WS = 'ws:metrics';
 
 function usage(

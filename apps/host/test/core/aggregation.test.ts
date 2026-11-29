@@ -49,7 +49,7 @@ describe('parent/child aggregation', () => {
 });
 
 describe('unknown member totals', () => {
-  function unknownUsage(agentId: string, sequence: number) {
+  function unknownUsage(agentId: string, sequence: number, quality: 'unavailable' | 'exact' = 'unavailable') {
     return normalizedEvent('metric.usage', {
       usageMode: 'cumulative',
       inputTokens: null,
@@ -59,10 +59,10 @@ describe('unknown member totals', () => {
       reasoningTokens: null,
       usageKey: `turn:${agentId}`,
       counterEpoch: 'e1',
-    }, { agentId, hostSequence: sequence, quality: 'unavailable' });
+    }, { agentId, hostSequence: sequence, quality });
   }
 
-  function snapshotFor(order: readonly ('known' | 'unknown')[]) {
+  function snapshotFor(order: readonly ('known' | 'unknown')[], unknownQuality: 'unavailable' | 'exact' = 'unavailable') {
     resetIds();
     const projection = new Projection();
     projection.reset(WS);
@@ -83,7 +83,7 @@ describe('unknown member totals', () => {
           usageKey: 'turn:a', counterEpoch: 'e1', inputTokens: 1000,
         }), { agentId: 'a', hostSequence: usageSequence }));
       } else {
-        projection.apply(unknownUsage('b', usageSequence));
+        projection.apply(unknownUsage('b', usageSequence, unknownQuality));
       }
     }
     return projection.snapshot(null, []);
@@ -114,6 +114,26 @@ describe('unknown member totals', () => {
       const unknown = rollup(snapshot, 'agent', 'b')?.totalTokens;
       expect(unknown?.value).toBeNull();
       expect(unknown?.quality).toBe('unavailable');
+    });
+  }
+
+  for (const order of [
+    ['known', 'unknown'] as const,
+    ['unknown', 'known'] as const,
+  ]) {
+    it(`treats an all-null member report as unknown even when it claims exact quality (${order.join(' then ')})`, () => {
+      const snapshot = snapshotFor(order, 'exact');
+      for (const [kind, id] of [
+        ['group', 'group:lead'],
+        ['project', 'project:1'],
+        ['workSession', WS],
+      ] as const) {
+        const value = rollup(snapshot, kind, id)?.totalTokens;
+        expect(value?.value).toBeNull();
+        expect(value?.quality).toBe('unavailable');
+      }
+      // The known member still reports its own total; only the aggregate stays unknown.
+      expect(rollup(snapshot, 'agent', 'a')?.totalTokens).toMatchObject({ value: 1000, quality: 'exact' });
     });
   }
 });

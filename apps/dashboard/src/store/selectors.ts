@@ -237,6 +237,7 @@ export function groupAggregate(
   }
 
   const agentIds = new Set((snapshot?.agents ?? []).map((agent) => agent.id));
+  const memberCount = group.agentIds.length;
   const memberIds = group.agentIds.filter((id) => agentIds.has(id));
   const rollups = new Map<string, MetricRollup>(
     (snapshot?.rollups ?? []).map((rollup) => [`${rollup.scope.kind}:${rollup.scope.id}`, rollup]),
@@ -244,7 +245,7 @@ export function groupAggregate(
   const totalTokens = groupTotalTokens(rollups.get(`group:${group.id}`), memberIds, rollups);
 
   let rate = 0;
-  let rateKnown = memberIds.length > 0;
+  let rateCount = 0;
   let rateQuality: Quality = 'exact';
   let usedSum = 0;
   let maxSum = 0;
@@ -256,10 +257,9 @@ export function groupAggregate(
     const seriesRate = lastSeriesValue(state.series[seriesKey('agent', id, METRIC_NAMES.tokensPerSecond)] ?? EMPTY_POINTS);
     const rollupRate = rollup?.tokensPerSecond.value ?? null;
     const memberRate = seriesRate ?? rollupRate;
-    if (memberRate === null) {
-      rateKnown = false;
-    } else {
+    if (memberRate !== null) {
       rate += memberRate;
+      rateCount += 1;
       const rollupQuality = rollup?.tokensPerSecond.quality;
       rateQuality = worstQuality(
         rateQuality,
@@ -275,10 +275,12 @@ export function groupAggregate(
     }
   }
 
+  // A member the group declares but the snapshot no longer lists is unreported, not zero.
+  const rateKnown = memberCount > 0 && rateCount === memberCount;
   // A partial average would present three of five members as the whole group, so the
-  // group context stays unavailable until every member reports used and capacity.
-  const context: ContextUsage | null = memberIds.length > 0 &&
-    contextCount === memberIds.length && maxSum > 0
+  // group context stays unavailable until every declared member reports used and capacity.
+  const context: ContextUsage | null = memberCount > 0 &&
+    contextCount === memberCount && maxSum > 0
     ? {
         used: usedSum / contextCount,
         max: maxSum / contextCount,
