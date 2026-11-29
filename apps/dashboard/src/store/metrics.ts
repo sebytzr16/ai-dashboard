@@ -1,0 +1,94 @@
+import type { Id, MetricSample, MetricScope } from '@aidash/contracts';
+
+/** One plotted metric observation. `t` is epoch milliseconds, `v` a finite value. */
+export interface MetricPoint {
+  t: number;
+  v: number;
+}
+
+/**
+ * Metric names produced by the host rollups. The host emits `MetricSample.metric`
+ * strings; these are the names the dashboard renders. Unknown names are ignored
+ * by the built-in charts and remain available in `state.samples`.
+ */
+export const METRIC_NAMES = {
+  totalTokens: 'totalTokens',
+  inputTokens: 'inputTokens',
+  outputTokens: 'outputTokens',
+  tokensPerSecond: 'tokensPerSecond',
+  contextUsedTokens: 'contextUsedTokens',
+  contextMaxTokens: 'contextMaxTokens',
+  cost: 'cost',
+  activeAgents: 'activeAgents',
+  requests: 'requests',
+  errors: 'errors',
+} as const;
+
+export type MetricName = (typeof METRIC_NAMES)[keyof typeof METRIC_NAMES] | (string & {});
+
+export function scopeKey(scope: MetricScope): string {
+  return `${scope.kind}:${scope.id}`;
+}
+
+/** Series key used by the store. Components can build it from `kind`/`id` without a scope object. */
+export function seriesKey(kind: MetricScope['kind'], id: Id, metric: string): string {
+  return `${metric}|${kind}:${id}`;
+}
+
+export function metricKey(sample: MetricSample): string {
+  return seriesKey(sample.scope.kind, sample.scope.id, sample.metric);
+}
+
+function sampleTime(sample: MetricSample): number {
+  const parsed = Date.parse(sample.periodEnd);
+  return Number.isFinite(parsed) ? parsed : Date.parse(sample.periodStart);
+}
+
+function sortAndTrim(points: MetricPoint[], limit: number): MetricPoint[] {
+  points.sort((a, b) => a.t - b.t);
+  return points.length > limit ? points.slice(-limit) : points;
+}
+
+/** Samples with unavailable values are skipped so charts show a real gap, never a zero. */
+export function pointsFromSamples(samples: readonly MetricSample[], limit: number): MetricPoint[] {
+  const byTime = new Map<number, number>();
+  for (const sample of samples) {
+    const value = sample.measurement.value;
+    if (value === null || !Number.isFinite(value)) continue;
+    const time = sampleTime(sample);
+    if (!Number.isFinite(time)) continue;
+    byTime.set(time, value);
+  }
+  return sortAndTrim([...byTime].map(([t, v]) => ({ t, v })), limit);
+}
+
+/** Append-only merge that keeps the previous array identity when no new point lands. */
+export function appendPoints(
+  previous: readonly MetricPoint[] | undefined,
+  samples: readonly MetricSample[],
+  limit: number,
+): readonly MetricPoint[] {
+  const incoming = pointsFromSamples(samples, limit);
+  if (!incoming.length) return previous ?? [];
+  const byTime = new Map<number, number>();
+  for (const point of previous ?? []) byTime.set(point.t, point.v);
+  for (const point of incoming) byTime.set(point.t, point.v);
+  return sortAndTrim([...byTime].map(([t, v]) => ({ t, v })), limit);
+}
+
+/** Rebuild the whole series index from a snapshot. Used when a snapshot replaces client state. */
+export function buildSeries(
+  samples: readonly MetricSample[],
+  limit: number,
+): Record<string, MetricPoint[]> {
+  const grouped = new Map<string, MetricSample[]>();
+  for (const sample of samples) {
+    const key = metricKey(sample);
+    const bucket = grouped.get(key);
+    if (bucket) bucket.push(sample);
+    else grouped.set(key, [sample]);
+  }
+  const series: Record<string, MetricPoint[]> = {};
+  for (const [key, bucket] of grouped) series[key] = pointsFromSamples(bucket, limit);
+  return series;
+}
