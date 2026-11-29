@@ -9,6 +9,8 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 export const FULLSCREEN_STORAGE_KEY = 'aidash.fullscreen';
 export const KEEP_AWAKE_STORAGE_KEY = 'aidash.keepAwake';
 
+const storedFlagOverrides = new Map<string, boolean>();
+
 export const WAKE_LOCK_HTTP_NOTE = 'Not available on plain HTTP — on the tablet enable Developer options › Stay awake, '
   + 'or open the dashboard over USB (localhost).';
 
@@ -23,6 +25,7 @@ function localStore(): Storage | null {
 
 /** Reads a '1'/'0' flag; anything else (missing, blocked storage) yields `fallback`. */
 export function readStoredFlag(key: string, fallback: boolean): boolean {
+  if (storedFlagOverrides.has(key)) return storedFlagOverrides.get(key)!;
   try {
     const raw = localStore()?.getItem(key);
     if (raw === '1') return true;
@@ -35,9 +38,15 @@ export function readStoredFlag(key: string, fallback: boolean): boolean {
 
 export function writeStoredFlag(key: string, value: boolean): void {
   try {
-    localStore()?.setItem(key, value ? '1' : '0');
+    const storage = localStore();
+    if (!storage) {
+      storedFlagOverrides.set(key, value);
+      return;
+    }
+    storage.setItem(key, value ? '1' : '0');
+    storedFlagOverrides.delete(key);
   } catch {
-    // A refused write keeps the in-memory choice for this visit only; nothing to surface.
+    storedFlagOverrides.set(key, value);
   }
 }
 
@@ -109,13 +118,18 @@ export function useFullscreen(): FullscreenControls {
 
   useEffect(() => {
     setSupported(canEnterFullscreen());
-    const sync = (): void => setActive(isFullscreenActive());
-    sync();
+    const sync = (): void => {
+      const fullscreen = isFullscreenActive();
+      writeStoredFlag(FULLSCREEN_STORAGE_KEY, fullscreen);
+      setActive(fullscreen);
+    };
+    setActive(isFullscreenActive());
     document.addEventListener('fullscreenchange', sync);
 
     let pendingGesture = readStoredFlag(FULLSCREEN_STORAGE_KEY, false) && !isFullscreenActive();
-    const onFirstPointer = (): void => {
+    const onFirstPointer = (event: PointerEvent): void => {
       if (!pendingGesture) return;
+      if (event.target instanceof Element && event.target.closest('[data-fullscreen-toggle]')) return;
       pendingGesture = false;
       window.removeEventListener('pointerdown', onFirstPointer, true);
       void requestAppFullscreen().then((entered) => {
@@ -222,11 +236,14 @@ export function useWakeLock(enabled: boolean): WakeLockStatus {
     }
     let cancelled = false;
     let sentinel: WakeLockSentinel | null = null;
+    let requesting = false;
 
     const acquire = async (): Promise<void> => {
-      if (cancelled || sentinel || document.visibilityState !== 'visible') return;
+      if (cancelled || sentinel || requesting || document.visibilityState !== 'visible') return;
+      requesting = true;
       try {
         const next = await navigator.wakeLock.request('screen');
+        requesting = false;
         if (cancelled) {
           releaseQuietly(next);
           return;
@@ -239,6 +256,7 @@ export function useWakeLock(enabled: boolean): WakeLockStatus {
           setWakeLockActive(false);
         });
       } catch {
+        requesting = false;
         // Chrome rejects when the page is hidden, low on battery or the feature is blocked.
         if (!cancelled) setWakeLockActive(false);
       }

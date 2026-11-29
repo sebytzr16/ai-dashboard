@@ -64,6 +64,7 @@ export function FullscreenButton() {
   return (
     <IconButton
       label={active ? 'Exit full screen' : 'Enter full screen'}
+      data-fullscreen-toggle
       onClick={toggle}
     >
       {active ? <Minimize2 size={19} aria-hidden="true" /> : <Maximize2 size={19} aria-hidden="true" />}

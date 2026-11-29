@@ -7,7 +7,7 @@ import { act } from 'react-dom/test-utils';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { FullscreenButton } from '../../src/app/AppShell';
-import { useWakeLock } from '../../src/lib/kiosk';
+import { readKeepAwakePreference, useWakeLock, writeKeepAwakePreference } from '../../src/lib/kiosk';
 import { SessionCard } from '../../src/screens/settings/cards/SessionCard';
 import { settingsFixture } from '../settings/fixtures';
 
@@ -69,6 +69,7 @@ function installMatchMedia(matches: (query: string) => boolean = () => false): v
 interface WakeLockMock {
   request: ReturnType<typeof vi.fn>;
   releaseHandlers: (() => void)[];
+  sentinel: { release: ReturnType<typeof vi.fn> };
 }
 
 function installWakeLock(secure = true): WakeLockMock {
@@ -87,7 +88,7 @@ function installWakeLock(secure = true): WakeLockMock {
   const request = vi.fn(async () => sentinel);
   Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: { request } });
   Object.defineProperty(window, 'isSecureContext', { configurable: true, get: () => secure });
-  return { request, releaseHandlers };
+  return { request, releaseHandlers, sentinel };
 }
 
 let container: HTMLDivElement;
@@ -199,16 +200,41 @@ describe('fullscreen toggle', () => {
     window.localStorage.setItem('aidash.fullscreen', '1');
     await render(<FullscreenButton />);
     expect(fs.requests).toBe(0);
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
 
     await act(async () => {
       document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
     });
     expect(fs.requests).toBe(1);
+    expect(removeSpy).toHaveBeenCalledWith('pointerdown', expect.any(Function), true);
 
     await act(async () => {
       document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
     });
     expect(fs.requests).toBe(1);
+  });
+
+  it('does not treat the fullscreen button tap as the re-entry gesture', async () => {
+    const fs = installFullscreen(true);
+    installMatchMedia();
+    window.localStorage.setItem('aidash.fullscreen', '1');
+    await render(<FullscreenButton />);
+    await act(async () => {
+      buttonByLabel('Enter full screen')?.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(fs.requests).toBe(0);
+  });
+
+  it('syncs a fullscreen exit performed outside the toggle to storage', async () => {
+    const fs = installFullscreen(true);
+    installMatchMedia();
+    window.localStorage.setItem('aidash.fullscreen', '1');
+    await render(<FullscreenButton />);
+    fs.element = document.documentElement;
+    document.dispatchEvent(new Event('fullscreenchange'));
+    fs.element = null;
+    document.dispatchEvent(new Event('fullscreenchange'));
+    expect(window.localStorage.getItem('aidash.fullscreen')).toBe('0');
   });
 
   it('does not re-enter when the stored preference is off', async () => {
@@ -258,6 +284,35 @@ describe('screen wake lock', () => {
     await render(<WakeProbe enabled={false} />);
     expect(wake.request).not.toHaveBeenCalled();
   });
+
+  it('releases the lock on unmount and when disabled', async () => {
+    const wake = installWakeLock(true);
+    let visibility: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    await render(<WakeProbe enabled />);
+    const sentinel = await wake.request.mock.results[0]!.value;
+    await act(async () => { root.unmount(); });
+    expect(sentinel.release).toHaveBeenCalledTimes(1);
+
+    root = createRoot(container);
+    await render(<WakeProbe enabled />);
+    const secondSentinel = await wake.request.mock.results[1]!.value;
+    await render(<WakeProbe enabled={false} />);
+    // The mock hands out one shared sentinel: one release from the unmount above, one now.
+    expect(secondSentinel.release).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not issue concurrent wake lock requests', async () => {
+    const wake = installWakeLock(true);
+    let resolveRequest!: (sentinel: typeof wake.sentinel) => void;
+    wake.request.mockImplementation(() => new Promise((resolve) => { resolveRequest = resolve; }));
+    let visibility: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    await render(<WakeProbe enabled />);
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(wake.request).toHaveBeenCalledTimes(1);
+    await act(async () => { resolveRequest(wake.sentinel); });
+  });
 });
 
 describe('settings display rows', () => {
@@ -282,6 +337,12 @@ describe('settings display rows', () => {
     await click(toggle as HTMLButtonElement);
     expect(window.localStorage.getItem('aidash.keepAwake')).toBe('0');
     expect(toggle?.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('keeps the in-memory preference when storage refuses writes', () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
+    writeKeepAwakePreference(false);
+    expect(readKeepAwakePreference()).toBe(false);
   });
 });
 
