@@ -3,10 +3,19 @@ import { join } from 'node:path';
 import fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
-import type { AdapterHealthPayload, DashboardSettings, StartWorkSessionRequest } from '@aidash/contracts';
+import { STREAM_PATH } from '@aidash/contracts';
+import type {
+  AdapterHealthPayload, Connection, DashboardSettings, IntegrationDetectionView, StartWorkSessionRequest,
+} from '@aidash/contracts';
 import { AuthService } from './auth/AuthService.js';
-import { DEFAULT_BIND_ADDRESS, DEFAULT_PORT } from './app/config.js';
+import { DEFAULT_BIND_ADDRESS, DEFAULT_PORT, resolveMode } from './app/config.js';
 import type { AppConfig } from './app/config.js';
+import { AdapterRegistry, registerBuiltInAdapters } from './adapters/registry.js';
+import { DiscoveryService } from './discovery/DiscoveryService.js';
+import { GitWatcher } from './git/GitWatcher.js';
+import { ResourceSampler } from './hardware/ResourceSampler.js';
+import { SettingsService } from './settings/SettingsService.js';
+import { primaryLanAddress } from './settings/LanInterfaces.js';
 import { EventBus } from './events/EventBus.js';
 import { EventStore } from './events/EventStore.js';
 import { Projection } from './state/Projection.js';
@@ -28,28 +37,33 @@ import { registerSettingsRoutes } from './app/routes/settings.js';
 import { registerPairingRoutes } from './app/routes/pairing.js';
 import { registerStreamRoutes } from './app/routes/stream.js';
 
-const DEMO_SETTINGS: DashboardSettings = {
-  privacyMode: false, captureContent: false, retainAnonymousAggregates: false, resourceSampling: false,
-  lanEnabled: false, panels: [
-    { id: 'panel:1', slot: 1, target: null }, { id: 'panel:2', slot: 2, target: null },
-    { id: 'panel:3', slot: 3, target: null }, { id: 'panel:4', slot: 4, target: null },
-  ],
-  alertSound: false, suppressedAlertRules: [],
-};
-
 const ALERT_SWEEP_MS = 15_000;
+const GIT_SYNC_MS = 5_000;
+/** Routes that must work before a device is paired. */
+const PUBLIC_API_PATHS = new Set(['/api/v1/health', '/api/v1/pair/complete']);
+
+function rejectsWildcardBind(address: string | undefined): boolean {
+  return address === '0.0.0.0' || address === '::' || address === '::0';
+}
 
 export async function buildApp(config: AppConfig = {}) {
-  if ((config.bindAddress ?? DEFAULT_BIND_ADDRESS) !== DEFAULT_BIND_ADDRESS) {
-    throw new Error('LAN binding requires device pairing support');
+  if (rejectsWildcardBind(config.bindAddress)) {
+    throw new Error('A wildcard listen address is not allowed; bind a specific interface');
   }
-  const mode = config.mode ?? 'demo';
+  const mode = config.mode ?? resolveMode();
   const app = fastify({ logger: false, bodyLimit: 16_384 });
   const port = config.port ?? DEFAULT_PORT;
+  const settingsService = config.settings ?? new SettingsService(config.dataDir !== undefined ? { dataDir: config.dataDir } : {});
+  let currentSettings: DashboardSettings = settingsService.read();
   const auth = new AuthService(config.allowedOrigins ?? [
     `http://127.0.0.1:${port}`, `http://localhost:${port}`,
     'http://127.0.0.1:5173', 'http://localhost:5173',
-  ]);
+  ], {
+    ...(config.dataDir !== undefined ? { dataDir: config.dataDir } : {}),
+    port,
+    allowLoopbackWithoutToken: () => settingsService.read().allowLoopbackWithoutToken,
+    lanAddress: () => settingsService.read().lanInterface ?? primaryLanAddress(),
+  });
   const store = new EventStore();
   const projection = new Projection(config.stalenessMs);
   projection.setMode(mode);
@@ -61,8 +75,9 @@ export async function buildApp(config: AppConfig = {}) {
   const content = new ContentStore(1_048_576, 256, 16_384,
     (id) => sessions.accepts(id) && (sessions.current()?.captureContent ?? false));
   const mock = new MockSource(config.demoScenario);
+  const discovery = new DiscoveryService();
+  const registry = new AdapterRegistry((adapterId, health) => diagnostics.reportAdapter(adapterId, health));
   let hub: RealtimeHub | null = null;
-  const settings: DashboardSettings = { ...DEMO_SETTINGS, captureContent: false };
 
   const bus = new EventBus((id) => sessions.accepts(id), (event) => {
     store.append(event);
@@ -71,7 +86,7 @@ export async function buildApp(config: AppConfig = {}) {
     if (event.type === 'adapter.health') {
       diagnostics.reportAdapter(event.source.connectionId, event.payload as AdapterHealthPayload);
     }
-    for (const alert of alerts.evaluate(event, settings)) {
+    for (const alert of alerts.evaluate(event, currentSettings)) {
       projection.applyAlert(alert);
       hub?.publishAlert(alert, event.hostSequence);
     }
@@ -87,23 +102,118 @@ export async function buildApp(config: AppConfig = {}) {
     () => metrics.read().samples,
   );
 
-  let stopDemo: (() => void) | undefined;
   let sourceAbort: AbortController | undefined;
+  let stopDemo: (() => void) | undefined;
   let sweepTimer: NodeJS.Timeout | undefined;
+  let gitTimer: NodeJS.Timeout | undefined;
+  let gitStop: (() => void) | undefined;
+  let gitRootsKey = '';
+  let sampler: ResourceSampler | null = null;
+  let samplerStop: (() => void) | undefined;
+  let samplerSessionId: string | null = null;
+  let adaptersRegistered = false;
 
-  async function startDemo(options: StartWorkSessionRequest = {}): Promise<void> {
-    const session = sessions.start(options);
+  function resetSessionState(session: { id: string; captureContent: boolean }): void {
     store.reset(session.id);
     projection.reset(session.id);
     metrics.purge(session.id);
     alerts.purge(session.id);
-    sourceAbort = new AbortController();
+  }
+
+  async function startMock(session: { id: string; startedAt: string; captureContent: boolean }, signal: AbortSignal): Promise<void> {
     await mock.connect({
       workSessionId: session.id, connectionId: 'mock:demo', captureContent: session.captureContent,
-      boundary: { startedAt: session.startedAt, sourceCursor: null }, signal: sourceAbort.signal,
+      boundary: { startedAt: session.startedAt, sourceCursor: null }, signal,
     });
     stopDemo = await mock.subscribe((event) => bus.enqueue(event));
     bus.flush();
+  }
+
+  function ensureLiveSources(sessionId: string): void {
+    if (gitTimer) return;
+    gitTimer = setInterval(() => syncGit(sessionId), GIT_SYNC_MS).unref();
+    syncGit(sessionId);
+  }
+
+  function syncGit(workSessionId: string): void {
+    if (!sessions.accepts(workSessionId)) return;
+    const projects = projection.snapshot(sessions.current(), []).projects.filter((project) => project.rootPath);
+    const key = projects.map((project) => `${project.id}:${project.rootPath}`).sort().join('|');
+    if (key === gitRootsKey) return;
+    gitRootsKey = key;
+    gitStop?.();
+    gitStop = undefined;
+    if (projects.length === 0 || !sourceAbort || sourceAbort.signal.aborted) return;
+    const watcher = new GitWatcher();
+    const signal = sourceAbort.signal;
+    void watcher.start(workSessionId, projects, (event) => bus.enqueue(event), signal)
+      .then((stop) => { gitStop = stop; })
+      .catch(() => undefined);
+  }
+
+  function maybeStartSampler(sessionId: string): void {
+    if (mode !== 'live' || !sourceAbort || sourceAbort.signal.aborted) return;
+    if (!settingsService.read().resourceSampling) {
+      samplerStop?.();
+      samplerStop = undefined;
+      sampler = null;
+      samplerSessionId = null;
+      return;
+    }
+    if (samplerStop && samplerSessionId === sessionId) return;
+    samplerStop?.();
+    sampler = sampler ?? new ResourceSampler();
+    samplerSessionId = sessionId;
+    const signal = sourceAbort.signal;
+    void sampler.start(sessionId, (event) => bus.enqueue(event), signal)
+      .then((stop) => { samplerStop = stop; })
+      .catch(() => undefined);
+  }
+
+  async function startLive(session: { id: string; startedAt: string; captureContent: boolean }, signal: AbortSignal): Promise<void> {
+    if (!adaptersRegistered) {
+      adaptersRegistered = true;
+      await registerBuiltInAdapters(registry);
+    }
+    for (const adapterId of registry.ids()) {
+      void registry.supervise(adapterId, async (adapter) => {
+        await adapter.connect({
+          connectionId: `adapter:${adapterId}`,
+          workSessionId: session.id,
+          boundary: { startedAt: session.startedAt, sourceCursor: null },
+          captureContent: session.captureContent,
+          signal,
+        });
+        const unsubscribe = await adapter.subscribe((event) => bus.enqueue(event));
+        return () => unsubscribe();
+      }, { signal, initialDelayMs: 1_000, restartMaxDelayMs: 30_000 });
+    }
+    ensureLiveSources(session.id);
+    maybeStartSampler(session.id);
+  }
+
+  async function startSession(options: StartWorkSessionRequest = {}): Promise<void> {
+    const session = sessions.start(options);
+    resetSessionState(session);
+    sourceAbort = new AbortController();
+    if (mode === 'demo') await startMock(session, sourceAbort.signal);
+    else await startLive(session, sourceAbort.signal);
+  }
+
+  function stopSources(): void {
+    sourceAbort?.abort();
+    sourceAbort = undefined;
+    stopDemo?.();
+    stopDemo = undefined;
+    if (gitTimer) clearInterval(gitTimer);
+    gitTimer = undefined;
+    gitStop?.();
+    gitStop = undefined;
+    gitRootsKey = '';
+    samplerStop?.();
+    samplerStop = undefined;
+    sampler = null;
+    samplerSessionId = null;
   }
 
   function publishBoundary(closed?: { id: string; at: string }): void {
@@ -111,15 +221,20 @@ export async function buildApp(config: AppConfig = {}) {
   }
 
   function sweepAlerts(): void {
-    for (const alert of alerts.sweep(projection.agentList(), settings)) {
+    for (const alert of alerts.sweep(projection.agentList(), currentSettings)) {
       projection.applyAlert(alert);
       hub?.publishAlert(alert, store.highWaterMark());
     }
   }
 
+  const unsubscribeSettings = settingsService.onChange(({ current }) => {
+    currentSettings = current;
+    const active = sessions.current();
+    if (active && mode === 'live') maybeStartSampler(active.id);
+  });
+
   sessions.registerPurgeHook('pause', async () => {
-    sourceAbort?.abort();
-    stopDemo?.();
+    stopSources();
     await mock.disconnect();
   });
   sessions.registerPurgeHook('purge', async (session) => {
@@ -145,54 +260,101 @@ export async function buildApp(config: AppConfig = {}) {
     metrics.count() === 0 && alerts.count() === 0);
 
   app.addHook('onRequest', async (request, reply) => {
-    // W2 plugs in here: requireAuth preHandler for HTTP and authorizeUpgrade for the WS route.
-    const authorization = auth.authorize(request);
-    if (!authorization) return reply.code(403).send({ code: 'forbidden', message: 'Request not authorized' });
-    if (request.url.startsWith('/api/')) reply.header('Cache-Control', 'no-store');
+    const path = request.url.split('?')[0] ?? request.url;
+    if (!path.startsWith('/api/')) return;
+    reply.header('Cache-Control', 'no-store');
+    // Health and pairing completion are the only unauthenticated API routes;
+    // pair/complete performs its own Host/Origin and rate-limit checks.
+    if (PUBLIC_API_PATHS.has(path)) return;
+    if (path === STREAM_PATH) {
+      if (!auth.authorizeUpgrade(request)) {
+        return reply.code(403).send({ code: 'forbidden', message: 'Request not authorized' });
+      }
+      return;
+    }
+    const admission = auth.admit(request);
+    if (admission.ok) return;
+    if (admission.status === 429) {
+      return reply.code(429).send({ code: 'rate_limited', message: 'Too many failed attempts; try again later' });
+    }
+    if (admission.status === 401) {
+      return reply.code(401).send({ code: 'unauthorized', message: 'Authentication required' });
+    }
+    return reply.code(403).send({ code: 'forbidden', message: 'Request not authorized' });
   });
   app.addHook('preClose', async () => {
     if (sweepTimer) clearInterval(sweepTimer);
+    unsubscribeSettings();
+    stopSources();
     hub?.close();
   });
   app.addHook('onClose', async () => {
-    sourceAbort?.abort();
-    stopDemo?.();
     await mock.disconnect();
+    await auth.flush();
     await aggregateHistory.close();
   });
 
+  const liveDeps = mode === 'live' ? {
+    detect: async (signal: AbortSignal): Promise<readonly IntegrationDetectionView[]> => {
+      const entries = await discovery.detectDetailed(signal);
+      return entries.map((entry) => ({
+        integrationId: entry.integrationId,
+        found: entry.found,
+        lastSeen: entry.lastSeen,
+        ...(entry.reason ? { reason: entry.reason } : {}),
+      }));
+    },
+    setEnabled: (integrationId: string, enabled: boolean, label?: string): Connection => ({
+      id: `integration:${integrationId}`,
+      integrationId,
+      label: label ?? integrationId,
+      health: diagnostics.adapterHealth(integrationId)
+        ?? { status: enabled ? 'connecting' : 'disconnected', lastEventAt: null },
+    }),
+  } : {};
+
   try {
-    await app.register(websocket, { options: { maxPayload: 4096 } });
+    await app.register(websocket, {
+      options: {
+        maxPayload: 4096,
+        handleProtocols: (protocols: Set<string>) => {
+          const offered = AuthService.subprotocol();
+          return protocols.has(offered) ? offered : false;
+        },
+      },
+    });
     registerHealthRoutes(app, diagnostics, {
-      mode, aggregateHistory: aggregateHistory.enabled,
+      mode,
+      lan: currentSettings.lanEnabled,
+      resourceSampling: currentSettings.resourceSampling,
+      aggregateHistory: aggregateHistory.enabled,
     });
     registerSnapshotRoutes(app, snapshot);
     registerTelemetryRoutes(app, store, snapshot);
-    registerWorkSessionRoutes(app, sessions, startDemo, publishBoundary, {
+    registerWorkSessionRoutes(app, sessions, startSession, publishBoundary, {
       aggregateHistoryEnabled: aggregateHistory.enabled,
     });
-    registerIntegrationRoutes(app, snapshot);
+    registerIntegrationRoutes(app, snapshot, liveDeps);
     registerConversationRoutes(app, content, sessions);
-    registerSettingsRoutes(app, snapshot);
-    registerPairingRoutes(app);
-    registerStreamRoutes(app, hub!);
-    // W8 plugs in here: the adapter registry registers connections and forwards AdapterEvents to bus.enqueue.
+    registerSettingsRoutes(app, snapshot, { settings: settingsService, auth });
+    registerPairingRoutes(app, { auth });
+    registerStreamRoutes(app, hub);
 
     if (config.staticRoot && existsSync(join(config.staticRoot, 'index.html'))) {
       await app.register(fastifyStatic, { root: config.staticRoot });
       app.setNotFoundHandler((request, reply) => {
-        if (request.method === 'GET' &&
-            (/^\/(overview|performance|workflow|timeline|settings)\/?$/.test(request.url) ||
-             /^\/agents\/[^/?]+\/?(?:\?.*)?$/.test(request.url))) return reply.sendFile('index.html');
+        if (request.method === 'GET' && !request.url.startsWith('/api/')) return reply.sendFile('index.html');
         return reply.code(404).send({ code: 'not_found', message: 'Route not found' });
       });
     }
-    if (mode === 'demo') await startDemo();
+    await startSession();
     sweepTimer = setInterval(sweepAlerts, ALERT_SWEEP_MS).unref();
     await app.ready();
     return app;
   } catch (error) {
     if (sweepTimer) clearInterval(sweepTimer);
+    unsubscribeSettings();
+    stopSources();
     hub?.close();
     await app.close();
     throw error;

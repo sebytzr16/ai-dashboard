@@ -110,14 +110,18 @@ function maxNullable(left: number | null, right: number | null): number | null {
 }
 
 function addTokens(target: Tokens, record: UsageRecord): Tokens {
+  return mergeTokens(target, record);
+}
+
+function mergeTokens(target: Tokens, extra: Tokens): Tokens {
   return {
-    input: sumNullable(target.input, record.input),
-    output: sumNullable(target.output, record.output),
-    cacheRead: sumNullable(target.cacheRead, record.cacheRead),
-    cacheWrite: sumNullable(target.cacheWrite, record.cacheWrite),
-    reasoning: sumNullable(target.reasoning, record.reasoning),
-    quality: target.quality === 'unavailable' ? record.quality : worseQuality(target.quality, record.quality),
-    asOf: latestTimestamps([target.asOf, record.asOf]),
+    input: sumNullable(target.input, extra.input),
+    output: sumNullable(target.output, extra.output),
+    cacheRead: sumNullable(target.cacheRead, extra.cacheRead),
+    cacheWrite: sumNullable(target.cacheWrite, extra.cacheWrite),
+    reasoning: sumNullable(target.reasoning, extra.reasoning),
+    quality: target.quality === 'unavailable' ? extra.quality : worseQuality(target.quality, extra.quality),
+    asOf: latestTimestamps([target.asOf, extra.asOf]),
   };
 }
 
@@ -691,7 +695,7 @@ export class Projection {
     let totals: Tokens = { ...EMPTY_TOKENS };
     for (const id of agentIds) {
       if (this.coveredWithin(id, members)) continue;
-      totals = addTokens(totals, this.ownTotals(id));
+      totals = mergeTokens(totals, this.ownTotals(id));
     }
     return totals;
   }

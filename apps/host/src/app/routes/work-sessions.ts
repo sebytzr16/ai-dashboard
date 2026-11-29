@@ -63,7 +63,7 @@ export function registerWorkSessionRoutes(
     if (body?.confirm !== 'DELETE' || typeof body.workSessionId !== 'string' || body.workSessionId !== current.id) {
       return reply.code(400).send({ code: 'invalid_confirmation', message: 'Send confirm:"DELETE" for the current WorkSession' });
     }
-    const confirmation: EndWorkSessionRequest = { workSessionId: current.id, confirm: 'delete-and-reset' };
+    const confirmation: EndWorkSessionRequest = { workSessionId: current.id, confirm: 'DELETE' };
     try {
       const result = await sessions.end(confirmation);
       publishBoundary({ id: result.workSessionId, at: result.closedAt });

@@ -70,7 +70,10 @@ export class MetricAggregator {
     const previous = series.baselines.get(baselineKey);
     let delta = 0;
     if (payload.usageMode === 'cumulative') {
-      delta = previous === undefined ? 0 : Math.max(0, total - previous);
+      // The first cumulative observation of a key is the session's opening value;
+      // count it from the implicit zero baseline so charts are not blank until a
+      // second update arrives. Later updates contribute only their advance.
+      delta = previous === undefined ? total : Math.max(0, total - previous);
       series.baselines.set(baselineKey, Math.max(previous ?? 0, total));
     } else if (payload.usageMode === 'delta') {
       delta = Math.max(0, total);
@@ -98,10 +101,12 @@ export class MetricAggregator {
   /** Rollups are produced by the projection; this module owns the bounded 1 Hz series. */
   read(): { rollups: readonly MetricRollup[]; samples: readonly MetricSample[] } {
     const samples: MetricSample[] = [];
+    // Names match the dashboard store (store/metrics.ts) so Overview charts receive data.
     const kinds: readonly { metric: string; unit: 'tokens' | 'tokens/s' }[] = [
-      { metric: 'tokens', unit: 'tokens' },
-      { metric: 'tokens/s', unit: 'tokens/s' },
+      { metric: 'totalTokens', unit: 'tokens' },
+      { metric: 'tokensPerSecond', unit: 'tokens/s' },
     ];
+    const sessionBuckets = new Map<string, Map<number, Bucket>>();
     for (const series of this.agents.values()) {
       const recent = series.buckets.slice(-this.readLimit);
       for (const bucket of recent) {
@@ -109,7 +114,6 @@ export class MetricAggregator {
         const periodEnd = isoFromSecond(bucket.second + 1);
         const asOf = periodEnd;
         for (const kind of kinds) {
-          const value = kind.unit === 'tokens' ? bucket.tokens : bucket.tokens;
           samples.push({
             workSessionId: series.workSessionId,
             agentId: series.agentId,
@@ -117,12 +121,51 @@ export class MetricAggregator {
             scope: { kind: 'agent', id: series.agentId },
             source: bucket.source,
             measurement: {
-              value,
+              value: bucket.tokens,
               quality: bucket.quality,
               asOf,
               note: kind.unit === 'tokens'
                 ? 'delta tokens observed in one second bucket'
                 : 'derived: tokens per one-second bucket',
+            },
+            unit: kind.unit,
+            periodStart,
+            periodEnd,
+            mode: 'delta',
+          });
+          if (samples.length >= 512) return { rollups: [], samples };
+        }
+        const perSession = sessionBuckets.get(series.workSessionId) ?? new Map<number, Bucket>();
+        const existing = perSession.get(bucket.second);
+        if (existing) {
+          existing.tokens += bucket.tokens;
+          if (qualityRank(bucket.quality) >= qualityRank(existing.quality)) existing.quality = bucket.quality;
+        } else {
+          perSession.set(bucket.second, { ...bucket });
+        }
+        sessionBuckets.set(series.workSessionId, perSession);
+      }
+    }
+    for (const [workSessionId, buckets] of sessionBuckets) {
+      const source = [...this.agents.values()].find((series) => series.workSessionId === workSessionId)?.source;
+      if (!source) continue;
+      const ordered = [...buckets.values()].sort((left, right) => left.second - right.second).slice(-this.readLimit);
+      for (const bucket of ordered) {
+        const periodStart = isoFromSecond(bucket.second);
+        const periodEnd = isoFromSecond(bucket.second + 1);
+        for (const kind of kinds) {
+          samples.push({
+            workSessionId,
+            metric: kind.metric,
+            scope: { kind: 'workSession', id: workSessionId },
+            source,
+            measurement: {
+              value: bucket.tokens,
+              quality: bucket.quality,
+              asOf: periodEnd,
+              note: kind.unit === 'tokens'
+                ? 'derived: sum of agent token deltas in one second bucket'
+                : 'derived: aggregate tokens per one-second bucket',
             },
             unit: kind.unit,
             periodStart,

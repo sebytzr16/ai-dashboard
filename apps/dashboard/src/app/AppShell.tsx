@@ -1,5 +1,5 @@
 import {
-  Activity, Bell, Circle, Clock3, GitFork, LayoutGrid, Loader2, Settings, Wifi, WifiOff,
+  Activity, Bell, Circle, Clock3, Eye, EyeOff, GitFork, LayoutGrid, Loader2, Settings, Wifi, WifiOff,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { MouseEvent, ReactNode } from 'react';
@@ -138,7 +138,7 @@ export function AppShell() {
     if (!targetSessionId || ending) return;
     setEnding(true);
     setEndError(null);
-    const body: EndWorkSessionRequest = { workSessionId: targetSessionId, confirm: 'delete-and-reset' };
+    const body: EndWorkSessionRequest = { workSessionId: targetSessionId, confirm: 'DELETE' };
     try {
       const result = await postJson<EndWorkSessionResponse>('/api/v1/work-sessions/end', body);
       if (result.workSessionId !== targetSessionId) {

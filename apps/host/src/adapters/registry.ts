@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Adapter, AdapterHealthPayload } from '@aidash/contracts';
 import { createClaudeCodeAdapter } from './claude-code/index.js';
 import { createCodexAdapter } from './codex/index.js';
+import { createOpenCodeAdapter } from './opencode/index.js';
 
 export interface RetryOptions { signal: AbortSignal; attempts?: number; initialDelayMs?: number; maxDelayMs?: number }
 
@@ -194,22 +195,7 @@ export async function registerBuiltInAdapters(registry: AdapterRegistry): Promis
   register('claude-code', () => createClaudeCodeAdapter());
   register('codex', () => createCodexAdapter());
 
-  // W8B INTEGRATION POINT — W8b owns ./opencode/.
-  // Once that module exists its intended static registration is exactly:
-  //   import { createOpenCodeAdapter } from './opencode/index.js';
-  // Until then a non-literal, bundler-ignored dynamic import keeps this branch
-  // buildable while resolving to the real factory automatically once it lands.
-  const openCodeSpecifier = ['./opencode', 'index.js'].join('/');
-  try {
-    const module = await import(/* @vite-ignore */ openCodeSpecifier) as { createOpenCodeAdapter?: unknown };
-    if (typeof module.createOpenCodeAdapter !== 'function') throw new Error('missing factory');
-    const createOpenCodeAdapter = module.createOpenCodeAdapter as () => Adapter;
-    register('opencode', createOpenCodeAdapter);
-  } catch {
-    const reason = 'OpenCode adapter module is not available in this build';
-    registry.markUnavailable('opencode', reason);
-    results.push({ adapterId: 'opencode', registered: false, reason });
-  }
+  register('opencode', () => createOpenCodeAdapter());
 
   return results;
 }

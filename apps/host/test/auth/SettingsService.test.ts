@@ -81,7 +81,7 @@ describe('SettingsService', () => {
   it('validates panels strictly and bounds them to four', async () => {
     const panel = (slot: 1 | 2 | 3 | 4) => ({ id: `p${slot}`, slot, target: null });
     await expect(service.update({ panels: [panel(1), panel(2), panel(3), panel(4)] }))
-      .resolves.toMatchObject({ panels: [{ id: 'p1', slot: 1 }] });
+      .resolves.toMatchObject({ panels: [panel(1), panel(2), panel(3), panel(4)] });
     await expect(service.update({ panels: [panel(1), panel(2), panel(3), panel(4), panel(4)] }))
       .rejects.toMatchObject({ field: 'panels' });
     await expect(service.update({ panels: [{ id: 'p1', slot: 5, target: null }] } as never))

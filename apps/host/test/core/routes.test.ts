@@ -1,17 +1,23 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../../src/app.js';
 
 const origin = 'http://127.0.0.1:5173';
 let app: Awaited<ReturnType<typeof buildApp>>;
 let base: string;
+let dataDir: string;
 
 beforeAll(async () => {
-  app = await buildApp({ allowedOrigins: [origin] });
+  dataDir = mkdtempSync(join(tmpdir(), 'aidash-routes-'));
+  app = await buildApp({ allowedOrigins: [origin], mode: 'demo', dataDir });
   base = await app.listen({ host: '127.0.0.1', port: 0 });
 });
 
 afterAll(async () => {
   await app?.close();
+  rmSync(dataDir, { recursive: true, force: true });
 });
 
 const write = (path: string, body: unknown) => fetch(`${base}${path}`, {

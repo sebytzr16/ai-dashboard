@@ -941,8 +941,8 @@ export class MockSource implements Adapter {
   private swarmTick(): void {
     if (this.swarmAgents.length === 0) return;
     const agent = this.swarmAgents[this.rng.int(0, this.swarmAgents.length - 1)]!;
-    const step = this.swarmStep.get(agent.key) ?? 0;
-    this.swarmStep.set(agent.key, step + 1);
+    const step = this.swarmStep.get(agent.spec.key) ?? 0;
+    this.swarmStep.set(agent.spec.key, step + 1);
     const capture = this.captureContent();
     const model = agent.spec.model;
     const cycle = Math.floor(step / 8);

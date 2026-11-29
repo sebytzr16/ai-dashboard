@@ -82,7 +82,19 @@ export function selectAgentSeries(state: DashboardStore, agentId: Id): readonly 
 }
 
 export function selectGroupSeries(state: DashboardStore, groupId: Id): readonly MetricPoint[] {
-  return state.series[seriesKey('group', groupId, METRIC_NAMES.tokensPerSecond)] ?? EMPTY_POINTS;
+  const direct = state.series[seriesKey('group', groupId, METRIC_NAMES.tokensPerSecond)];
+  if (direct) return direct;
+  // The host aggregates at agent granularity; sum member agent series per bucket.
+  const group = selectGroup(state, groupId);
+  if (!group) return EMPTY_POINTS;
+  const byTime = new Map<number, number>();
+  for (const agentId of group.agentIds) {
+    const points = state.series[seriesKey('agent', agentId, METRIC_NAMES.tokensPerSecond)];
+    if (!points) continue;
+    for (const point of points) byTime.set(point.t, (byTime.get(point.t) ?? 0) + point.v);
+  }
+  if (byTime.size === 0) return EMPTY_POINTS;
+  return [...byTime].map(([t, v]) => ({ t, v })).sort((left, right) => left.t - right.t);
 }
 
 export function selectWorkSessionSeries(

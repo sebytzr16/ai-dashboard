@@ -1,4 +1,4 @@
-import { open, writeFile } from 'node:fs/promises';
+import { mkdir, open, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -12,6 +12,7 @@ describe('PathGuard', () => {
     const root = await makeHome('guard');
     const sessionFile = join(root, 'sessions', 'rollout-synthetic.jsonl');
     const authFile = join(root, 'sessions', 'auth.json');
+    await mkdir(join(root, 'sessions'), { recursive: true });
     await writeFile(sessionFile, '{}\n', 'utf8');
     await writeFile(authFile, '{"token":"never-read"}\n', 'utf8');
 

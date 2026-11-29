@@ -1,27 +1,14 @@
 import type {
-  AdapterHealthPayload, Connection, DashboardSnapshot, Id, IntegrationsResponse, Timestamp,
+  AdapterHealthPayload, Connection, DashboardSnapshot, Id, IntegrationDetectionView, IntegrationsResponse,
 } from '@aidash/contracts';
 import type { FastifyInstance } from 'fastify';
 import { DiscoveryService } from '../../discovery/DiscoveryService.js';
-
-export interface IntegrationDetectionView {
-  integrationId: Id;
-  found: boolean;
-  lastSeen: Timestamp | null;
-  reason?: string;
-}
 
 export interface IntegrationRouteDeps {
   /** Host-side discovery. Results are metadata only; absolute paths stay on the host. */
   detect?: (signal: AbortSignal) => Promise<readonly IntegrationDetectionView[]>;
   /** Enable/disable a detected integration without touching any tool configuration. */
   setEnabled?: (integrationId: Id, enabled: boolean, label?: string) => Connection | Promise<Connection>;
-}
-
-export interface IntegrationsView extends IntegrationsResponse {
-  detected: readonly IntegrationDetectionView[];
-  health: Readonly<Record<Id, AdapterHealthPayload>>;
-  discovery: 'ok' | 'degraded' | 'unsupported';
 }
 
 interface ParsedConnectRequest {
@@ -96,7 +83,7 @@ export function registerIntegrationRoutes(
       health: { status: 'degraded', lastEventAt: null, reason: 'Adapter startup requires host wiring' },
     }));
 
-  async function detectEntries(): Promise<{ entries: readonly IntegrationDetectionView[]; discovery: IntegrationsView['discovery'] }> {
+  async function detectEntries(): Promise<{ entries: readonly IntegrationDetectionView[]; discovery: IntegrationsResponse['discovery'] }> {
     if (cachedDetection && Date.now() - cachedDetection.at < DETECTION_TTL_MS) {
       return { entries: cachedDetection.entries, discovery: 'ok' };
     }
@@ -119,7 +106,7 @@ export function registerIntegrationRoutes(
     return { status: 'disconnected', lastEventAt: null, reason: 'Integration detected but not enabled' };
   }
 
-  app.get('/api/v1/integrations', async (): Promise<IntegrationsView> => {
+  app.get('/api/v1/integrations', async (): Promise<IntegrationsResponse> => {
     const view = snapshot();
     const detection = await detectEntries();
     const health: Record<Id, AdapterHealthPayload> = {};

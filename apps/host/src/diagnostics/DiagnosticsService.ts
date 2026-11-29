@@ -17,7 +17,7 @@ function redactReason(reason: string | undefined): string | undefined {
 
 /** Records bounded, redacted diagnostics without raw exception messages or source paths. */
 export class DiagnosticsService {
-  private readonly adapters = new Map<Id, AdapterHealthPayload>();
+  private readonly adapterHealthMap = new Map<Id, AdapterHealthPayload>();
   private degradedSince: string | null = null;
 
   constructor(private readonly version = '0.1.0') {}
@@ -30,12 +30,12 @@ export class DiagnosticsService {
       ...(reason ? { reason } : {}),
       ...(health.retryAt ? { retryAt: health.retryAt } : {}),
     };
-    this.adapters.delete(adapterId);
-    this.adapters.set(adapterId, bounded);
-    while (this.adapters.size > MAX_ADAPTERS) {
-      const oldest = this.adapters.keys().next().value;
+    this.adapterHealthMap.delete(adapterId);
+    this.adapterHealthMap.set(adapterId, bounded);
+    while (this.adapterHealthMap.size > MAX_ADAPTERS) {
+      const oldest = this.adapterHealthMap.keys().next().value;
       if (oldest === undefined) break;
-      this.adapters.delete(oldest);
+      this.adapterHealthMap.delete(oldest);
     }
     if (bounded.status === 'degraded' || bounded.status === 'failed') {
       this.degradedSince ??= new Date().toISOString();
@@ -45,21 +45,21 @@ export class DiagnosticsService {
   }
 
   adapterHealth(adapterId: Id): AdapterHealthPayload | null {
-    return this.adapters.get(adapterId) ?? null;
+    return this.adapterHealthMap.get(adapterId) ?? null;
   }
 
   adapters(): ReadonlyMap<Id, AdapterHealthPayload> {
-    return this.adapters;
+    return this.adapterHealthMap;
   }
 
   health(): HealthResponse {
-    const degraded = [...this.adapters.values()].some(
+    const degraded = [...this.adapterHealthMap.values()].some(
       (health) => health.status === 'degraded' || health.status === 'failed',
     );
     return { status: degraded ? 'degraded' : 'ok', version: this.version, schemaVersion: SCHEMA_VERSION };
   }
 
   count(): number {
-    return this.adapters.size;
+    return this.adapterHealthMap.size;
   }
 }

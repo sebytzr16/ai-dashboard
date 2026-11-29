@@ -161,7 +161,9 @@ describe('OpenCode readonly adapter', () => {
 
     const usageEvent = usage[0];
     if (!usageEvent) throw new Error('missing usage');
-    const usageResult = await adapter.getUsage(usageEvent.runtimeSessionId ?? '');
+    const getUsage = adapter.getUsage;
+    if (!getUsage) throw new Error('adapter must expose getUsage');
+    const usageResult = await getUsage.call(adapter, usageEvent.runtimeSessionId ?? '');
     expect(usageResult).toMatchObject({ usageMode: 'cumulative', inputTokens: 0 });
     controller.abort();
   });

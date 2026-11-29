@@ -457,7 +457,7 @@ export class OpenCodeAdapter implements Adapter {
     const data = row.data;
     if (!data) return;
 
-    if (kind === 'assistant') {
+    if (kind === 'response') {
       const time = record(data.time);
       const tokens = record(data.tokens);
       const completedAt = integerField(time, 'completed')
@@ -465,8 +465,8 @@ export class OpenCodeAdapter implements Adapter {
       if (tokens && completedAt !== null && !this.seenUsage.has(row.id)) {
         remember(this.seenUsage, row.id, row.timeUpdated);
         const cache = record(tokens.cache);
-        const model = stringField(data.modelID) ?? stringField(record(data.model), 'id');
-        const provider = stringField(data.providerID) ?? stringField(record(data.model), 'providerID');
+        const model = stringField(data, 'modelID') ?? stringField(record(data.model), 'id');
+        const provider = stringField(data, 'providerID') ?? stringField(record(data.model), 'providerID');
         const usage: EventPayloads['metric.usage'] = {
           usageMode: 'delta',
           inputTokens: integerField(tokens, 'input'),
@@ -488,7 +488,7 @@ export class OpenCodeAdapter implements Adapter {
       }
       if (completedAt !== null && !this.seenMetadata.has(row.id)) {
         remember(this.seenMetadata, row.id, row.timeUpdated);
-        const model = stringField(data.modelID) ?? stringField(record(data.model), 'id');
+        const model = stringField(data, 'modelID') ?? stringField(record(data.model), 'id');
         const duration = integerField(time, 'completed') !== null && integerField(time, 'created') !== null
           ? (integerField(time, 'completed') ?? 0) - (integerField(time, 'created') ?? 0)
           : null;
@@ -505,7 +505,7 @@ export class OpenCodeAdapter implements Adapter {
           severity: 'info',
         }));
       }
-    } else if (kind === 'user' && !this.seenMetadata.has(row.id)) {
+    } else if (kind === 'prompt' && !this.seenMetadata.has(row.id)) {
       remember(this.seenMetadata, row.id, row.timeUpdated);
       const metadata: EventPayloads['prompt.created'] = { messageId: row.id, redacted: true };
       emit(this.buildEvent('prompt.created', row.sessionId, metadata, connection, {

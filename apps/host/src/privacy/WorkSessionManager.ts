@@ -50,7 +50,7 @@ export class WorkSessionManager {
   /** Marks closing before yielding. Failed cleanup leaves ingestion blocked and permits retry. */
   end(confirmation: EndWorkSessionRequest): Promise<EndWorkSessionResponse> {
     const session = this.session;
-    if (confirmation.confirm !== 'delete-and-reset' || !session || session.id !== confirmation.workSessionId) {
+    if (confirmation.confirm !== 'DELETE' || !session || session.id !== confirmation.workSessionId) {
       return Promise.reject(new Error('WorkSession confirmation does not match'));
     }
     if (this.closing) return this.closing;

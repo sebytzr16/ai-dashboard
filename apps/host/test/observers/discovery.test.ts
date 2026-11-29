@@ -22,7 +22,6 @@ describe('DiscoveryService', () => {
       probed.push(path);
       const known = new Set([
         join(home, '.claude', 'projects'),
-        join(home, '.codex', 'sessions'),
         join(home, '.dsh', 'sessions'),
         join(home, '.local', 'share', 'opencode', 'opencode.db'),
       ]);

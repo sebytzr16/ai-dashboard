@@ -52,5 +52,8 @@ describe('bounded buffers', () => {
     expect(aggregator.count()).toBeLessThanOrEqual(1801);
     const { samples } = aggregator.read();
     expect(samples.length).toBeLessThanOrEqual(512);
+    // The dashboard store reads these exact names (store/metrics.ts).
+    expect(samples.some((sample) => sample.metric === 'tokensPerSecond' && sample.scope.kind === 'agent')).toBe(true);
+    expect(samples.some((sample) => sample.metric === 'totalTokens' && sample.scope.kind === 'workSession')).toBe(true);
   });
 });

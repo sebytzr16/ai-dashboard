@@ -1,7 +1,7 @@
 import type { ConversationPage } from './adapter.js';
 import type { Id, SCHEMA_VERSION, Timestamp } from './common.js';
 import type { Connection, DashboardPanel, Project, ToolIntegration, WorkSession } from './entities.js';
-import type { NormalizedEvent } from './events.js';
+import type { AdapterHealthPayload, NormalizedEvent } from './events.js';
 import type { StreamCursor, StreamGap, StreamWindow } from './protocol.js';
 import type { DashboardSnapshot, MetricRollup, MetricSample, MetricScope } from './snapshot.js';
 
@@ -14,9 +14,20 @@ export interface CapabilitiesResponse {
   resourceSampling: boolean;
   aggregateHistory: boolean;
 }
+/** Host-side discovery result for one integration. Absolute paths never leave the host. */
+export interface IntegrationDetectionView {
+  integrationId: Id;
+  found: boolean;
+  lastSeen: Timestamp | null;
+  reason?: string;
+}
+export type IntegrationDiscoveryState = 'ok' | 'degraded' | 'unsupported';
 export interface IntegrationsResponse {
   integrations: readonly ToolIntegration[];
   connections: readonly Connection[];
+  detected: readonly IntegrationDetectionView[];
+  health: Readonly<Record<Id, AdapterHealthPayload>>;
+  discovery: IntegrationDiscoveryState;
 }
 export interface ConnectIntegrationRequest { integrationId: Id; label?: string; approved: true; setupReference?: string }
 export interface ConnectIntegrationResponse { connection: Connection }
@@ -25,7 +36,7 @@ export interface CurrentWorkSessionResponse { workSession: WorkSession | null }
 export interface StartWorkSessionRequest { captureContent?: boolean; retainAnonymousAggregates?: boolean }
 export interface StartWorkSessionResponse { workSession: WorkSession }
 /** Explicit confirmation bound to the exact session displayed in the confirmation dialog. */
-export interface EndWorkSessionRequest { workSessionId: Id; confirm: 'delete-and-reset' }
+export interface EndWorkSessionRequest { workSessionId: Id; confirm: 'DELETE' }
 export interface EndWorkSessionResponse { workSessionId: Id; closedAt: Timestamp; retainedAnonymousAggregates: boolean }
 export type SnapshotResponse = DashboardSnapshot;
 /** REST encodes lastHostSequence as cursor and workSessionId as its own query parameter. */
@@ -39,13 +50,44 @@ export interface ConversationParams { id: Id }
 export interface ConversationQuery { cursor?: string; limit?: number }
 export type ConversationResponse = ConversationPage;
 
+export const REDUCED_MOTION_VALUES = ['system', 'reduce', 'no-preference'] as const;
+export type ReducedMotionPreference = (typeof REDUCED_MOTION_VALUES)[number];
+
+export interface NotificationSettings {
+  agentErrors: boolean;
+  stalled: boolean;
+  taskCompleted: boolean;
+  contextWarnings: boolean;
+  budgetAlerts: boolean;
+  sound: boolean;
+}
+
+export interface ThresholdSettings {
+  /** Minutes without observed output before a running agent may be flagged. */
+  stallMinutes: number;
+  /** Context usage percentage that raises a warning. */
+  contextWarnPct: number;
+}
+
+/** Complete persisted settings document. Contains no secrets, prompts or credentials. */
 export interface DashboardSettings {
+  lanEnabled: boolean;
+  lanInterface: string | null;
+  port: number;
+  allowLoopbackWithoutToken: boolean;
   privacyMode: boolean;
+  hideProjectNames: boolean;
+  maskCode: boolean;
   captureContent: boolean;
   retainAnonymousAggregates: boolean;
-  resourceSampling: boolean;
-  lanEnabled: boolean;
+  autoDeleteHours: number | null;
+  maxContentMB: number;
+  theme: 'dark';
+  reducedMotion: ReducedMotionPreference;
+  notifications: NotificationSettings;
+  thresholds: ThresholdSettings;
   panels: readonly DashboardPanel[];
+  resourceSampling: boolean;
   alertSound: boolean;
   suppressedAlertRules: readonly Id[];
 }
@@ -57,3 +99,11 @@ export interface PairCompleteRequest { code: string; deviceName: string }
 export interface PairCompleteResponse { deviceId: Id; deviceToken: string }
 export interface PairRevokeRequest { deviceId: Id }
 export interface PairRevokeResponse { deviceId: Id; revoked: true }
+export interface PairedDeviceSummary {
+  deviceId: Id;
+  name: string;
+  createdAt: Timestamp;
+  lastSeen: Timestamp | null;
+}
+export interface PairDevicesResponse { devices: readonly PairedDeviceSummary[] }
+export interface RotateDeviceResponse { deviceId: Id; deviceToken: string }

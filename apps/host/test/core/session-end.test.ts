@@ -58,7 +58,7 @@ describe('WorkSession end race', () => {
     expect(runtime.store.count()).toBe(2);
     expect(runtime.metrics.count()).toBeGreaterThan(0);
 
-    const closing = runtime.sessions.end({ workSessionId: session.id, confirm: 'delete-and-reset' });
+    const closing = runtime.sessions.end({ workSessionId: session.id, confirm: 'DELETE' });
     expect(runtime.sessions.accepts(session.id)).toBe(false);
     expect(runtime.bus.enqueue(agent(session.id, 'e3'))).toBe('inactive');
 
@@ -88,7 +88,7 @@ describe('WorkSession end race', () => {
     resetIds();
     const runtime = wire();
     const session = runtime.sessions.start();
-    await expect(runtime.sessions.end({ workSessionId: 'other', confirm: 'delete-and-reset' }))
+    await expect(runtime.sessions.end({ workSessionId: 'other', confirm: 'DELETE' }))
       .rejects.toThrow('confirmation');
     expect(runtime.sessions.current()?.id).toBe(session.id);
   });

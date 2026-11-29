@@ -1,51 +1,15 @@
-import type { DashboardPanel, Id, PanelTarget } from '@aidash/contracts';
-import { PANEL_TARGET_KINDS } from '@aidash/contracts';
+import type { DashboardPanel, DashboardSettings, Id, NotificationSettings, PanelTarget, ThresholdSettings } from '@aidash/contracts';
+import { PANEL_TARGET_KINDS, REDUCED_MOTION_VALUES } from '@aidash/contracts';
+import type { ReducedMotionPreference } from '@aidash/contracts';
 
-export const REDUCED_MOTION_VALUES = ['system', 'reduce', 'no-preference'] as const;
-export type ReducedMotionPreference = (typeof REDUCED_MOTION_VALUES)[number];
-
-export interface NotificationSettings {
-  agentErrors: boolean;
-  stalled: boolean;
-  taskCompleted: boolean;
-  contextWarnings: boolean;
-  budgetAlerts: boolean;
-  sound: boolean;
-}
-
-export interface ThresholdSettings {
-  /** Minutes without observed output before a running agent may be flagged. */
-  stallMinutes: number;
-  /** Context usage percentage that raises a warning. */
-  contextWarnPct: number;
-}
+export { REDUCED_MOTION_VALUES } from '@aidash/contracts';
+export type { NotificationSettings, ReducedMotionPreference, ThresholdSettings } from '@aidash/contracts';
 
 /**
- * Persisted host settings. Contains no secrets and no prompts. The four legacy
- * fields at the end keep the existing `DashboardSettings` contract response
- * shape (resourceSampling/alertSound/suppressedAlertRules) for older clients.
+ * Persisted host settings. The contract is the single source of truth; the host
+ * keeps the legacy alias name for its internal call sites.
  */
-export interface HostSettings {
-  lanEnabled: boolean;
-  lanInterface: string | null;
-  port: number;
-  allowLoopbackWithoutToken: boolean;
-  privacyMode: boolean;
-  hideProjectNames: boolean;
-  maskCode: boolean;
-  captureContent: boolean;
-  retainAnonymousAggregates: boolean;
-  autoDeleteHours: number | null;
-  maxContentMB: number;
-  theme: 'dark';
-  reducedMotion: ReducedMotionPreference;
-  notifications: NotificationSettings;
-  thresholds: ThresholdSettings;
-  panels: DashboardPanel[];
-  resourceSampling: boolean;
-  alertSound: boolean;
-  suppressedAlertRules: readonly Id[];
-}
+export type HostSettings = DashboardSettings;
 
 export function defaultSettings(): HostSettings {
   return {

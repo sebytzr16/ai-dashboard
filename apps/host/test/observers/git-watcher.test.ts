@@ -51,7 +51,7 @@ describe('GitWatcher', () => {
 
     const startedAt = Date.now();
     writeFileSync(join(repository, 'file.txt'), 'second\nthird\n');
-    await waitFor(() => events.some((event) => event.payload.dirty && event.payload.changedFiles >= 1));
+    await waitFor(() => events.some((event) => event.payload.dirty && (event.payload.changedFiles ?? 0) >= 1));
 
     const dirty = events.find((event) => event.payload.dirty);
     expect(dirty?.payload).toMatchObject({ changedFiles: 1, insertions: 2, deletions: 1 });

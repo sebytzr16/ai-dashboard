@@ -1,14 +1,24 @@
 import type { MockScenario } from '../mock/MockSource.js';
+import type { SettingsService } from '../settings/SettingsService.js';
+
+export type AppMode = 'demo' | 'live';
 
 export interface AppConfig {
-  /** Only a single loopback listener is available until LAN pairing is implemented. */
+  /**
+   * Optional extra listener address. LAN binding is normally driven by settings;
+   * wildcard addresses (0.0.0.0 / ::) are always rejected.
+   */
   bindAddress?: string;
   port?: number;
   allowedOrigins?: readonly string[];
   staticRoot?: string;
   demoScenario?: MockScenario;
-  /** Demo mode starts the synthetic source; live mode waits for the W8 adapter registry. */
-  mode?: 'demo' | 'live';
+  /** Demo starts the synthetic source only; live starts the real adapter registry. Defaults to AIDASH_MODE or 'live'. */
+  mode?: AppMode;
+  /** Private data directory for settings and device identities. */
+  dataDir?: string;
+  /** Shared settings instance (used by the listener to resolve the LAN interface). */
+  settings?: SettingsService;
   /** Opt-in anonymous aggregate retention. Default off. */
   aggregateHistory?: boolean;
   /** SQLite location for aggregate history; ignored unless aggregateHistory is true. */
@@ -17,6 +27,11 @@ export interface AppConfig {
   stalenessMs?: number;
   /** Silence before a known-running agent is flagged as possibly stalled. */
   stallMs?: number;
+}
+
+/** Env value wins only for the exact literal `demo`; everything else is live. */
+export function resolveMode(value: string | undefined = process.env.AIDASH_MODE): AppMode {
+  return value?.trim().toLowerCase() === 'demo' ? 'demo' : 'live';
 }
 
 export const DEFAULT_BIND_ADDRESS = '127.0.0.1';

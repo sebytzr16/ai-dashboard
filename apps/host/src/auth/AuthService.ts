@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type {
   Id, PairBeginRequest, PairBeginResponse, PairCompleteRequest, PairCompleteResponse,
-  PairRevokeRequest, PairRevokeResponse, Timestamp,
+  PairedDeviceSummary, PairRevokeRequest, PairRevokeResponse, RotateDeviceResponse, Timestamp,
 } from '@aidash/contracts';
 import { primaryLanAddress } from '../settings/LanInterfaces.js';
 import { readJsonIfExists, resolveDataDir, writeJsonAtomic } from '../settings/storage.js';
@@ -41,18 +41,6 @@ export interface AuthServiceOptions {
   allowedHostnames?: readonly string[];
   /** Clock override for tests. */
   now?: () => number;
-}
-
-export interface PairedDeviceSummary {
-  deviceId: Id;
-  name: string;
-  createdAt: Timestamp;
-  lastSeen: Timestamp | null;
-}
-
-export interface RotateDeviceResponse {
-  deviceId: Id;
-  deviceToken: string;
 }
 
 /** The contract names the fragment credential `code`; the task/spec calls it `secret`. */
@@ -237,7 +225,7 @@ export class AuthService {
     if (invitation === undefined) {
       throw new AuthError('invalid_invitation', 400, 'Pairing invitation is invalid');
     }
-    if (invitation.used) throw new AuthError('invitation_used', 409, 'Pairing invitation was already used');
+    if (invitation.used) throw new AuthError('invitation_used', 409, 'Pairing invitation is invalid');
     if (now >= invitation.expiresAtMs) {
       this.invitations.delete(invitation.digestHex);
       throw new AuthError('invitation_expired', 410, 'Pairing invitation has expired');
@@ -260,7 +248,8 @@ export class AuthService {
       next.set(device.deviceId, device);
       await this.writeDevices(next);
       this.devices = next;
-      this.invitations.delete(invitation.digestHex);
+      // Keep a used tombstone until the TTL expires so a replay reports
+      // invitation_used instead of being indistinguishable from an unknown code.
       return { deviceId: device.deviceId, deviceToken };
     });
   }
@@ -415,7 +404,7 @@ export class AuthService {
     if (source === 'http') {
       const bearer = readBearerToken(request.headers.authorization);
       tokenSupplied = bearer.present;
-      token = bearer.token;
+      token = bearer.present ? bearer.token : null;
       malformed = bearer.present && bearer.token === null;
     } else {
       token = readUpgradeToken(request.headers['sec-websocket-protocol']);

@@ -1,17 +1,12 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { PairBeginRequest, PairCompleteRequest } from '@aidash/contracts';
+import type { PairBeginRequest, PairCompleteRequest, PairDevicesResponse } from '@aidash/contracts';
 import { AuthService } from '../../auth/AuthService.js';
-import type { PairedDeviceSummary } from '../../auth/AuthService.js';
 import { AuthError } from '../../auth/errors.js';
 import { normalizeRemoteAddress, isLoopbackAddress } from '../../auth/request.js';
 
 export interface PairingRouteOptions {
   /** Shared with W1 so tokens issued here are accepted by the global gate. */
   auth?: AuthService;
-}
-
-export interface PairDevicesResponse {
-  devices: PairedDeviceSummary[];
 }
 
 const BEGIN_KEYS = ['label'] as const;
