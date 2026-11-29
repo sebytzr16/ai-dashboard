@@ -9,6 +9,7 @@ import type { AuthServiceOptions } from '../../src/auth/AuthService.js';
 import { SlidingWindowLimiter } from '../../src/auth/rateLimit.js';
 
 const FAKE_LAN = '203.0.113.10';
+const INVALID_INVITATION = { code: 'invalid_invitation', statusCode: 400, message: 'Pairing invitation is invalid' };
 const dirs: string[] = [];
 const services: AuthService[] = [];
 
@@ -97,7 +98,7 @@ describe('pairing invitations', () => {
     const invitation = await auth.begin({}, '127.0.0.1');
     const secret = secretFrom(invitation.pairingUrl);
     await expect(auth.complete({ code: secret, confirmationCode: invitation.code, deviceName: 'Tab' }, FAKE_LAN))
-      .rejects.toMatchObject({ code: 'invitation_expired' });
+      .rejects.toMatchObject(INVALID_INVITATION);
   });
 
   it('allows an invitation exactly once', async () => {
@@ -109,14 +110,41 @@ describe('pairing invitations', () => {
       deviceId: expect.stringMatching(/^dev_/), deviceToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
     });
     await expect(auth.complete(input, FAKE_LAN))
-      .rejects.toMatchObject({ code: 'invitation_used', statusCode: 409 });
+      .rejects.toMatchObject(INVALID_INVITATION);
   });
 
   it('rejects a wrong secret', async () => {
     const auth = makeAuth();
     await auth.begin({}, '127.0.0.1');
     await expect(auth.complete({ code: 'x'.repeat(22), confirmationCode: '123456', deviceName: 'Tab' }, FAKE_LAN))
-      .rejects.toMatchObject({ code: 'invalid_invitation', statusCode: 400 });
+      .rejects.toMatchObject(INVALID_INVITATION);
+  });
+
+  it('invalidates an invitation after three wrong codes from separate addresses', async () => {
+    const auth = makeAuth();
+    const invite = await auth.begin();
+    const input = { code: secretFrom(invite.pairingUrl), confirmationCode: invite.code, deviceName: 'Tab' };
+    const wrongCode = invite.code === '000000' ? '111111' : '000000';
+    for (const address of ['198.51.100.1', '198.51.100.2', '198.51.100.3']) {
+      await expect(auth.complete({ ...input, confirmationCode: wrongCode }, address))
+        .rejects.toMatchObject(INVALID_INVITATION);
+    }
+    await expect(auth.complete(input, FAKE_LAN)).rejects.toMatchObject(INVALID_INVITATION);
+    expect(auth.listDevices()).toHaveLength(0);
+    await expect(pair(auth)).resolves.toMatchObject({ deviceToken: expect.any(String) });
+  });
+
+  it('limits total pairing attempts in a fixed window across source addresses', async () => {
+    let now = 1000;
+    const auth = makeAuth({ now: () => now });
+    const input = { code: 'x'.repeat(22), confirmationCode: '123456', deviceName: 'Tab' };
+    for (let attempt = 1; attempt <= 30; attempt += 1) {
+      await expect(auth.complete(input, `198.51.100.${attempt}`)).rejects.toMatchObject(INVALID_INVITATION);
+    }
+    now += 59_999;
+    await expect(auth.complete(input, FAKE_LAN)).rejects.toMatchObject({ code: 'rate_limited', statusCode: 429 });
+    now += 1;
+    await expect(pair(auth)).resolves.toMatchObject({ deviceToken: expect.any(String) });
   });
 
   it('rate limits pairing completes per address', async () => {
@@ -137,7 +165,7 @@ describe('pairing invitations', () => {
     try {
       const completion = auth.complete(input, FAKE_LAN);
       const failed = expect(completion).rejects.toThrow();
-      await expect(auth.complete(input, FAKE_LAN)).rejects.toMatchObject({ code: 'invitation_pending' });
+      await expect(auth.complete(input, FAKE_LAN)).rejects.toMatchObject(INVALID_INVITATION);
       await expect(auth.begin()).rejects.toMatchObject({ code: 'invitation_limit' });
       await failed;
       expect(auth.listDevices()).toEqual([]);

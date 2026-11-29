@@ -69,6 +69,7 @@ describe('pairing routes', () => {
       payload: { code: secret, confirmationCode: invitation.code, deviceName: 'Galaxy Tab S5e' },
     });
     expect(complete.statusCode).toBe(200);
+    expect(complete.headers['set-cookie']).toBeUndefined();
     const paired = complete.json() as { deviceId: string; deviceToken: string };
     expect(paired.deviceToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
 

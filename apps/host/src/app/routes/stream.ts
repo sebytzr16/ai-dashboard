@@ -11,6 +11,6 @@ export function registerStreamRoutes(app: FastifyInstance, hub: RealtimeHub, aut
       socket.close(1008, 'Request not authorized');
       return;
     }
-    hub.attach(socket, context.deviceId);
+    hub.attach(socket, context);
   });
 }

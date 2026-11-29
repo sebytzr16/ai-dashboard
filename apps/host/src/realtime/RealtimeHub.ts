@@ -3,15 +3,18 @@ import type {
   Alert, DashboardSnapshot, Id, MetricSample, ServerMessage, StreamCursor, Timestamp,
 } from '@aidash/contracts';
 import type { WebSocket } from 'ws';
+import type { AuthContext } from '../auth/AuthService.js';
 import type { EventStore } from '../events/EventStore.js';
 
 const MAX_CLIENTS = 16;
+const MAX_DEVICE_CLIENTS = MAX_CLIENTS - 1;
+const MAX_CLIENTS_PER_DEVICE = 2;
 const MAX_SEND_QUEUE = 128;
 const MAX_BUFFERED_BYTES = 1_048_576;
 const HELLO_DEADLINE_MS = 5000;
 
 interface Peer {
-  deviceId: Id | undefined;
+  auth: AuthContext;
   cursor: StreamCursor | null;
   lastAck: number | null;
   deadline: number;
@@ -37,7 +40,7 @@ export class RealtimeHub {
   }
 
   /** Only admitted sockets are attached. Client hello must arrive before any server data. */
-  attach(socket: WebSocket, deviceId?: Id): void {
+  attach(socket: WebSocket, auth: AuthContext): void {
     if (this.isClosing()) {
       socket.close(1008, 'WorkSession is closing');
       return;
@@ -46,8 +49,21 @@ export class RealtimeHub {
       socket.close(1013, 'Too many clients');
       return;
     }
+    if (auth.role === 'device') {
+      let deviceClients = 0;
+      let clientsForDevice = 0;
+      for (const peer of this.peers.values()) {
+        if (peer.auth.role !== 'device') continue;
+        deviceClients += 1;
+        if (peer.auth.deviceId === auth.deviceId) clientsForDevice += 1;
+      }
+      if (deviceClients >= MAX_DEVICE_CLIENTS || clientsForDevice >= MAX_CLIENTS_PER_DEVICE) {
+        socket.close(1013, 'Too many clients');
+        return;
+      }
+    }
     const peer: Peer = {
-      deviceId, cursor: null, lastAck: null, deadline: Date.now() + HELLO_DEADLINE_MS, queue: [], metricWatermark: '',
+      auth, cursor: null, lastAck: null, deadline: Date.now() + HELLO_DEADLINE_MS, queue: [], metricWatermark: '',
     };
     this.peers.set(socket, peer);
     socket.once('close', () => this.peers.delete(socket));
@@ -92,7 +108,7 @@ export class RealtimeHub {
 
   closeDevice(deviceId: Id): void {
     for (const [socket, peer] of this.peers) {
-      if (peer.deviceId === deviceId) this.drop(socket);
+      if (peer.auth.deviceId === deviceId) this.drop(socket);
     }
   }
 
