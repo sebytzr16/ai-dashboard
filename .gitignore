@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+*.log
+.env
+.env.*
+!.env.example
+.aidash/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+.DS_Store
+Thumbs.db
+.npm-cache/

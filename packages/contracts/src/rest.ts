@@ -1,0 +1,59 @@
+import type { ConversationPage } from './adapter.js';
+import type { Id, SCHEMA_VERSION, Timestamp } from './common.js';
+import type { Connection, DashboardPanel, Project, ToolIntegration, WorkSession } from './entities.js';
+import type { NormalizedEvent } from './events.js';
+import type { StreamCursor, StreamGap, StreamWindow } from './protocol.js';
+import type { DashboardSnapshot, MetricRollup, MetricSample, MetricScope } from './snapshot.js';
+
+export interface ApiError { code: string; message: string }
+export interface HealthResponse { status: 'ok' | 'degraded'; version: string; schemaVersion: typeof SCHEMA_VERSION }
+export interface CapabilitiesResponse {
+  mode: 'demo' | 'live';
+  lan: boolean;
+  secureChat: boolean;
+  resourceSampling: boolean;
+  aggregateHistory: boolean;
+}
+export interface IntegrationsResponse {
+  integrations: readonly ToolIntegration[];
+  connections: readonly Connection[];
+}
+export interface ConnectIntegrationRequest { integrationId: Id; label?: string; approved: true; setupReference?: string }
+export interface ConnectIntegrationResponse { connection: Connection }
+export interface ProjectsResponse { projects: readonly Project[] }
+export interface CurrentWorkSessionResponse { workSession: WorkSession | null }
+export interface StartWorkSessionRequest { captureContent?: boolean; retainAnonymousAggregates?: boolean }
+export interface StartWorkSessionResponse { workSession: WorkSession }
+/** Explicit confirmation bound to the exact session displayed in the confirmation dialog. */
+export interface EndWorkSessionRequest { workSessionId: Id; confirm: 'delete-and-reset' }
+export interface EndWorkSessionResponse { workSessionId: Id; closedAt: Timestamp; retainedAnonymousAggregates: boolean }
+export type SnapshotResponse = DashboardSnapshot;
+/** REST encodes lastHostSequence as cursor and workSessionId as its own query parameter. */
+export type EventsQuery = StreamCursor & { limit?: number };
+export type EventsResponse =
+  | ({ kind: 'events'; events: readonly NormalizedEvent[]; hasMore: boolean } & StreamWindow)
+  | ({ kind: 'gap' } & StreamGap);
+export interface MetricsQuery { scope?: MetricScope; since?: Timestamp; limit?: number }
+export interface MetricsResponse { rollups: readonly MetricRollup[]; samples: readonly MetricSample[] }
+export interface ConversationParams { id: Id }
+export interface ConversationQuery { cursor?: string; limit?: number }
+export type ConversationResponse = ConversationPage;
+
+export interface DashboardSettings {
+  privacyMode: boolean;
+  captureContent: boolean;
+  retainAnonymousAggregates: boolean;
+  resourceSampling: boolean;
+  lanEnabled: boolean;
+  panels: readonly DashboardPanel[];
+  alertSound: boolean;
+  suppressedAlertRules: readonly Id[];
+}
+export type SettingsResponse = DashboardSettings;
+export type UpdateSettingsRequest = Partial<DashboardSettings>;
+export interface PairBeginRequest { label?: string }
+export interface PairBeginResponse { code: string; pairingUrl: string; expiresAt: Timestamp }
+export interface PairCompleteRequest { code: string; deviceName: string }
+export interface PairCompleteResponse { deviceId: Id; deviceToken: string }
+export interface PairRevokeRequest { deviceId: Id }
+export interface PairRevokeResponse { deviceId: Id; revoked: true }

@@ -1,0 +1,70 @@
+import type { EventsResponse, NormalizedEvent, StreamCursor } from '@aidash/contracts';
+
+/** Fixed-capacity metadata ring for the single current WorkSession. */
+export class EventStore {
+  private readonly ring: (NormalizedEvent | undefined)[];
+  private next = 0;
+  private size = 0;
+  private workSessionId: string | null = null;
+  private throughHostSequence = 0;
+  private evictedThrough = 0;
+
+  constructor(private readonly capacity = 256) {
+    this.ring = new Array<NormalizedEvent | undefined>(capacity);
+  }
+
+  /** Switches retention scope and preserves the process-wide sequence high-water mark. */
+  reset(workSessionId: string | null): void {
+    this.ring.fill(undefined);
+    this.size = 0;
+    this.next = 0;
+    this.evictedThrough = this.throughHostSequence;
+    this.workSessionId = workSessionId;
+  }
+
+  append(event: NormalizedEvent): void {
+    if (event.workSessionId !== this.workSessionId) return;
+    this.evictedThrough = this.ring[this.next]?.hostSequence ?? this.evictedThrough;
+    this.ring[this.next] = event;
+    this.next = (this.next + 1) % this.capacity;
+    this.size = Math.min(this.size + 1, this.capacity);
+    this.throughHostSequence = event.hostSequence;
+  }
+
+  /** Cursor is exclusive. A paged reply advances only through its final included event. */
+  since(cursor: StreamCursor, limit = this.capacity): EventsResponse {
+    const { lastHostSequence, workSessionId } = cursor;
+    const window = { workSessionId: this.workSessionId, throughHostSequence: this.throughHostSequence };
+    if (workSessionId === this.workSessionId && lastHostSequence === this.throughHostSequence) {
+      return { kind: 'events', ...window, events: [], hasMore: false };
+    }
+    const events = this.recent();
+    const reason = workSessionId !== this.workSessionId ? 'session_changed'
+      : lastHostSequence !== null && lastHostSequence > this.throughHostSequence ? 'cursor_ahead'
+      : lastHostSequence !== null && lastHostSequence < this.evictedThrough ? 'retention'
+      : null;
+    if (reason) {
+      return {
+        kind: 'gap', ...window, reason, requestedHostSequence: lastHostSequence,
+        oldestHostSequence: events[0]?.hostSequence ?? null,
+      };
+    }
+    const missed = lastHostSequence === null ? events : events.filter((event) => event.hostSequence > lastHostSequence);
+    const page = missed.slice(0, Math.max(1, limit));
+    const hasMore = missed.length > page.length;
+    return {
+      kind: 'events', ...window, events: page, hasMore,
+      throughHostSequence: hasMore ? (page.at(-1)?.hostSequence ?? window.throughHostSequence) : window.throughHostSequence,
+    };
+  }
+
+  recent(limit = this.capacity): NormalizedEvent[] {
+    const count = Math.min(limit, this.size);
+    const events: NormalizedEvent[] = [];
+    for (let offset = count; offset > 0; offset--) {
+      const event = this.ring[(this.next - offset + this.capacity) % this.capacity];
+      if (event) events.push(event);
+    }
+    return events;
+  }
+}

@@ -1,0 +1,66 @@
+import type { EventSource, Id, Measured, SCHEMA_VERSION, Scope, Timestamp } from './common.js';
+import type {
+  AgentGroup, AgentInstance, Alert, Connection, DashboardPanel, Note, PanelTarget, Project,
+  RuntimeSession, Task, ToolIntegration, WorkSession, Worktree,
+} from './entities.js';
+import type { NormalizedEvent } from './events.js';
+
+export type MetricScope = PanelTarget | { kind: 'workSession'; id: Id };
+export type MetricUnit = 'tokens' | 'tokens/s' | 'count' | 'percent' | 'ms' | 'bytes' | 'currency';
+
+export interface MetricSample extends Scope {
+  metric: string;
+  scope: MetricScope;
+  source: EventSource;
+  measurement: Measured<number>;
+  unit: MetricUnit;
+  periodStart: Timestamp;
+  periodEnd: Timestamp;
+  mode: 'delta' | 'cumulative' | 'snapshot';
+  currency?: string;
+  assumptions?: string;
+}
+
+export interface MetricRollup {
+  scope: MetricScope;
+  inputTokens: Measured<number>;
+  outputTokens: Measured<number>;
+  totalTokens: Measured<number>;
+  cacheReadTokens: Measured<number>;
+  cacheWriteTokens: Measured<number>;
+  reasoningTokens: Measured<number>;
+  tokensPerSecond: Measured<number>;
+  firstTokenLatencyMs: Measured<number>;
+  responseDurationMs: Measured<number>;
+  contextUsedTokens: Measured<number>;
+  contextMaxTokens: Measured<number>;
+  quotaUsedPercent: Measured<number>;
+  cost: Measured<{ amount: number; currency: string }>;
+  requests: Measured<number>;
+  errors: Measured<number>;
+  retries: Measured<number>;
+  activeAgents: Measured<number>;
+}
+
+/** A consistent, bounded view at throughHostSequence. All data is metadata. */
+export interface DashboardSnapshot {
+  schemaVersion: typeof SCHEMA_VERSION;
+  mode: 'demo' | 'live';
+  asOf: Timestamp;
+  throughHostSequence: number;
+  workSession: WorkSession | null;
+  integrations: readonly ToolIntegration[];
+  connections: readonly Connection[];
+  projects: readonly Project[];
+  runtimeSessions: readonly RuntimeSession[];
+  agents: readonly AgentInstance[];
+  groups: readonly AgentGroup[];
+  panels: readonly DashboardPanel[];
+  tasks: readonly Task[];
+  worktrees: readonly Worktree[];
+  alerts: readonly Alert[];
+  notes: readonly Note[];
+  rollups: readonly MetricRollup[];
+  samples: readonly MetricSample[];
+  recentEvents: readonly NormalizedEvent[];
+}

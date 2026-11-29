@@ -1,0 +1,67 @@
+import type { Id, Timestamp } from './common.js';
+import type { RuntimeSession } from './entities.js';
+import type { AdapterEvent, AdapterHealthPayload, UsagePayload } from './events.js';
+
+export const CAPABILITY_KEYS = [
+  'sessions', 'messageContents', 'messageMetadata', 'tokenTotals', 'streamDeltas', 'contextCapacity',
+  'quota', 'costs', 'toolCalls', 'subagents', 'taskRelationships', 'fileChanges', 'worktrees',
+  'reviewEvents', 'status', 'processMetrics',
+] as const;
+export type AdapterCapabilities = Readonly<Record<(typeof CAPABILITY_KEYS)[number], boolean>>;
+
+export interface ConnectionOptions {
+  connectionId: Id;
+  workSessionId: Id;
+  /** Per-source lower bound established when monitoring starts. */
+  boundary: { startedAt: Timestamp; sourceCursor: string | null };
+  captureContent: boolean;
+  /** Host-only; these values never leave via client DTOs. */
+  localSource?: string;
+  signal: AbortSignal;
+}
+
+export interface AdapterDetection {
+  detected: boolean;
+  sourceVersion: string | null;
+  permissionRequired: boolean;
+  reason?: string;
+}
+
+export interface AdapterBackfill {
+  events: readonly AdapterEvent[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+export interface ConversationMessage {
+  id: Id;
+  kind: 'prompt' | 'response';
+  observedAt: Timestamp;
+  text: string | null;
+  state: 'complete' | 'partial' | 'redacted' | 'unavailable';
+  model?: string;
+}
+
+export interface ConversationPage {
+  messages: readonly ConversationMessage[];
+  nextCursor: string | null;
+  availability: 'available' | 'capture_disabled' | 'unsupported' | 'secure_transport_required';
+}
+
+/** One passive adapter instance per connection. Cursors are opaque and source-local. */
+export interface Adapter {
+  readonly id: Id;
+  readonly name: string;
+  readonly supportedVersions: readonly string[];
+  detect(signal: AbortSignal): Promise<AdapterDetection>;
+  connect(options: ConnectionOptions): Promise<void>;
+  disconnect(): Promise<void>;
+  listSessions(): Promise<readonly RuntimeSession[]>;
+  backfill(sinceCursor: string | null, limit: number): Promise<AdapterBackfill>;
+  /** Returns an unsubscribe callback. All emitted events belong to the captured boundary. */
+  subscribe(onEvent: (event: AdapterEvent) => void): Promise<() => void>;
+  getCapabilities(): AdapterCapabilities;
+  getHealth(): AdapterHealthPayload;
+  getMessageHistory?(runtimeSessionId: Id, cursor: string | null, limit: number): Promise<ConversationPage>;
+  getUsage?(runtimeSessionId: Id): Promise<UsagePayload | null>;
+}

@@ -1,0 +1,26 @@
+{
+  "name": "ai-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "predev": "npm run build -w @aidash/contracts",
+    "dev": "concurrently --kill-others --names host,dashboard \"npm run dev -w @aidash/host\" \"npm run dev -w @aidash/dashboard\"",
+    "dev:host": "npm run build -w @aidash/contracts && npm run dev -w @aidash/host",
+    "dev:dashboard": "npm run build -w @aidash/contracts && npm run dev -w @aidash/dashboard",
+    "build": "npm run build -w @aidash/contracts && npm run build -w @aidash/dashboard && npm run build -w @aidash/host",
+    "test": "npm test --workspaces",
+    "typecheck": "npm run typecheck --workspaces"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}

@@ -1,0 +1,69 @@
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  min-width: 280px;
+  margin: 0;
+  background: var(--canvas);
+  color: var(--text);
+  font: var(--text-base)/var(--line-body) var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+button, select { font: inherit; color: inherit; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+.app-shell { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; }
+.shell-top, .shell-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-4);
+  background: var(--canvas-raised);
+}
+.shell-top { border-bottom: 1px solid var(--outline); }
+.shell-top .shell-brand { margin-inline-end: auto; color: var(--text); font-weight: var(--weight-bold); }
+.shell-main { flex: 1; min-width: 0; padding: var(--space-4); }
+.shell-nav {
+  position: sticky;
+  bottom: 0;
+  border-top: 1px solid var(--outline);
+  padding-bottom: max(var(--space-2), env(safe-area-inset-bottom));
+}
+.shell-nav a, .shell-top a, .shell-control {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--touch-target);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  text-decoration: none;
+  font-size: var(--text-sm);
+}
+.shell-control { background: var(--panel); border: 1px solid var(--outline); cursor: pointer; }
+.shell-nav a[aria-current="page"], .shell-control[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--panel-raised);
+  box-shadow: inset 0 0 0 1px var(--outline), var(--glow);
+}
+.shell-end { margin-inline-start: auto; }
+.shell-status { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--text-muted); }
+.shell-status svg { color: var(--status-unknown); }
+.shell-status[data-status="connected"] svg { color: var(--status-active); }
+.shell-status[data-status="reconnecting"] svg { color: var(--status-blocked); }
+.shell-status[data-status="disconnected"] svg { color: var(--status-disconnected); }
+.shell-dialog {
+  max-width: min(30rem, calc(100% - 2rem));
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-lg);
+  padding: var(--space-6);
+  background: var(--panel);
+  color: var(--text);
+}
+.shell-dialog::backdrop { background: rgba(8, 14, 24, .8); }
+.shell-dialog-actions { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+.shell-notice { margin: var(--space-4) 0; color: var(--text-muted); }
+@media (max-width: 600px) {
+  .shell-nav { justify-content: space-between; }
+  .shell-nav a { padding-inline: var(--space-1); }
+  .shell-end { margin-inline-start: 0; }
+}
