@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import type { AgentInstance, Measured, Task, Worktree } from '@aidash/contracts';
 import type { ContextUsage } from '../../store/selectors';
+import type { ConnectionPill } from '../../store/selectors';
 import { maskWorktreeLabel } from '../../store/privacy';
 import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatTile, StatusChip, Tag,
@@ -75,21 +76,26 @@ export interface WorkflowProgressProps {
   counts: StageCounts;
   selected: StageKey | null;
   onSelect: (stage: StageKey | null) => void;
-  live: boolean;
+  pill: ConnectionPill;
 }
 
-export function WorkflowProgress({ counts, selected, onSelect, live }: WorkflowProgressProps) {
+function ConnectionBadge({ pill }: { pill: ConnectionPill }) {
+  const tone = pill.status === 'demo' ? 'iris' : pill.status === 'connected' ? 'mint' : 'amber';
+  return (
+    <Tag tone={tone}>
+      <Radio size={12} aria-hidden="true" />
+      {pill.label}
+    </Tag>
+  );
+}
+
+export function WorkflowProgress({ counts, selected, onSelect, pill }: WorkflowProgressProps) {
   return (
     <Panel
       className="wf-progress"
       title="Workflow Progress"
       subtitle="Task pipeline across all agents"
-      badge={(
-        <Tag tone={live ? 'mint' : 'amber'}>
-          <Radio size={12} aria-hidden="true" />
-          {live ? 'Live' : 'Offline'}
-        </Tag>
-      )}
+      badge={<ConnectionBadge pill={pill} />}
     >
       <div className="wf-stages" role="group" aria-label="Task pipeline stages">
         {PIPELINE_STAGES.map((stage) => (
@@ -387,11 +393,11 @@ export interface AgentEventsPanelProps {
   worktrees?: readonly Worktree[];
   privacyMode: boolean;
   maskIndex: ReadonlyMap<string, number>;
-  connected: boolean;
+  pill: ConnectionPill;
 }
 
 export function AgentEventsPanel({
-  events, agentId, agents, worktrees = [], privacyMode, maskIndex, connected,
+  events, agentId, agents, worktrees = [], privacyMode, maskIndex, pill,
 }: AgentEventsPanelProps) {
   const [category, setCategory] = useState<TimelineCategory | 'all'>('all');
   const worktreeIndex = useMemo(
@@ -410,12 +416,7 @@ export function AgentEventsPanel({
       className="wf-events"
       title="Agent Events"
       subtitle={`Chronological events for ${name}`}
-      badge={(
-        <Tag tone={connected ? 'mint' : 'amber'}>
-          <Radio size={12} aria-hidden="true" />
-          {connected ? 'Live' : 'Offline'}
-        </Tag>
-      )}
+      badge={<ConnectionBadge pill={pill} />}
       actions={(
         <>
           <label className="sr-only" htmlFor="wf-event-filter">Filter agent events</label>

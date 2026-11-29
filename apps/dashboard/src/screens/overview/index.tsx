@@ -21,11 +21,11 @@ function AddPanelTile() {
       type="button"
       className="add-panel"
       onClick={() => navigate('/settings')}
-      aria-label="Add panel — choose an agent, group or project in Settings"
+      aria-label="Panel slot — panels fill automatically from active agents and groups"
     >
       <span className="add-panel-icon" aria-hidden="true"><Plus size={18} /></span>
-      <span className="bold">Add panel</span>
-      <span className="xs">Choose an agent, group or project in Settings.</span>
+      <span className="bold">Panel slot</span>
+      <span className="xs">Panels fill automatically from active agents and groups.</span>
     </button>
   );
 }

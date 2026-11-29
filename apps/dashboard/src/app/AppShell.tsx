@@ -33,7 +33,6 @@ function ConnectionIcon({ status }: { status: ConnectionPillStatus }) {
   if (status === 'connected') return <Wifi size={14} aria-hidden="true" />;
   if (status === 'disconnected') return <WifiOff size={14} aria-hidden="true" />;
   if (status === 'reconnecting' || status === 'connecting') return <Loader2 size={14} aria-hidden="true" />;
-  return <Circle size={8} fill="currentColor" aria-hidden="true" />;
 }
 
 const CONFIRMATION_TEXT = 'End this monitoring session and delete its collected prompts, responses, timeline details, temporary notes and session data? '

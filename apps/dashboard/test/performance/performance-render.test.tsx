@@ -169,7 +169,27 @@ describe('performance scoping render', () => {
 
     const html = renderToStaticMarkup(<Performance />);
     expect(html).toContain('499');
+    expect(html).toContain('Session series');
+    expect(html).not.toContain('Per-completion average');
     expect(html).not.toContain('Absent');
+  });
+
+  it('does not present a partial series sum as the scoped rate', () => {
+    holder.state = {
+      ...storeState('p1'),
+      snapshot: makeSnapshot({
+        agents: [agent('a1', { projectId: 'p1' }), agent('a2', { projectId: 'p1' })],
+        projects: [PROJECT],
+        rollups: [projectRollup({ totalTokens: measured(777) })],
+      }),
+      series: {
+        [seriesKey('agent', 'a1', METRIC_NAMES.tokensPerSecond)]: [{ t: Date.now() - 2_000, v: 333 }],
+      },
+    };
+
+    const html = renderToStaticMarkup(<Performance />);
+    expect(html).toContain('Absent');
+    expect(html).not.toContain('Per-completion average');
   });
 
   it('shows the project display name with the raw id only in the chip title', () => {

@@ -5,7 +5,7 @@ import type { AgentInstance, Alert, Measured, MetricRollup, Task, Worktree } fro
 import { useDashboard } from '../../store';
 import { METRIC_NAMES, seriesKey } from '../../store/metrics';
 import {
-  contextFromRollup, isBusyStatus, selectWorkSessionSeries,
+  connectionPill, contextFromRollup, isBusyStatus, selectWorkSessionSeries,
 } from '../../store/selectors';
 import { navigate } from '../../app/router';
 import { requestReconnect } from '../../net/stream';
@@ -52,6 +52,7 @@ export function Workflow() {
   const alerts = useDashboard((state) => state.snapshot?.alerts ?? EMPTY_ALERTS);
   const workSession = useDashboard((state) => state.snapshot?.workSession ?? null);
   const hasSnapshot = useDashboard((state) => state.snapshot !== null);
+  const snapshotMode = useDashboard((state) => state.snapshot?.mode ?? null);
   const seriesIndex = useDashboard((state) => state.series);
   const privacyMode = useDashboard((state) => state.privacyMode);
   const connection = useDashboard((state) => state.connection);
@@ -158,6 +159,7 @@ export function Workflow() {
     : null;
   const currentSessionRate = seriesDelta(sessionRateSeries).current;
   const scopedTotals = totals;
+  const pill = connectionPill(connection, snapshotMode);
   const tokensPerSecond: Measured<number> = scopedTotals.tokensPerSecond.value !== null
     ? scopedTotals.tokensPerSecond
     : globalProjectId === null && currentSessionRate !== null
@@ -175,9 +177,9 @@ export function Workflow() {
           <h1 className="page-title">Workflow</h1>
           <p className="page-subtitle">Task pipeline, agent relationships and worktree changes for the current WorkSession.</p>
         </div>
-        <Tag tone={connection === 'connected' ? 'mint' : 'amber'}>
+        <Tag tone={pill.status === 'demo' ? 'iris' : pill.status === 'connected' ? 'mint' : 'amber'}>
           <Radio size={12} aria-hidden="true" />
-          {connection === 'connected' ? 'Live' : connection === 'reconnecting' ? 'Reconnecting' : 'Offline'}
+          {pill.label}
         </Tag>
       </header>
 
@@ -203,7 +205,7 @@ export function Workflow() {
             counts={counts}
             selected={stage}
             onSelect={setStage}
-            live={connection === 'connected'}
+            pill={pill}
           />
 
           <BottleneckBanner hint={hint} />
@@ -348,7 +350,7 @@ export function Workflow() {
               worktrees={worktrees}
               privacyMode={privacyMode}
               maskIndex={maskIndex}
-              connected={connection === 'connected'}
+              pill={pill}
             />
           ) : (
             <Panel title="Agent Events">

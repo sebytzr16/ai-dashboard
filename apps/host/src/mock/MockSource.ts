@@ -1120,13 +1120,15 @@ export class MockSource implements Adapter {
   /**
    * Accrues tokens against elapsed simulated time and flushes at most one cumulative
    * usage sample per agent per second. The emitted delta therefore matches both the
-   * 1 Hz `tokensPerSecond` bucket and the growth of the cumulative token total.
+   * 1 Hz `tokensPerSecond` bucket and the growth of the cumulative token total. Elapsed
+   * time is capped at one report interval so a host stall or PC suspend cannot book the
+   * whole gap into a single sample and spike totals and throughput.
    */
   private accrueUsage(): void {
     if (this.scenario === 'unsupported') return;
     const now = this.clock.now();
     for (const agent of this.agents.values()) {
-      const elapsedMs = Math.max(0, now - agent.accruedAtMs);
+      const elapsedMs = Math.min(Math.max(0, now - agent.accruedAtMs), USAGE_REPORT_INTERVAL_MS);
       agent.accruedAtMs = now;
       if (elapsedMs > 0) {
         const seconds = elapsedMs / 1000;

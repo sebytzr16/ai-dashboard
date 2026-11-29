@@ -128,4 +128,11 @@ describe('workflow project scope render', () => {
     expect(html).toContain('Other project task');
     expect(html).toContain('2 warnings');
   });
+
+  it('shows the Demo pill instead of Live on every workflow status badge', () => {
+    holder.state = storeState(null);
+    const html = renderToStaticMarkup(<Workflow />);
+    expect((html.match(/>Demo</g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(html).not.toContain('>Live<');
+  });
 });
