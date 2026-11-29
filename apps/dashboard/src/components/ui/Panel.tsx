@@ -98,7 +98,7 @@ export function Panel({
                 <div className="panel-actions">
                   {badge}
                   {actions}
-                  {collapsible ? (
+                  {collapsible && (collapsible.total === undefined || collapsible.total > COLLAPSE_ROW_LIMIT) ? (
                     <>
                       {collapsed && collapsible.total !== undefined ? (
                         <span className="panel-collapse-count">
