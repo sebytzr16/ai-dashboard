@@ -221,19 +221,19 @@ describe('quota collapse', () => {
 });
 
 describe('live speed collapse', () => {
-  it('keeps the first three chart cells and the folded-agents note', async () => {
+  it('keeps the first four chart cells (one full 4-column row) and the folded-agents note', async () => {
     const series = speedSeries(5);
     await mount(
       <Panel
         title="Live speed"
-        collapsible={{ storageKey: 'performance.live-speed', total: series.length }}
+        collapsible={{ storageKey: 'performance.live-speed', total: series.length, limit: 4 }}
       >
         <SpeedSeriesPanel series={series} foldedCount={2} />
       </Panel>,
     );
 
-    expect(container.querySelectorAll('.perf-series')).toHaveLength(3);
-    expect(collapseCount()).toBe('3 of 5');
+    expect(container.querySelectorAll('.perf-series')).toHaveLength(4);
+    expect(collapseCount()).toBe('4 of 5');
     expect(container.textContent).toContain('2 more agents folded into Others.');
 
     await click(chevron());

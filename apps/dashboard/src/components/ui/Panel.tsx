@@ -8,6 +8,8 @@ export interface PanelCollapsible {
   defaultCollapsed?: boolean;
   /** Total row count; when collapsed, shown next to the chevron as "3 of 12". */
   total?: number;
+  /** Items a collapsed card keeps; defaults to COLLAPSE_ROW_LIMIT. */
+  limit?: number;
 }
 
 export interface PanelProps {
@@ -63,6 +65,7 @@ export function Panel({
   const bodyId = `${id ?? autoId}-body`;
   const [storedCollapsed, toggleCollapsed] = useCollapsed(collapsible?.storageKey ?? '', collapsible?.defaultCollapsed ?? true);
   const collapsed = collapsible ? storedCollapsed : false;
+  const collapseLimit = collapsible?.limit ?? COLLAPSE_ROW_LIMIT;
   const collapseValue = useMemo<PanelCollapseContextValue>(() => ({ collapsed }), [collapsed]);
 
   const titleText = typeof title === 'string' && title.trim() ? title.trim() : null;
@@ -98,11 +101,11 @@ export function Panel({
                 <div className="panel-actions">
                   {badge}
                   {actions}
-                  {collapsible && (collapsible.total === undefined || collapsible.total > COLLAPSE_ROW_LIMIT) ? (
+                  {collapsible && (collapsible.total === undefined || collapsible.total > collapseLimit) ? (
                     <>
                       {collapsed && collapsible.total !== undefined ? (
                         <span className="panel-collapse-count">
-                          {Math.min(COLLAPSE_ROW_LIMIT, Math.max(0, collapsible.total))} of {Math.max(0, collapsible.total)}
+                          {Math.min(collapseLimit, Math.max(0, collapsible.total))} of {Math.max(0, collapsible.total)}
                         </span>
                       ) : null}
                       <button

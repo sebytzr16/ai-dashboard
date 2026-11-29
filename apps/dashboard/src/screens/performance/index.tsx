@@ -13,7 +13,7 @@ import {
   ResourcesPanel, TokenBreakdownPanel, PERFORMANCE_WIDE_MIN_WIDTH, useWideViewport,
 } from './parts';
 import type { ChipOption, Period } from './parts';
-import { SpeedSeriesPanel } from './SpeedSeriesPanel';
+import { SPEED_COLLAPSED_CHARTS, SpeedSeriesPanel } from './SpeedSeriesPanel';
 import {
   EMPTY_FILTERS, RATE_LABEL, RATE_TITLE, SPEED_GRID_COLUMNS_LANDSCAPE, SPEED_GRID_COLUMNS_PORTRAIT,
   SPEED_GRID_ROWS, agentTokenShares, breakdownBy, contextRows, costSampleForScope, filterAgents,
@@ -265,7 +265,7 @@ export function Performance() {
               title="Live speed"
               subtitle="Tokens per second over the last 10 minutes"
               badge={<RateBadge rate={rate} />}
-              collapsible={{ storageKey: 'performance.live-speed', total: speed.series.length }}
+              collapsible={{ storageKey: 'performance.live-speed', total: speed.series.length, limit: SPEED_COLLAPSED_CHARTS }}
             >
               <SpeedSeriesPanel series={speed.series} foldedCount={speed.foldedCount} />
             </Panel>

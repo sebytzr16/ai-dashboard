@@ -3,6 +3,9 @@ import { collapseRows, usePanelCollapsed } from '../../components/ui';
 import type { SpeedSeries } from './helpers';
 import { RateLegend } from './parts';
 
+/** Charts a collapsed Live speed card keeps; matches the grid's 4/2 columns. */
+export const SPEED_COLLAPSED_CHARTS = 4;
+
 export interface SpeedSeriesPanelProps {
   series: readonly SpeedSeries[];
   foldedCount: number;
@@ -10,7 +13,7 @@ export interface SpeedSeriesPanelProps {
 
 /** One compact uPlot per agent; extra agents are folded into the "Others" series. */
 export function SpeedSeriesPanel({ series, foldedCount }: SpeedSeriesPanelProps) {
-  // A collapsed card keeps the first three charts; the folded-agents note stays visible.
+  // A collapsed card keeps the first four charts (one full row at 4 columns, two at 2); the folded-agents note stays visible.
   const collapsed = usePanelCollapsed();
   if (series.length === 0) {
     return (
@@ -19,7 +22,7 @@ export function SpeedSeriesPanel({ series, foldedCount }: SpeedSeriesPanelProps)
       </div>
     );
   }
-  const visible = collapseRows([...series], collapsed, 3).visible;
+  const visible = collapseRows([...series], collapsed, SPEED_COLLAPSED_CHARTS).visible;
   return (
     <>
       <div className="perf-series-grid">
