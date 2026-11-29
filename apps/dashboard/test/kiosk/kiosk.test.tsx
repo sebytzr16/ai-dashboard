@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactElement } from 'react';
 import { act } from 'react-dom/test-utils';
@@ -10,6 +11,8 @@ import { useWakeLock } from '../../src/lib/kiosk';
 import { SessionCard } from '../../src/screens/settings/cards/SessionCard';
 import { settingsFixture } from '../settings/fixtures';
 
+// uPlot reads matchMedia at import time, before any beforeAll stub.
+vi.hoisted(() => Object.defineProperty(window, 'matchMedia', { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }) }));
 vi.mock('../../src/screens/settings/api', () => ({
   loadCurrentWorkSession: vi.fn(() => Promise.resolve({ workSession: null })),
   endCurrentWorkSession: vi.fn(),
@@ -263,7 +266,7 @@ describe('settings display rows', () => {
 
 describe('kiosk shell entry points', () => {
   it('ships a manifest link and safe-area viewport in index.html', () => {
-    const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
+    const html = readFileSync(join(__dirname, '../../index.html'), 'utf8');
     expect(html).toContain('rel="manifest" href="/manifest.webmanifest"');
     expect(html).toContain('name="mobile-web-app-capable" content="yes"');
     expect(html).toContain('viewport-fit=cover');
