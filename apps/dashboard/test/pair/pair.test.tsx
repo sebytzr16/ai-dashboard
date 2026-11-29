@@ -171,7 +171,7 @@ describe('pairing route', () => {
     expect(html).toContain('Enter the 6-digit code shown on the host PC');
     expect(html).toContain('value="Tablet"');
     expect(html).toContain('inputMode="numeric"');
-    expect(html).toContain('autocomplete="one-time-code"');
+    expect(html).toContain('autoComplete="one-time-code"');
     expect(html).toContain('pattern="\\d{6}"');
     expect(html).toContain('Pair');
     expect(html).not.toContain('fragment-secret');
