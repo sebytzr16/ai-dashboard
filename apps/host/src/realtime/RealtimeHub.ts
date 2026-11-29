@@ -109,6 +109,19 @@ export class RealtimeHub {
     }
   }
 
+  /** Push a fresh filtered snapshot to every attached peer without invalidating its cursor. */
+  resnapshotAll(): void {
+    const snapshot = this.snapshot();
+    for (const [socket, peer] of this.peers) {
+      if (!peer.cursor) continue;
+      // Deliver events and samples the peer has not seen before the snapshot overwrites
+      // its cursor, so the batch committed just before this call is not skipped.
+      this.replay(socket, peer);
+      this.flushMetrics(socket, peer);
+      this.sendSnapshot(socket, peer, snapshot);
+    }
+  }
+
   closeDevice(deviceId: Id): void {
     for (const [socket, peer] of this.peers) {
       if (peer.auth.deviceId === deviceId) this.drop(socket);

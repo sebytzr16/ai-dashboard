@@ -6,6 +6,7 @@ import type {
 import { GroupPanel } from '../../src/screens/overview/GroupPanel';
 import { StatRow } from '../../src/screens/overview/StatRow';
 import { Overview } from '../../src/screens/overview';
+import { METRIC_NAMES, seriesKey } from '../../src/store/metrics';
 
 /**
  * The screen components subscribe through `useDashboard`; server rendering cannot
@@ -162,6 +163,68 @@ describe('overview KPI row', () => {
     expect(contextTile.match(/50\.0%/g) ?? []).toHaveLength(1);
     expect(contextTile.match(/100K/g) ?? []).toHaveLength(1);
     expect(contextTile).not.toContain('(100K / 200K)');
+  });
+
+  it('derives the Tokens/s tile from the last minute of the WorkSession series', () => {
+    holder.state = {
+      snapshot: snapshot({
+        rollups: [
+          {
+            ...agentRollup('ws1', { rate: 8 }),
+            // The rollup claims an exact whole-session rate; the window mean must still
+            // be labelled derived rather than borrowing the rollup's quality.
+            tokensPerSecond: measured(8, 'exact'),
+            scope: { kind: 'workSession', id: 'ws1' },
+          },
+        ],
+      }),
+      events: [],
+      samples: [],
+      series: {
+        [seriesKey('workSession', 'ws1', METRIC_NAMES.tokensPerSecond)]: [
+          seriesPoint(30, 1_500),
+          seriesPoint(59, 4_500),
+        ],
+      },
+      connection: 'connected',
+      privacyMode: false,
+    };
+
+    const html = renderToStaticMarkup(<StatRow />);
+    expect(html).toContain('Tokens/s');
+    expect(html).not.toContain('Avg tokens/s');
+    expect(html).toContain('last 1 min');
+    const rateTile = html.split('Tokens/s')[1]?.split('Active agents')[0] ?? '';
+    // 6,000 tokens over the 60 s window, not the 8 t/s whole-session rollup.
+    expect(rateTile).toContain('100');
+    expect(rateTile).not.toContain('>8<');
+    expect(rateTile).toContain('data-quality="derived"');
+  });
+
+  it('falls back to the WorkSession rollup rate when the series is empty', () => {
+    holder.state = {
+      snapshot: snapshot({
+        rollups: [
+          {
+            ...agentRollup('ws1', { rate: 8 }),
+            tokensPerSecond: measured(8, 'estimated'),
+            scope: { kind: 'workSession', id: 'ws1' },
+          },
+        ],
+      }),
+      events: [],
+      samples: [],
+      series: {},
+      connection: 'connected',
+      privacyMode: false,
+    };
+
+    const html = renderToStaticMarkup(<StatRow />);
+    const rateTile = html.split('Tokens/s')[1]?.split('Active agents')[0] ?? '';
+    // The rollup value and its own quality are shown, without the window label.
+    expect(rateTile).toContain('>8<');
+    expect(rateTile).toContain('data-quality="estimated"');
+    expect(rateTile).not.toContain('last 1 min');
   });
 
   it('renders an em dash when no cost is reported', () => {

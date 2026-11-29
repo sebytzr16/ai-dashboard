@@ -64,6 +64,8 @@ export interface ToolPayload {
   invocationId?: Id;
   durationMs?: number;
   summary?: string;
+  /** Why a failed call did not succeed; absent when the call completed or the source does not say. */
+  outcome?: 'error' | 'denied' | 'interrupted' | 'cancelled';
 }
 
 export interface GitPayload {

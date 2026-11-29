@@ -151,6 +151,8 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
       if (enabled) supervisor.start(adapterId, startedAt);
       else if (!integrationEnablement.isEnabledForAdapter(adapterId)) supervisor.stop(adapterId);
     }
+    // An open page must drop (or gain) the tool's connection without waiting for a reload.
+    hub?.resnapshotAll();
   });
 
   const snapshot = () => projection.snapshot(sessions.current(), store.recent(64), metrics.read().samples);
@@ -406,8 +408,11 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
       (mode === 'live' || (sessions.current()?.status === 'active' && demoTools.has(integrationId)))
         ? integrationConnection(integrationId, label)
         : null,
-    setEnabled: (integrationId: string, enabled: boolean, label?: string) =>
-      integrationConnection(integrationId, label, enabled && sessions.current()?.status === 'active'),
+    setEnabled: (integrationId: string, enabled: boolean, label?: string) => {
+      // The enablement listener resnapshots open pages once the change is committed,
+      // so the snapshot it pushes already reflects the new state.
+      return integrationConnection(integrationId, label, enabled && sessions.current()?.status === 'active');
+    },
   };
   // Snapshots describe integrations the same way the integrations route does; observed
   // adapter ids and demo ids resolve to the catalog id so fixture connections match.

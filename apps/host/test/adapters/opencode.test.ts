@@ -168,6 +168,54 @@ describe('OpenCode readonly adapter', () => {
     controller.abort();
   });
 
+  it('classifies failed tool outcomes from the error envelope without copying its text', async () => {
+    const directory = fixtureDirectory();
+    const { db, path } = createV2Database(directory);
+    db.prepare('INSERT INTO project (id, worktree, name) VALUES (?, ?, ?)').run('p1', directory, 'project');
+    const now = Date.now();
+    insertSession(db, { id: 'sess-parent', time: now });
+    insertAssistantMessage(db, {
+      id: 'msg-tools',
+      sessionId: 'sess-parent',
+      time: now - 1_000,
+      content: [
+        { type: 'tool', id: 'part-error', name: 'bash', state: { status: 'error', error: { type: 'tool.execution', message: 'exit 1' } } },
+        { type: 'tool', id: 'part-denied', name: 'bash', state: { status: 'error', error: { type: 'permission.rejected', message: 'denied by user' } } },
+        { type: 'tool', id: 'part-aborted', name: 'bash', state: { status: 'error', error: { type: 'aborted', message: 'Tool execution interrupted: cancel requested' } } },
+        { type: 'tool', id: 'part-cancelled', name: 'web_search', state: { status: 'error', error: { type: 'unknown', message: 'Web search cancelled' } } },
+        { type: 'tool', id: 'part-failed', name: 'read', state: { status: 'failed', error: { type: 'tool.execution', message: 'boom' } } },
+        { type: 'tool', id: 'part-done', name: 'read', state: { status: 'completed' } },
+      ],
+    });
+
+    const controller = new AbortController();
+    const adapter = createOpenCodeAdapter(options(path));
+    adapters.push(adapter);
+    await adapter.connect(connection(controller.signal, now - 300_000));
+    const page = await adapter.backfill(null, 10);
+
+    const failed = page.events.filter((event) => event.type === 'tool.failed');
+    const outcomeOf = (partId: string): unknown => {
+      const event = failed.find((candidate) => candidate.eventId.endsWith(`:${partId}`));
+      if (!event || typeof event.payload !== 'object' || event.payload === null) return undefined;
+      return 'outcome' in event.payload ? event.payload.outcome : undefined;
+    };
+    expect(outcomeOf('part-error')).toBe('error');
+    expect(outcomeOf('part-denied')).toBe('denied');
+    expect(outcomeOf('part-aborted')).toBe('interrupted');
+    expect(outcomeOf('part-cancelled')).toBe('cancelled');
+    expect(outcomeOf('part-failed')).toBe('error');
+    expect(page.events.filter((event) => event.type === 'tool.completed')).toHaveLength(1);
+    expect(page.events.filter((event) => event.type === 'tool.failed')).toHaveLength(5);
+
+    const serialized = JSON.stringify(failed.map((event) => event.payload));
+    expect(serialized).not.toContain('Web search cancelled');
+    expect(serialized).not.toContain('Tool execution interrupted');
+    expect(serialized).not.toContain('denied by user');
+    expect(page.events.every((event) => event.containsSensitiveContent === false)).toBe(true);
+    controller.abort();
+  });
+
   it('does not claim exact usage when a response row reports no token counters', async () => {
     const directory = fixtureDirectory();
     const { db, path } = createV2Database(directory);

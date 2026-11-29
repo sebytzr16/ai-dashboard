@@ -1,10 +1,38 @@
 import { describe, expect, it } from 'vitest';
+import type { Alert } from '@aidash/contracts';
 import { AlertEngine } from '../../src/alerts/AlertEngine.js';
 import { defaultSettings } from '../../src/settings/schema.js';
 import { Projection } from '../../src/state/Projection.js';
 import { normalizedEvent, statusProvenance } from './helpers.js';
 
 describe('live alert thresholds', () => {
+  it.each(['denied', 'interrupted', 'cancelled'] as const)(
+    'does not count a %s tool call as a repeated failure',
+    (outcome) => {
+      const engine = new AlertEngine();
+      const settings = defaultSettings();
+      for (let index = 0; index < 4; index += 1) {
+        const event = normalizedEvent('tool.failed', {
+          tool: 'bash', invocationId: `inv-${index}`, outcome,
+        }, { agentId: 'agent' });
+        expect(engine.evaluate(event, settings)).toEqual([]);
+      }
+    },
+  );
+
+  it.each(['error', undefined] as const)('still raises repeated failures for %s tool calls', (outcome) => {
+    const engine = new AlertEngine();
+    const settings = defaultSettings();
+    const raised: Alert[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      raised.push(...engine.evaluate(normalizedEvent('tool.failed', {
+        tool: 'bash',
+        ...(outcome === undefined ? {} : { outcome }),
+      }, { agentId: 'agent' }), settings));
+    }
+    expect(raised).toMatchObject([{ ruleId: 'repeated_failures' }]);
+  });
+
   it('uses the latest context percentage for each metric event', () => {
     const engine = new AlertEngine();
     const settings = defaultSettings();

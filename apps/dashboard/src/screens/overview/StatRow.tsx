@@ -5,11 +5,11 @@ import { useDashboard } from '../../store';
 import {
   contextFromRollup, isBusyStatus, selectWorkSessionCostSample, selectWorkSessionSeries, workSessionRollup,
 } from '../../store/selectors';
-import { METRIC_NAMES } from '../../store/metrics';
+import { METRIC_NAMES, windowRate } from '../../store/metrics';
 import {
   ContextMeter, MeasuredValue, QualityBadge, StatTile, formatCompact, formatCurrency, formatPercent,
 } from '../../components/ui';
-import { Sparkline, lastValue } from '../../components/charts';
+import { Sparkline } from '../../components/charts';
 
 const EMPTY_AGENTS: readonly AgentInstance[] = [];
 const EMPTY_ALERTS: readonly Alert[] = [];
@@ -89,7 +89,19 @@ export function StatRow({ compact = false }: StatRowProps = {}) {
 
   const tokenValues = tokenSeries.map((point) => point.v);
   const rateValues = rateSeries.map((point) => point.v);
-  const currentRate = lastValue(rateValues);
+  // The tile shows the same last-minute mean as the per-agent panels, not the whole-session rollup.
+  const windowedRate = useMemo(
+    () => windowRate(rateSeries, rateSeries[rateSeries.length - 1]?.t ?? 0).rate,
+    [rateSeries],
+  );
+  const currentRate = windowedRate ?? rollup?.tokensPerSecond.value ?? null;
+  // The window mean is derived from the newest point; only the rollup fallback may
+  // carry the source's own quality and timestamp.
+  const rateQuality: Quality = windowedRate !== null ? 'derived' : rollup?.tokensPerSecond.quality ?? 'unavailable';
+  const lastRateAt = rateSeries[rateSeries.length - 1]?.t;
+  const rateAsOf = windowedRate !== null
+    ? (lastRateAt === undefined ? undefined : new Date(lastRateAt).toISOString())
+    : rollup?.tokensPerSecond.asOf;
   const activePercent = agents.length === 0 ? 0 : Math.min(100, (activeAgents / agents.length) * 100);
 
   return (
@@ -114,21 +126,24 @@ export function StatRow({ compact = false }: StatRowProps = {}) {
       />
       <StatTile
         compact={compact}
-        label="Avg tokens/s"
+        label="Tokens/s"
         icon={<Gauge size={15} />}
         value={(
           <MeasuredValue
-            value={rollup?.tokensPerSecond.value ?? currentRate}
+            value={currentRate}
             format={(value) => formatCompact(value) ?? '—'}
             unit="t/s"
             unavailableReason="Throughput needs measured generation intervals"
           />
         )}
         meta={(
-          <QualityBadge
-            quality={rollup?.tokensPerSecond.quality ?? (currentRate === null ? 'unavailable' : 'derived')}
-            {...(rollup?.tokensPerSecond.asOf === undefined ? {} : { asOf: rollup.tokensPerSecond.asOf })}
-          />
+          <>
+            <QualityBadge
+              quality={rateQuality}
+              {...(rateAsOf === undefined ? {} : { asOf: rateAsOf })}
+            />
+            {windowedRate !== null ? <span>last 1 min</span> : null}
+          </>
         )}
         spark={rateSeries.length > 1
           ? <Sparkline values={rateValues} label="Throughput trend" tone="cyan" height={compact ? 38 : 26} />

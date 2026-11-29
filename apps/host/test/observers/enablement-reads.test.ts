@@ -338,4 +338,71 @@ describe('enablement-filtered realtime hub', () => {
       hub.close();
     }
   });
+
+  it('pushes a fresh filtered snapshot to an attached peer when a tool is turned off', async () => {
+    const enablement = new IntegrationEnablement();
+    await enablement.record('claude', true, null);
+    await enablement.record('opencode', true, null);
+    const connection = (integrationId: string, label: string): Connection => ({
+      id: `conn:${integrationId}`,
+      integrationId,
+      label,
+      health: { status: 'healthy', lastEventAt: null },
+    });
+    // The host's snapshot supplier already filters integrations through enablement.
+    const snapshot = (): DashboardSnapshot => ({
+      schemaVersion: 1,
+      mode: 'live',
+      asOf: new Date().toISOString(),
+      throughHostSequence: 0,
+      workSession: WORK_SESSION,
+      integrations: [],
+      connections: [connection('claude', 'Claude'), connection('opencode', 'OpenCode')]
+        .filter((entry) => enablement.acceptsIntegration(entry.integrationId)),
+      projects: [],
+      runtimeSessions: [],
+      agents: [],
+      groups: [],
+      panels: [],
+      tasks: [],
+      worktrees: [],
+      alerts: [],
+      notes: [],
+      rollups: [],
+      samples: [],
+      recentEvents: [],
+    });
+    const store = new EventStore();
+    store.reset(WORK_SESSION.id);
+    const hub = new RealtimeHub(store, snapshot, () => false);
+    // Wire the enablement listener exactly as the host does: the snapshot is pushed
+    // only after the change is committed, never before.
+    const unsubscribe = enablement.onChange(() => hub.resnapshotAll());
+    try {
+      const socket = new TestSocket();
+      hub.attach(socket as unknown as WebSocket, { role: 'device', transport: 'lan-http', deviceId: 'tablet' });
+      socket.emit('message', JSON.stringify({ type: 'hello', workSessionId: WORK_SESSION.id, lastHostSequence: null }), false);
+
+      const snapshotsOf = (): ServerMessage[] =>
+        socket.send.mock.calls.map(([data]) => JSON.parse(data) as ServerMessage)
+          .filter((message) => message.type === 'snapshot');
+      expect(snapshotsOf()).toHaveLength(1);
+
+      await enablement.record('claude', false, null);
+
+      const messages = socket.send.mock.calls.map(([data]) => JSON.parse(data) as ServerMessage);
+      expect(messages.some((message) => message.type === 'reset')).toBe(false);
+      // Every snapshot pushed after the change reflects the committed state; a snapshot
+      // taken before commit would still list the disabled tool.
+      const afterChange = snapshotsOf().slice(1);
+      expect(afterChange.length).toBeGreaterThan(0);
+      for (const message of afterChange) {
+        if (message.type !== 'snapshot') continue;
+        expect(message.snapshot.connections.map((entry) => entry.integrationId)).toEqual(['opencode']);
+      }
+    } finally {
+      unsubscribe();
+      hub.close();
+    }
+  });
 });

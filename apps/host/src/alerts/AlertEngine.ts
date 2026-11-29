@@ -81,6 +81,9 @@ export class AlertEngine {
       }
       case 'tool.failed': {
         if (!agentId) break;
+        const payload = event.payload as EventPayloads['tool.failed'];
+        // A denied, interrupted or cancelled call is not a tool failure the agent caused.
+        if (payload.outcome !== undefined && payload.outcome !== 'error') break;
         const failure = this.failures.get(agentId) ?? { count: 0, firstMs: nowMs, lastMs: nowMs };
         if (nowMs - failure.firstMs > FAILURE_WINDOW_MS) {
           failure.count = 0;

@@ -338,9 +338,13 @@ export class Projection {
       case 'response.completed':
         this.applyResponse(event);
         break;
-      case 'tool.failed':
+      case 'tool.failed': {
+        const payload = event.payload as EventPayloads['tool.failed'];
+        // Denied, interrupted or cancelled calls are not tool errors, mirroring the alert rule.
+        if (payload.outcome !== undefined && payload.outcome !== 'error') break;
         this.metricsFor(event.agentId, event.workSessionId).errors++;
         break;
+      }
       default:
         break;
     }

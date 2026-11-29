@@ -112,6 +112,20 @@ function toolStatusOf(value: unknown): 'started' | 'completed' | 'failed' {
   return 'started';
 }
 
+type ToolOutcome = NonNullable<EventPayloads['tool.failed']['outcome']>;
+
+/** Classify a failed tool call from OpenCode's error envelope; never copy the message. */
+function toolOutcomeOf(status: 'started' | 'completed' | 'failed', error: unknown): ToolOutcome | null {
+  if (status !== 'failed') return null;
+  const detail = record(error);
+  const kind = stringField(detail, 'type');
+  if (kind === 'permission.rejected') return 'denied';
+  if (kind === 'aborted') return 'interrupted';
+  const message = stringField(detail, 'message');
+  if (message && /cancel/i.test(message)) return 'cancelled';
+  return 'error';
+}
+
 /**
  * Passive OpenCode adapter over the installed SQLite store. Read-only, fixed SELECTs,
  * row-id/time_updated dedupe with a two-minute overlap, adaptive polling, no writes.
@@ -533,11 +547,13 @@ export class OpenCodeAdapter implements Adapter {
       const data = part.data;
       if (!data || data.type !== 'tool') continue;
       const state = record(data.state);
+      const status = toolStatusOf(state?.status);
       this.processToolPart({
         id: part.id,
         name: stringField(data, 'tool') ?? 'tool',
         callId: stringField(data, 'callID'),
-        status: toolStatusOf(state?.status),
+        status,
+        outcome: toolOutcomeOf(status, state?.error),
       }, part.sessionId, part.timeUpdated, connection, emit);
     }
   }
@@ -550,11 +566,13 @@ export class OpenCodeAdapter implements Adapter {
       const part = record(value);
       if (!part || part.type !== 'tool') return;
       const state = record(part.state);
+      const status = toolStatusOf(state?.status);
       parts.push({
         id: stringField(part, 'id') ?? `${row.id}:part:${index}`,
         name: stringField(part, 'name') ?? stringField(part, 'tool') ?? 'tool',
         callId: stringField(part, 'callID'),
-        status: toolStatusOf(state?.status),
+        status,
+        outcome: toolOutcomeOf(status, state?.error),
       });
     });
     return parts;
@@ -576,6 +594,7 @@ export class OpenCodeAdapter implements Adapter {
     const payload: EventPayloads['tool.started'] = {
       tool: boundedText(part.name, MAX_TOOL_NAME) ?? 'tool',
       ...(part.callId ? { invocationId: part.callId.slice(0, 128) } : { invocationId: part.id.slice(0, 128) }),
+      ...(type === 'tool.failed' && part.outcome !== null ? { outcome: part.outcome } : {}),
     };
     emit(this.buildEvent(type, sessionId, payload, connection, {
       eventId: `${agentIdFor(connection.connectionId, sessionId)}:${type}:${part.id}`,
@@ -726,6 +745,7 @@ interface ToolPartView {
   name: string;
   callId: string | null;
   status: 'started' | 'completed' | 'failed';
+  outcome: ToolOutcome | null;
 }
 
 export function createOpenCodeAdapter(options: OpenCodeAdapterOptions = {}): Adapter {

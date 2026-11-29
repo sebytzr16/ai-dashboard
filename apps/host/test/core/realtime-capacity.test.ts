@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { ServerMessage } from '@aidash/contracts';
+import type { DashboardSnapshot, ServerMessage } from '@aidash/contracts';
 import type { WebSocket } from 'ws';
 import { EventStore } from '../../src/events/EventStore.js';
 import { IntegrationEnablement } from '../../src/observers/IntegrationEnablement.js';
@@ -100,4 +100,55 @@ it('filters retained replay and discards disabled events from backpressured batc
   queued.bufferedAmount = 0;
   vi.advanceTimersByTime(300);
   expectOnlyCodex(queued);
+});
+
+it('replays events past the peer cursor before a resnapshot moves it forward', () => {
+  const session = {
+    id: 'ws-1', status: 'active' as const, startedAt: '2026-11-28T09:00:00.000Z',
+    captureContent: false, retainAnonymousAggregates: false,
+  };
+  const store = new EventStore();
+  store.reset(session.id);
+  const first = normalizedEvent('agent.started', {
+    name: 'first', status: 'active', statusProvenance: statusProvenance(),
+  }, { workSessionId: session.id, agentId: 'a1', hostSequence: 1 });
+  store.append(first);
+  hub = new RealtimeHub(store, (): DashboardSnapshot => ({
+    schemaVersion: 1,
+    mode: 'live',
+    asOf: new Date().toISOString(),
+    throughHostSequence: store.highWaterMark(),
+    workSession: session,
+    integrations: [],
+    connections: [],
+    projects: [],
+    runtimeSessions: [],
+    agents: [],
+    groups: [],
+    panels: [],
+    tasks: [],
+    worktrees: [],
+    alerts: [],
+    notes: [],
+    rollups: [],
+    samples: [],
+    recentEvents: store.recent(),
+  }), () => false);
+
+  const socket = attachDevice('tablet');
+  socket.emit('message', JSON.stringify({ type: 'hello', workSessionId: null, lastHostSequence: null }), false);
+  expect(socket.send.mock.calls.map(([data]) => (JSON.parse(data) as ServerMessage).type)).toEqual(['hello', 'snapshot']);
+  socket.send.mockClear();
+
+  // The event lands after the peer's last replay, before the next resnapshot.
+  const second = normalizedEvent('agent.status', {
+    status: 'idle', statusProvenance: statusProvenance(),
+  }, { workSessionId: session.id, agentId: 'a1', hostSequence: 2 });
+  store.append(second);
+  hub.resnapshotAll();
+
+  const messages = socket.send.mock.calls.map(([data]) => JSON.parse(data) as ServerMessage);
+  expect(messages.map((message) => message.type)).toEqual(['event.batch', 'snapshot']);
+  const batch = messages[0];
+  expect(batch?.type === 'event.batch' ? batch.events.map((event) => event.hostSequence) : []).toEqual([2]);
 });
