@@ -31,10 +31,11 @@ export const BarBreakdown = memo(function BarBreakdown({
   return (
     <div className="bar-breakdown" role="list" aria-label={label}>
       {items.map((item, index) => {
-        const known = typeof item.value === 'number' && Number.isFinite(item.value) && item.value >= 0;
-        const percent = !known || item.value === 0 || max === 0
+        const value = typeof item.value === 'number' && Number.isFinite(item.value) && item.value >= 0 ? item.value : null;
+        const known = value !== null;
+        const percent = !known || value === 0 || max === 0
           ? 0
-          : Math.max(2, (item.value / max) * 100);
+          : Math.max(2, ((value ?? 0) / max) * 100);
         const color = item.color ?? CHART_COLORS[tone];
         const display = known ? (item.display ?? item.value) : '—';
         return (
@@ -45,7 +46,7 @@ export const BarBreakdown = memo(function BarBreakdown({
               role={known ? 'meter' : undefined}
               aria-valuemin={known ? 0 : undefined}
               aria-valuemax={known ? max : undefined}
-              aria-valuenow={known ? item.value : undefined}
+              aria-valuenow={value ?? undefined}
               aria-label={`${item.label}: ${display}${unit ? ` ${unit}` : ''}`}
             >
               <span className="bar-fill" style={{ width: `${percent}%`, background: color }} />
