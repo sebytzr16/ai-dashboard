@@ -9,7 +9,7 @@ import type { ConnectionPill } from '../../store/selectors';
 import { maskWorktreeLabel } from '../../store/privacy';
 import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatTile, StatusChip, Tag,
-  formatCompact, formatNumber, formatRelativeAge,
+  collapseRows, formatCompact, formatNumber, formatRelativeAge, usePanelCollapsed,
 } from '../../components/ui';
 import type { NormalizedEvent } from '@aidash/contracts';
 import {
@@ -140,18 +140,74 @@ export interface WorkflowTaskListProps {
   onClearStage: () => void;
 }
 
+interface WorkflowTaskRowsProps {
+  tasks: readonly Task[];
+  agents: readonly AgentInstance[];
+  worktrees: readonly Worktree[];
+  privacyMode: boolean;
+  maskIndex: ReadonlyMap<string, number>;
+  selectedAgentId: string | null;
+  onSelectAgent: (agentId: string) => void;
+}
+
+/** Rows render in a child so they can read the surrounding Panel's collapse state. */
+function WorkflowTaskRows({
+  tasks, agents, worktrees, privacyMode, maskIndex, selectedAgentId, onSelectAgent,
+}: WorkflowTaskRowsProps) {
+  const collapsed = usePanelCollapsed();
+  const { visible } = collapseRows([...tasks], collapsed);
+  const agentIndex = new Map(agents.map((agent, index) => [agent.id, { agent, index }]));
+  const worktreeIndex = new Map(worktrees.map((worktree, index) => [worktree.id, index]));
+
+  return (
+    <div className="wf-task-list">
+      {visible.map((task) => {
+        const owner = task.ownerAgentId ? agentIndex.get(task.ownerAgentId) : undefined;
+        const name = owner ? maskedAgentName(owner.agent, maskIndex, privacyMode) : 'Unassigned';
+        const worktree = task.worktreeId ? worktrees.find((candidate) => candidate.id === task.worktreeId) : undefined;
+        const worktreeLabel = worktree
+          ? maskWorktreeLabel(worktree.branch.value, worktreeIndex.get(worktree.id) ?? 0, privacyMode)
+          : null;
+        const age = formatRelativeAge(task.startedAt ?? task.assignedAt ?? null);
+        const selectable = Boolean(task.ownerAgentId);
+        const taskTitle = maskTaskTitle(task.title, privacyMode);
+        return (
+          <button
+            key={task.id}
+            type="button"
+            className="wf-task"
+            aria-pressed={Boolean(task.ownerAgentId && task.ownerAgentId === selectedAgentId)}
+            onClick={() => {
+              if (task.ownerAgentId) onSelectAgent(task.ownerAgentId);
+            }}
+            disabled={!selectable}
+            title={selectable ? `Select ${name}` : 'No owner agent reported'}
+          >
+            <span className="wf-task-title truncate" title={taskTitle}>{taskTitle}</span>
+            <span className="wf-task-agent truncate" title={name}>{name}</span>
+            <span className="wf-task-worktree">
+              {worktreeLabel ? <Tag title={worktreeLabel}>{worktreeLabel}</Tag> : <span className="faint">—</span>}
+            </span>
+            <span className="wf-task-status"><Tag tone={TASK_STATUS_TONE[task.status]}>{TASK_STATUS_LABEL[task.status]}</Tag></span>
+            <span className="wf-task-age tabular">{age ?? '—'}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function WorkflowTaskList({
   tasks, agents, worktrees, privacyMode, maskIndex, selectedAgentId, stage, onSelectAgent, onClearStage,
 }: WorkflowTaskListProps) {
   const visible = useMemo(() => tasksInStage(tasks, stage), [tasks, stage]);
-  const agentIndex = new Map(agents.map((agent, index) => [agent.id, { agent, index }]));
-  const worktreeIndex = new Map(worktrees.map((worktree, index) => [worktree.id, index]));
 
   return (
     <Panel
       className="wf-tasks"
       title="Tasks"
       subtitle={stage === null ? 'All reported tasks' : `${STAGE_LABEL[stage]} tasks`}
+      collapsible={{ storageKey: 'workflow.tasks', total: visible.length }}
       actions={stage === null ? null : (
         <button type="button" className="btn btn-quiet xs" onClick={onClearStage}>Show all</button>
       )}
@@ -161,40 +217,15 @@ export function WorkflowTaskList({
           {stage === null ? 'No tasks reported in this session yet.' : `No ${STAGE_LABEL[stage].toLowerCase()} tasks right now.`}
         </p>
       ) : (
-        <div className="wf-task-list">
-          {visible.map((task) => {
-            const owner = task.ownerAgentId ? agentIndex.get(task.ownerAgentId) : undefined;
-            const name = owner ? maskedAgentName(owner.agent, maskIndex, privacyMode) : 'Unassigned';
-            const worktree = task.worktreeId ? worktrees.find((candidate) => candidate.id === task.worktreeId) : undefined;
-            const worktreeLabel = worktree
-              ? maskWorktreeLabel(worktree.branch.value, worktreeIndex.get(worktree.id) ?? 0, privacyMode)
-              : null;
-            const age = formatRelativeAge(task.startedAt ?? task.assignedAt ?? null);
-            const selectable = Boolean(task.ownerAgentId);
-            const taskTitle = maskTaskTitle(task.title, privacyMode);
-            return (
-              <button
-                key={task.id}
-                type="button"
-                className="wf-task"
-                aria-pressed={Boolean(task.ownerAgentId && task.ownerAgentId === selectedAgentId)}
-                onClick={() => {
-                  if (task.ownerAgentId) onSelectAgent(task.ownerAgentId);
-                }}
-                disabled={!selectable}
-                title={selectable ? `Select ${name}` : 'No owner agent reported'}
-              >
-                <span className="wf-task-title truncate" title={taskTitle}>{taskTitle}</span>
-                <span className="wf-task-agent truncate" title={name}>{name}</span>
-                <span className="wf-task-worktree">
-                  {worktreeLabel ? <Tag title={worktreeLabel}>{worktreeLabel}</Tag> : <span className="faint">—</span>}
-                </span>
-                <span className="wf-task-status"><Tag tone={TASK_STATUS_TONE[task.status]}>{TASK_STATUS_LABEL[task.status]}</Tag></span>
-                <span className="wf-task-age tabular">{age ?? '—'}</span>
-              </button>
-            );
-          })}
-        </div>
+        <WorkflowTaskRows
+          tasks={visible}
+          agents={agents}
+          worktrees={worktrees}
+          privacyMode={privacyMode}
+          maskIndex={maskIndex}
+          selectedAgentId={selectedAgentId}
+          onSelectAgent={onSelectAgent}
+        />
       )}
     </Panel>
   );
@@ -313,7 +344,7 @@ export interface RelationshipListProps {
 }
 
 function RelationshipNodeRow({
-  node, privacyMode, maskIndex, selectedAgentId, reviewerAgentIds, onSelectAgent, depth,
+  node, privacyMode, maskIndex, selectedAgentId, reviewerAgentIds, onSelectAgent, depth, renderChildren = true,
 }: {
   node: RelationshipNode;
   privacyMode: boolean;
@@ -322,6 +353,8 @@ function RelationshipNodeRow({
   reviewerAgentIds: ReadonlySet<string>;
   onSelectAgent: (agentId: string) => void;
   depth: number;
+  /** False for the flat collapsed preview, which shows rows without their subtrees. */
+  renderChildren?: boolean;
 }) {
   const name = maskedAgentName(node.agent, maskIndex, privacyMode);
   const isReviewer = reviewerAgentIds.has(node.agent.id);
@@ -340,7 +373,7 @@ function RelationshipNodeRow({
         {isReviewer ? <Tag tone="amber">reviewer</Tag> : null}
         <StatusChip status={node.agent.status} compact />
       </button>
-      {node.children.length > 0 ? (
+      {renderChildren && node.children.length > 0 ? (
         <ul
           className="wf-tree-children"
           data-columns={node.children.every((child) => child.children.length === 0) ? 'true' : undefined}
@@ -363,10 +396,53 @@ function RelationshipNodeRow({
   );
 }
 
+export interface RelationshipRow {
+  node: RelationshipNode;
+  depth: number;
+}
+
+/** Pre-order rows keep the tree's reported order for the collapsed preview. */
+export function relationshipRows(nodes: readonly RelationshipNode[]): RelationshipRow[] {
+  const rows: RelationshipRow[] = [];
+  const visit = (list: readonly RelationshipNode[], depth: number): void => {
+    for (const node of list) {
+      rows.push({ node, depth });
+      visit(node.children, depth + 1);
+    }
+  };
+  visit(nodes, 0);
+  return rows;
+}
+
 export function RelationshipList({
   nodes, privacyMode, maskIndex, selectedAgentId, reviewerAgentIds, onSelectAgent,
 }: RelationshipListProps) {
+  const collapsed = usePanelCollapsed();
+  const rows = useMemo(() => relationshipRows(nodes), [nodes]);
+
   if (nodes.length === 0) return <p className="muted small">No agent relationships reported.</p>;
+
+  if (collapsed) {
+    const { visible } = collapseRows(rows, true);
+    return (
+      <ul className="wf-tree" data-flat="true">
+        {visible.map(({ node, depth }) => (
+          <RelationshipNodeRow
+            key={node.agent.id}
+            node={node}
+            privacyMode={privacyMode}
+            maskIndex={maskIndex}
+            selectedAgentId={selectedAgentId}
+            reviewerAgentIds={reviewerAgentIds}
+            onSelectAgent={onSelectAgent}
+            depth={depth}
+            renderChildren={false}
+          />
+        ))}
+      </ul>
+    );
+  }
+
   return (
     <ul className="wf-tree">
       {nodes.map((node) => (
@@ -405,6 +481,50 @@ export interface AgentEventsPanelProps {
   pill: ConnectionPill;
 }
 
+function EventSummary({ row }: { row: EventRow }) {
+  return (
+    <>
+      <span className="wf-event-time tabular">{row.time}</span>
+      <Tag tone={EVENT_TAG_TONE[row.tag]}>{row.tag}</Tag>
+      <span className="wf-event-text">{row.text}</span>
+    </>
+  );
+}
+
+/**
+ * Collapsed cards show only the newest three rows as summaries; the expandable
+ * per-event detail blocks stay out of the brief view so the card keeps its height.
+ */
+function AgentEventRows({ rows }: { rows: EventRow[] }) {
+  const collapsed = usePanelCollapsed();
+  const { visible } = collapseRows(rows, collapsed);
+
+  return (
+    <div className="wf-event-list">
+      {visible.map((row: EventRow) => (
+        collapsed ? (
+          <div className="wf-event" key={row.id} data-static="true">
+            <div className="wf-event-summary">
+              <EventSummary row={row} />
+            </div>
+          </div>
+        ) : (
+          <details className="wf-event" key={row.id}>
+            <summary className="wf-event-summary">
+              <EventSummary row={row} />
+              <ChevronRight className="wf-event-chevron" size={15} aria-hidden="true" />
+            </summary>
+            <p className="wf-event-detail">
+              <MessageSquare size={12} aria-hidden="true" />
+              {row.detail ?? 'No additional metadata for this event.'}
+            </p>
+          </details>
+        )
+      ))}
+    </div>
+  );
+}
+
 export function AgentEventsPanel({
   events, agentId, agents, worktrees = [], privacyMode, maskIndex, pill,
 }: AgentEventsPanelProps) {
@@ -426,6 +546,7 @@ export function AgentEventsPanel({
       title="Agent Events"
       subtitle={`Chronological events for ${name}`}
       badge={<ConnectionBadge pill={pill} />}
+      collapsible={{ storageKey: 'workflow.agent-events', total: rows.length }}
       actions={(
         <>
           <label className="sr-only" htmlFor="wf-event-filter">Filter agent events</label>
@@ -446,22 +567,7 @@ export function AgentEventsPanel({
       {rows.length === 0 ? (
         <p className="muted small">No matching events for {name} in this session yet.</p>
       ) : (
-        <div className="wf-event-list">
-          {rows.map((row: EventRow) => (
-            <details className="wf-event" key={row.id}>
-              <summary className="wf-event-summary">
-                <span className="wf-event-time tabular">{row.time}</span>
-                <Tag tone={EVENT_TAG_TONE[row.tag]}>{row.tag}</Tag>
-                <span className="wf-event-text">{row.text}</span>
-                <ChevronRight className="wf-event-chevron" size={15} aria-hidden="true" />
-              </summary>
-              <p className="wf-event-detail">
-                <MessageSquare size={12} aria-hidden="true" />
-                {row.detail ?? 'No additional metadata for this event.'}
-              </p>
-            </details>
-          ))}
-        </div>
+        <AgentEventRows rows={rows} />
       )}
     </Panel>
   );

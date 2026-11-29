@@ -15,7 +15,7 @@ import {
 } from '../../components/ui';
 import {
   AgentContextSummary, AgentEventsPanel, BottleneckBanner, GitPanel, RelationshipList,
-  WorkflowKpiRow, WorkflowProgress, WorkflowTaskList,
+  WorkflowKpiRow, WorkflowProgress, WorkflowTaskList, relationshipRows,
 } from './parts';
 import type { AgentEventsPanelProps } from './parts';
 import { AgentTrend } from './AgentTrend';
@@ -126,6 +126,7 @@ export function Workflow() {
   const git = gitView(worktree ?? null, privacyMode, Math.max(worktreeIndex, 0));
 
   const nodes = useMemo(() => relationshipTree(agents), [agents]);
+  const relationshipCount = useMemo(() => relationshipRows(nodes).length, [nodes]);
   const reviewers = useMemo(() => reviewerIds(tasks), [tasks]);
   const hint = useMemo(() => bottleneckFromTimes(tasks, blockedSince), [tasks, blockedSince]);
 
@@ -335,7 +336,11 @@ export function Workflow() {
             <GitPanel data={git} />
           </div>
 
-          <Panel title="Agent relationships" subtitle="Built from reported parent/child links; flat agents stay flat">
+          <Panel
+            title="Agent relationships"
+            subtitle="Built from reported parent/child links; flat agents stay flat"
+            collapsible={{ storageKey: 'workflow.relationships', total: relationshipCount }}
+          >
             <RelationshipList
               nodes={nodes}
               privacyMode={privacyMode}
@@ -356,7 +361,7 @@ export function Workflow() {
               pill={pill}
             />
           ) : (
-            <Panel title="Agent Events">
+            <Panel title="Agent Events" collapsible={{ storageKey: 'workflow.agent-events' }}>
               <EmptyState title="No agent selected" description="Select an agent to see its chronological events." />
             </Panel>
           )}
