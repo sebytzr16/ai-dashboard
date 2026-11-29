@@ -41,11 +41,12 @@ describe('tool catalog', () => {
     expect(DISCOVERY_INTEGRATION_NAMES.codex).toBe('Codex');
     expect(DISCOVERY_INTEGRATION_NAMES.opencode).toBe('OpenCode');
     expect(DISCOVERY_INTEGRATION_NAMES.dsh).toBe('DeepSeek Harness');
-    for (const integrationId of ['claude', 'codex', 'opencode', 'dsh', 'gemini', 'qwen', 'copilot', 'lmstudio', 'cline', 'roo', 'kilo']) {
+    for (const integrationId of ['claude', 'codex', 'opencode', 'gemini', 'qwen', 'copilot', 'lmstudio', 'cline', 'roo', 'kilo']) {
       expect(entryFor(integrationId).telemetry).toBe('adapter');
     }
     expect(entryFor('cursor').telemetry).toBe('detect-only');
     expect(isDetectOnly('cursor')).toBe(true);
+    expect(isDetectOnly('dsh')).toBe(true);
     expect(isDetectOnly('claude')).toBe(false);
   });
 

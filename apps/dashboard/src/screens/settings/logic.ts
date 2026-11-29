@@ -158,7 +158,8 @@ export function buildIntegrationRows(
       id: tool.id,
       name: tool.name || tool.id,
       detectedVersion: tool.detectedVersion,
-      lastSeen: detection?.lastSeen ?? health?.lastEventAt ?? null,
+      // Live activity beats the folder date discovery reports.
+      lastSeen: newestTimestamp(health?.lastEventAt ?? null, detection?.lastSeen ?? null),
       capabilities: tool.capabilities,
       enabled,
       // A known host catalog tool may be enabled even when discovery is degraded,
@@ -402,4 +403,10 @@ export function shouldAutoOpenSetup(input: SetupVisibilityInput): boolean {
   if (input.mode === 'demo') return false;
   if (!input.ready) return false;
   return !input.setupDone && input.enabledIntegrations === 0 && input.agentCount === 0;
+}
+
+function newestTimestamp(a: string | null, b: string | null): string | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Date.parse(a) >= Date.parse(b) ? a : b;
 }

@@ -107,7 +107,8 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
     integrationId: 'dsh',
     name: 'DeepSeek Harness',
     kind: 'cli',
-    telemetry: 'adapter',
+    // No adapter: dsh runs through OpenCode, whose adapter already reports them.
+    telemetry: 'detect-only',
     locations: (ctx) => [directory(join(ctx.home, '.dsh', 'sessions'))],
   },
   {
