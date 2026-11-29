@@ -27,8 +27,10 @@
   min-height: var(--wf-fill-height);
 }
 
-/* Title, connection pill and subtitle share one row while the width allows it. */
-.wf-header {
+/* Title, connection pill and subtitle share one row while the width allows it.
+   `.page-header` in base.css is imported after this screen's CSS, so the shared
+   header defaults (flex-end alignment, wide gap) only lose to a heavier selector. */
+.page-header.wf-header {
   align-items: center;
   gap: var(--space-1) var(--space-3);
   min-width: 0;
@@ -119,6 +121,9 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
   gap: 4px;
+  /* Distinct from align-items (items within a row): a stretched grid would blow
+     the single chevron row up to whatever height the cell hands it. */
+  align-content: start;
   min-width: 0;
 }
 

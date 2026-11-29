@@ -63,7 +63,12 @@ export function Overview() {
     [snapshot, configuredPanels],
   );
   // Empty slots collapse into one add-panel placeholder so filled panels can span.
-  const filledPanels = panels.filter((panel) => panel.target !== null);
+  // Only kinds this screen renders count as filled: a configured project/connection/
+  // runtimeSession panel falls through to AddPanelTile, so it must not claim a slot
+  // (its placeholder would otherwise widen the grid on its own).
+  const filledPanels = panels.filter(
+    (panel) => panel.target?.kind === 'agent' || panel.target?.kind === 'group',
+  );
 
   if (!snapshot) {
     if (connection === 'disconnected' || connection === 'reconnecting') {

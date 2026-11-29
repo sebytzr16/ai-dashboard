@@ -18,6 +18,78 @@ vi.mock('../../src/store', () => ({
 }));
 
 const workflowCss = readFileSync(new URL('../../src/screens/workflow/workflow.css', import.meta.url), 'utf8');
+const baseCss = readFileSync(new URL('../../src/styles/base.css', import.meta.url), 'utf8');
+
+interface CssDeclaration {
+  property: string;
+  value: string;
+}
+
+interface CssRule {
+  selectors: string[];
+  declarations: CssDeclaration[];
+}
+
+/** Top-level rules only; at-rule blocks are skipped whole, comments stripped. */
+function flatRules(css: string): CssRule[] {
+  const source = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules: CssRule[] = [];
+  let index = 0;
+  while (index < source.length) {
+    const open = source.indexOf('{', index);
+    if (open === -1) break;
+    const selector = source.slice(index, open).trim();
+    let depth = 0;
+    let close = open;
+    for (; close < source.length; close += 1) {
+      if (source[close] === '{') depth += 1;
+      if (source[close] === '}') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    if (!selector.startsWith('@')) {
+      rules.push({
+        selectors: selector.split(',').map((part) => part.trim()),
+        declarations: source.slice(open + 1, close)
+          .split(';')
+          .map((entry) => entry.trim())
+          .filter(Boolean)
+          .map((entry) => {
+            const colon = entry.indexOf(':');
+            return { property: entry.slice(0, colon).trim(), value: entry.slice(colon + 1).trim() };
+          }),
+      });
+    }
+    index = close + 1;
+  }
+  return rules;
+}
+
+/**
+ * Value the cascade gives `property` on an element with exactly `classes`, given
+ * the stylesheets in import order. Only plain compound selectors are considered,
+ * which is where the shared `.page-header` vs. screen-class conflict lives.
+ */
+function cascadeValue(sheets: readonly string[], classes: readonly string[], property: string): string | null {
+  let winner: { weight: number; value: string } | null = null;
+  for (const sheet of sheets) {
+    for (const rule of flatRules(sheet)) {
+      for (const selector of rule.selectors) {
+        if (!selector || /\s|[>+~]/.test(selector)) continue;
+        const tokens = selector.match(/\.[\w-]+/g) ?? [];
+        if (tokens.length === 0 || selector.replace(/\.[\w-]+/g, '') !== '') continue;
+        const names = tokens.map((token) => token.slice(1));
+        if (!names.every((name) => classes.includes(name))) continue;
+        const declaration = rule.declarations.find((entry) => entry.property === property);
+        if (!declaration) continue;
+        // Equal specificity keeps the later declaration: source order is iteration order.
+        if (!winner || names.length >= winner.weight) winner = { weight: names.length, value: declaration.value };
+      }
+    }
+  }
+  return winner ? winner.value : null;
+}
 
 const WORK_SESSION = {
   id: 'ws1',
@@ -113,6 +185,18 @@ describe('tight workflow header', () => {
     // One row: a single heading, no nested flex wrapper around title + subtitle.
     expect((header.match(/<h1\b/g) ?? []).length).toBe(1);
     expect(header).not.toContain('<div');
+  });
+
+  it('wins the shared page-header defaults with a heavier selector', () => {
+    // base.css is imported after the screen CSS, so an equal-specificity
+    // `.wf-header` rule would lose to `.page-header` (flex-end alignment, wider gap).
+    const sheets = [workflowCss, baseCss];
+    expect(cascadeValue(sheets, ['page-header', 'wf-header'], 'align-items')).toBe('center');
+    expect(cascadeValue(sheets, ['page-header', 'wf-header'], 'gap')).toBe('var(--space-1) var(--space-3)');
+  });
+
+  it('keeps the stage strip hugging its chevrons instead of stretching them', () => {
+    expect(cascadeValue([workflowCss, baseCss], ['wf-stages'], 'align-content')).toBe('start');
   });
 
   it('keeps the fill root and hugs the compact pipeline', () => {

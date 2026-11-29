@@ -116,6 +116,8 @@ function rect(height: number, top = 0): DOMRect {
 
 /** Tablet portrait cell by default; the short-cell test flips this on. */
 let shortCell = false;
+/** Stretched portrait footer: the summary's grid row is taller than its content. */
+let stretchedFooter = false;
 
 function geometry(element: Element): DOMRect {
   if (shortCell) {
@@ -124,6 +126,18 @@ function geometry(element: Element): DOMRect {
     if (element.classList.contains('group-summary')) return rect(0);
     if (element.classList.contains('group-table-head')) return rect(22, 40);
     if (element.classList.contains('group-row')) return rect(26, 70);
+    return rect(0);
+  }
+  if (stretchedFooter) {
+    if (element.classList.contains('group-body')) return rect(300);
+    if (element.classList.contains('group-table')) return rect(80, 60);
+    if (element.classList.contains('group-summary')) return rect(150, 150);
+    if (element.classList.contains('group-summary-metric')) {
+      const index = Array.from(element.parentElement?.children ?? []).indexOf(element);
+      return rect(30, 150 + index * 36);
+    }
+    if (element.classList.contains('group-table-head')) return rect(22, 60);
+    if (element.classList.contains('group-row')) return rect(26, 90);
     return rect(0);
   }
   if (element.classList.contains('group-body')) return rect(480);
@@ -167,6 +181,7 @@ beforeAll(() => {
 beforeEach(() => {
   vi.stubGlobal('ResizeObserver', MockResizeObserver);
   shortCell = false;
+  stretchedFooter = false;
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
     return geometry(this);
   });
@@ -223,5 +238,21 @@ describe('group panel measured fit', () => {
 
     expect(container.querySelectorAll('.group-row')).toHaveLength(3);
     expect(container.textContent ?? '').toContain('+5 more');
+  });
+
+  it('fits one more row when the portrait summary row is taller than its content', async () => {
+    stretchedFooter = true;
+
+    await act(async () => {
+      root.render(<GroupPanel groupId="group:wrapper" />);
+    });
+    await act(async () => {
+      for (const observer of MockResizeObserver.instances) observer.trigger(300);
+    });
+
+    // The footer's 150 px grid row carries ~48 px of stretch below its 102 px of
+    // content; only the rendered content may be subtracted from the row budget.
+    expect(container.querySelectorAll('.group-row')).toHaveLength(5);
+    expect(container.textContent ?? '').toContain('+3 more');
   });
 });

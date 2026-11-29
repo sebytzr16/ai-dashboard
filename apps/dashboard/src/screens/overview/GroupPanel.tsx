@@ -9,7 +9,7 @@ import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatusChip, Tag, formatCompact,
 } from '../../components/ui';
 import { Sparkline, lastValue } from '../../components/charts';
-import { GROUP_ROW_PITCH, groupRowsForTable, groupVisibleRows } from './helpers';
+import { GROUP_ROW_PITCH, groupRowsForTable } from './helpers';
 
 interface GroupRowProps {
   agentId: string;
@@ -57,10 +57,6 @@ const GroupRow = memo(function GroupRow({ agentId, index }: GroupRowProps) {
 
 export interface GroupPanelProps {
   groupId: string;
-  /** Available cell height; the panel otherwise measures its own height. */
-  availableHeight?: number;
-  /** Alias for availableHeight, matching the panel/cell `height` prop convention. */
-  height?: number;
 }
 
 interface GroupTableFit {
@@ -70,7 +66,20 @@ interface GroupTableFit {
   rowPitch: number;
 }
 
-export const GroupPanel = memo(function GroupPanel({ groupId, availableHeight, height }: GroupPanelProps) {
+/**
+ * Content height of a stacked block: the span from its first to its last child.
+ * A stretched grid/flex item keeps its content at the top, so its own rect would
+ * count the free space as footer and steal a row from the table.
+ */
+function contentHeight(element: HTMLElement): number {
+  const children = Array.from(element.children) as HTMLElement[];
+  const first = children[0]?.getBoundingClientRect();
+  const last = children[children.length - 1]?.getBoundingClientRect();
+  const span = first && last ? last.bottom - first.top : 0;
+  return span > 0 ? span : element.getBoundingClientRect().height;
+}
+
+export const GroupPanel = memo(function GroupPanel({ groupId }: GroupPanelProps) {
   const group = useDashboard((state) => selectGroup(state, groupId));
   const snapshot = useDashboard((state) => state.snapshot);
   const series = useDashboard((state) => state.series);
@@ -98,8 +107,8 @@ export const GroupPanel = memo(function GroupPanel({ groupId, availableHeight, h
       const summaryBelow = Boolean(
         summaryRect && summaryRect.height > 0 && summaryRect.top >= tableRect.bottom - 1,
       );
-      const footerHeight = summaryBelow && summaryRect
-        ? summaryRect.height + bodyGap
+      const footerHeight = summaryBelow && summaryRef.current
+        ? contentHeight(summaryRef.current) + bodyGap
         : 0;
 
       const headHeight = table.querySelector<HTMLElement>('.group-table-head')
@@ -156,11 +165,9 @@ export const GroupPanel = memo(function GroupPanel({ groupId, availableHeight, h
   }
 
   const members = group.agentIds;
-  const visibleCount = availableHeight !== undefined || height !== undefined
-    ? groupVisibleRows(availableHeight ?? height, members.length)
-    : tableFit
-      ? groupRowsForTable(tableFit.tableHeight, members.length, tableFit.rowPitch)
-      : groupVisibleRows(null, members.length);
+  const visibleCount = tableFit
+    ? groupRowsForTable(tableFit.tableHeight, members.length, tableFit.rowPitch)
+    : groupRowsForTable(null, members.length);
   const visible = members.slice(0, visibleCount);
   const hiddenCount = members.length - visibleCount;
 

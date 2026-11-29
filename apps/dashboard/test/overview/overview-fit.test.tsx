@@ -6,7 +6,7 @@ import { GroupPanel } from '../../src/screens/overview/GroupPanel';
 import { StatRow } from '../../src/screens/overview/StatRow';
 import { Overview } from '../../src/screens/overview';
 import {
-  GROUP_FALLBACK_ROWS, groupRowsForTable, groupVisibleRows,
+  GROUP_FALLBACK_ROWS, groupRowsForTable,
 } from '../../src/screens/overview/helpers';
 
 /**
@@ -158,6 +158,23 @@ describe('fit-to-viewport root', () => {
     expect(overviewCss).toMatch(/\.page\.overview-fit > \.overview-panels\[data-filled="1"\] > \.panel/);
     expect(overviewCss).toMatch(/\.page\.overview-fit > \.overview-panels\[data-filled="2"\] > \.add-panel/);
   });
+
+  it('does not count panel kinds the screen cannot render as filled', () => {
+    // A configured project/connection/runtimeSession target falls through to
+    // AddPanelTile, so it must leave the grid collapsed into one placeholder.
+    holder.state = storeState({
+      snapshot: snapshot({ agents: [agent('a1', 'active')] }),
+      configuredPanels: [
+        { id: 'panel:1', slot: 1, target: { kind: 'project', id: 'project:1' } },
+        { id: 'panel:2', slot: 2, target: null },
+        { id: 'panel:3', slot: 3, target: null },
+        { id: 'panel:4', slot: 4, target: null },
+      ],
+    });
+    const html = renderToStaticMarkup(<Overview />);
+    expect(html).toContain('class="overview-panels" aria-label="Monitoring panels" data-filled="0"');
+    expect((html.match(/class="add-panel"/g) ?? [])).toHaveLength(1);
+  });
 });
 
 describe('landscape body row', () => {
@@ -221,13 +238,18 @@ describe('group panel row adaptation', () => {
     { id: 'group:wrapper', name: 'Worker group team', agentIds: memberIds, runtimeSessionIds: [] },
   ];
 
-  it('computes the visible row count from the available height', () => {
-    expect(groupVisibleRows(220, 10)).toBe(3);
-    expect(groupVisibleRows(420, 10)).toBe(6);
-    expect(groupVisibleRows(420, 2)).toBe(2);
-    expect(groupVisibleRows(null, 10)).toBe(GROUP_FALLBACK_ROWS);
-    expect(groupVisibleRows(0, 10)).toBe(GROUP_FALLBACK_ROWS);
-    expect(groupVisibleRows(220, 0)).toBe(0);
+  it('shows the fallback row count until the panel can measure its table', () => {
+    // Server rendering has no layout, so the panel starts from the historical
+    // glance size and a real measurement takes over on the client.
+    holder.state = storeState({
+      snapshot: snapshot({
+        agents: [agent('wrapper', 'active'), ...memberIds.map((id) => agent(id, 'active', 'wrapper'))],
+        groups,
+      }),
+    });
+    const html = renderToStaticMarkup(<GroupPanel groupId="group:wrapper" />);
+    expect((html.match(/class="group-row"/g) ?? [])).toHaveLength(GROUP_FALLBACK_ROWS);
+    expect(html).toContain(`+${memberIds.length - GROUP_FALLBACK_ROWS} more`);
   });
 
   it('fills the measured table area using the real row pitch', () => {
@@ -241,30 +263,5 @@ describe('group panel row adaptation', () => {
     expect(groupRowsForTable(null, 8)).toBe(GROUP_FALLBACK_ROWS);
     expect(groupRowsForTable(0, 8)).toBe(GROUP_FALLBACK_ROWS);
     expect(groupRowsForTable(250, 0, 30)).toBe(0);
-  });
-
-  it('shows three rows and the remaining ones behind +N more at 220 px', () => {
-    holder.state = storeState({
-      snapshot: snapshot({
-        agents: [agent('wrapper', 'active'), ...memberIds.map((id) => agent(id, 'active', 'wrapper'))],
-        groups,
-      }),
-    });
-    const html = renderToStaticMarkup(<GroupPanel groupId="group:wrapper" availableHeight={220} />);
-    expect((html.match(/class="group-row"/g) ?? [])).toHaveLength(3);
-    expect(html).toContain('+5 more');
-    expect(html).not.toContain('Show fewer');
-  });
-
-  it('expands to six rows at 420 px without forcing a fixed four', () => {
-    holder.state = storeState({
-      snapshot: snapshot({
-        agents: [agent('wrapper', 'active'), ...memberIds.map((id) => agent(id, 'active', 'wrapper'))],
-        groups,
-      }),
-    });
-    const html = renderToStaticMarkup(<GroupPanel groupId="group:wrapper" availableHeight={420} />);
-    expect((html.match(/class="group-row"/g) ?? [])).toHaveLength(6);
-    expect(html).toContain('+2 more');
   });
 });
