@@ -1,0 +1,115 @@
+.pair-screen {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background:
+    radial-gradient(900px 520px at 20% -10%, rgba(158, 106, 255, .12), transparent 60%),
+    radial-gradient(700px 440px at 100% 0, rgba(48, 201, 239, .07), transparent 55%),
+    var(--canvas);
+}
+
+.pair-card {
+  width: min(100%, 30rem);
+  min-width: 0;
+}
+
+.pair-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.pair-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.pair-label {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.pair-input {
+  width: 100%;
+  min-height: var(--touch-target);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-sm);
+  background: var(--panel-muted);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--text-base);
+  font-variant-numeric: tabular-nums;
+}
+
+.pair-input:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 1px;
+}
+
+.pair-code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xl);
+  letter-spacing: .35em;
+  text-align: center;
+}
+
+.pair-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.pair-error {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid rgba(251, 107, 124, .38);
+  border-radius: var(--radius-sm);
+  background: var(--coral-soft);
+  color: var(--coral);
+  font-size: var(--text-sm);
+}
+
+.pair-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.pair-success {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  text-align: center;
+  color: var(--mint);
+}
+
+.pair-success-title {
+  color: var(--text);
+  font-size: var(--text-xl);
+  font-weight: var(--weight-semibold);
+}
+
+@media (max-width: 480px) {
+  .pair-screen { padding: var(--space-3); }
+  .pair-code { letter-spacing: .2em; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pair-screen,
+  .pair-input,
+  .pair-actions .btn {
+    transition: none;
+  }
+}

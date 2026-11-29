@@ -1,0 +1,149 @@
+import { KeyRound, Link2, ShieldCheck, Tablet } from 'lucide-react';
+import { useLayoutEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import { EmptyState, Panel, Skeleton } from '../../components/ui';
+import { submitPairing, takePairingSecret, validatePairingForm } from './logic';
+import './pair.css';
+
+type Phase = 'loading' | 'missing' | 'form' | 'paired';
+
+interface PairFormProps {
+  /** Fragment secret captured on mount; never rendered or put back into the URL. */
+  secret: string;
+  onPaired: () => void;
+}
+
+/** Presentational pairing form; exported so tests can render it without browser effects. */
+export function PairForm({ secret, onPaired }: PairFormProps) {
+  const [deviceName, setDeviceName] = useState('Tablet');
+  const [confirmationCode, setConfirmationCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    const invalid = validatePairingForm({ deviceName, confirmationCode });
+    if (invalid) {
+      setError(invalid);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await submitPairing({ secret, confirmationCode, deviceName });
+      onPaired();
+    } catch (submissionError) {
+      setError(submissionError instanceof Error ? submissionError.message : 'Pairing failed; try again');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Panel title="Pair this tablet with AI Dashboard" subtitle="Scan the QR code on the host PC to get here.">
+      <form className="pair-form" onSubmit={(event) => void handleSubmit(event)}>
+        <div className="pair-field">
+          <label className="pair-label" htmlFor="pair-device-name">Device name</label>
+          <input
+            id="pair-device-name"
+            className="pair-input"
+            type="text"
+            value={deviceName}
+            maxLength={64}
+            autoComplete="off"
+            aria-describedby="pair-device-help"
+            onChange={(event) => setDeviceName(event.target.value)}
+          />
+          <span className="pair-hint" id="pair-device-help">Shown in Settings on the host, 1-64 characters.</span>
+        </div>
+
+        <div className="pair-field">
+          <label className="pair-label" htmlFor="pair-confirmation-code">Confirmation code</label>
+          <span className="pair-hint" id="pair-code-help">Enter the 6-digit code shown on the host PC</span>
+          <input
+            id="pair-confirmation-code"
+            className="pair-input pair-code"
+            type="text"
+            inputMode="numeric"
+            pattern="\d{6}"
+            autoComplete="one-time-code"
+            maxLength={6}
+            value={confirmationCode}
+            aria-describedby="pair-code-help"
+            onChange={(event) => setConfirmationCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+          />
+        </div>
+
+        {error ? <p className="pair-error" role="alert">{error}</p> : null}
+
+        <div className="pair-actions">
+          <button className="btn btn-primary" type="submit" disabled={busy}>
+            <Link2 size={16} aria-hidden="true" />
+            {busy ? 'Pairing…' : 'Pair'}
+          </button>
+        </div>
+      </form>
+    </Panel>
+  );
+}
+
+export function Pair() {
+  const [phase, setPhase] = useState<Phase>('loading');
+  const [secret, setSecret] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    // Strip the fragment secret from the address bar before the first paint. The
+    // functional updates keep StrictMode's double effect from losing the value.
+    const found = takePairingSecret(window.location.hash, window.history, '/pair');
+    setSecret((current) => current ?? found);
+    setPhase((current) => (current === 'loading' ? (found ? 'form' : 'missing') : current));
+  }, []);
+
+  function handlePaired(): void {
+    setSecret(null);
+    setPhase('paired');
+  }
+
+  return (
+    <main className="pair-screen">
+      <div className="pair-card">
+        {phase === 'loading' ? (
+          <Panel title="Pair this tablet with AI Dashboard">
+            <Skeleton height="6rem" label="Checking the pairing link" />
+          </Panel>
+        ) : null}
+
+        {phase === 'missing' ? (
+          <EmptyState
+            icon={<KeyRound size={24} aria-hidden="true" />}
+            title="Open this page by scanning the QR code in Settings on the host PC"
+            description="The pairing link carries a one-time secret. Scan the QR code on the host to start pairing."
+          />
+        ) : null}
+
+        {phase === 'form' && secret ? <PairForm secret={secret} onPaired={handlePaired} /> : null}
+
+        {phase === 'paired' ? (
+          <Panel title="Pair this tablet with AI Dashboard">
+            <div className="pair-success" role="status">
+              <ShieldCheck size={40} aria-hidden="true" />
+              <p className="pair-success-title">Paired</p>
+              <p className="pair-hint">
+                <Tablet size={14} aria-hidden="true" />
+                This tablet can now show live dashboard data.
+              </p>
+              <button
+                className="btn btn-primary"
+                type="button"
+                onClick={() => window.location.assign('/overview')}
+              >
+                Open dashboard
+              </button>
+            </div>
+          </Panel>
+        ) : null}
+      </div>
+    </main>
+  );
+}
