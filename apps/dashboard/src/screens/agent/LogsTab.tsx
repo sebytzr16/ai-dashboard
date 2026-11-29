@@ -48,3 +48,7 @@ export function ToolLog({ agentId, limit = 8, title = 'Live Logs' }: { agentId: 
     </Panel>
   );
 }
+
+export function LogsTab({ agentId }: { agentId: string }) {
+  return <ToolLog agentId={agentId} limit={50} title="Logs" />;
+}
