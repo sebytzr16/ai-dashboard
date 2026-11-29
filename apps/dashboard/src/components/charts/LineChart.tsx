@@ -21,7 +21,16 @@ export interface LineChartProps {
   fill?: boolean;
 }
 
-function toAligned(points: readonly ChartPoint[]): [number[], (number | null)[]] {
+/** Window (seconds) shown when a series holds a single sample. */
+const SINGLE_SAMPLE_WINDOW_S = 60;
+
+/**
+ * uPlot widens a zero-width time span itself (by `round(86400 / ms)` seconds) before the `x`
+ * scale `range` callback runs, so one sample ended up on a ~1000-day axis with midnight labels.
+ * Pad that case with a null sample one minute earlier: the span becomes real, the line stays
+ * empty, and the sample lands on the right edge of a last-60-seconds window.
+ */
+export function toAligned(points: readonly ChartPoint[]): [number[], (number | null)[]] {
   const xs: number[] = [];
   const ys: (number | null)[] = [];
   for (const point of points) {
@@ -29,7 +38,32 @@ function toAligned(points: readonly ChartPoint[]): [number[], (number | null)[]]
     xs.push(point.t / 1000);
     ys.push(typeof point.v === 'number' && Number.isFinite(point.v) ? point.v : null);
   }
+  const only = xs[0];
+  if (xs.length === 1 && only !== undefined) {
+    xs.unshift(only - SINGLE_SAMPLE_WINDOW_S);
+    ys.unshift(null);
+  }
   return [xs, ys];
+}
+
+/**
+ * x scale range for uPlot. One sample is padded by `toAligned` to a real minute; a still-degenerate
+ * span (or no data) falls back to the minute before "now" instead of uPlot's default one-day span.
+ */
+export function timeRange(_u: unknown, min: number, max: number): [number, number] {
+  const end = Number.isFinite(max) && max > 0 ? max : Date.now() / 1000;
+  return max - min < 1 || !(max > 0) ? [end - SINGLE_SAMPLE_WINDOW_S, end] : [min, max];
+}
+
+/** One line per tick; HH:MM:SS when the ticks are not on whole minutes. */
+export function formatTimeLabels(splits: readonly number[]): string[] {
+  const withSeconds = splits.some((s) => Math.round(s) % 60 !== 0);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return splits.map((s) => {
+    const d = new Date(s * 1000);
+    const hm = `${d.getHours()}:${pad(d.getMinutes())}`;
+    return withSeconds ? `${hm}:${pad(d.getSeconds())}` : hm;
+  });
 }
 
 /**
@@ -63,8 +97,9 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit, fi
       cursor: { show: false },
       // Token counts and rates are never negative: anchor y at 0 so small changes look small.
       scales: {
-        // A single point would collapse the axis to one instant (0:00 0:00 0:00): show the minute before it.
-        x: { time: true, range: (_u: unknown, min: number, max: number): [number, number] => { const end = Number.isFinite(max) && max > 0 ? max : Date.now() / 1000; return max - min < 1 || !(max > 0) ? [end - 60, end] : [min, max]; } },
+        // One sample is padded by `toAligned` to a real minute; a still-degenerate span (or no
+        // data) falls back to the minute before "now" instead of uPlot's default one-day span.
+        x: { time: true, range: timeRange },
         y: { range: (_u: unknown, _min: number, max: number): [number, number] => [0, max > 0 ? max * 1.1 : 1] } },
       axes: [
         {
@@ -75,15 +110,7 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit, fi
           // At least ~90 px between time labels, so 1 s ticks never pile up.
           space: 90,
           // One line per tick; uPlot's default adds a second date row that the band clips.
-          values: (_u: unknown, splits: number[]) => {
-            const withSeconds = splits.some((s) => Math.round(s) % 60 !== 0);
-            const pad = (n: number): string => String(n).padStart(2, '0');
-            return splits.map((s) => {
-              const d = new Date(s * 1000);
-              const hm = `${d.getHours()}:${pad(d.getMinutes())}`;
-              return withSeconds ? `${hm}:${pad(d.getSeconds())}` : hm;
-            });
-          },
+          values: (_u: unknown, splits: number[]) => formatTimeLabels(splits),
           grid: { stroke: 'rgba(175, 189, 210, .10)', width: 1 },
           ticks: { stroke: 'rgba(175, 189, 210, .18)', width: 1, size: 4 },
         },
