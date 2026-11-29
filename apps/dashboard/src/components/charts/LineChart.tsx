@@ -64,7 +64,7 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit, fi
       // Token counts and rates are never negative: anchor y at 0 so small changes look small.
       scales: {
         // A single point would collapse the axis to one instant (0:00 0:00 0:00): show the minute before it.
-        x: { time: true, range: (_u: unknown, min: number, max: number): [number, number] => (max - min < 1 ? [max - 60, max] : [min, max]) },
+        x: { time: true, range: (_u: unknown, min: number, max: number): [number, number] => { const end = Number.isFinite(max) && max > 0 ? max : Date.now() / 1000; return max - min < 1 || !(max > 0) ? [end - 60, end] : [min, max]; } },
         y: { range: (_u: unknown, _min: number, max: number): [number, number] => [0, max > 0 ? max * 1.1 : 1] } },
       axes: [
         {
