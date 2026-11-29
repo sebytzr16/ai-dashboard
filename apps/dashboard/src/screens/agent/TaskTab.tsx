@@ -82,7 +82,7 @@ export function CurrentTaskCard({ agent }: { agent: AgentInstance }) {
             {task.stage ? <span>Stage: {task.stage}</span> : null}
             {task.assignedAt ? <span>Assigned {ageLabel(task.assignedAt)}</span> : null}
             {task.startedAt ? <span>Started {ageLabel(task.startedAt)}</span> : null}
-            {task.blockingReason ? <span className="dr-task-blocked">Blocked: {task.blockingReason}</span> : null}
+            {task.blockingReason && task.status === 'blocked' ? <span className="dr-task-blocked">Blocked: {task.blockingReason}</span> : null}
           </div>
         </div>
         {progress ? (
@@ -181,7 +181,7 @@ export function TaskTab({ agent }: { agent: AgentInstance }) {
             <dt>Progress</dt>
             <dd>{progress ? `${progress.completed} / ${progress.total} milestones` : 'Not reported'}</dd>
           </div>
-          {task.blockingReason ? (
+          {task.blockingReason && task.status === 'blocked' ? (
             <div>
               <dt>Blocking reason</dt>
               <dd>{task.blockingReason}</dd>
