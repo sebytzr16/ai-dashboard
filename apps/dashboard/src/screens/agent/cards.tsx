@@ -1,7 +1,12 @@
+import { useMemo } from 'react';
 import { Cpu, GitBranch } from 'lucide-react';
 import type { AgentInstance, DashboardSnapshot, Worktree } from '@aidash/contracts';
 import { useDashboard } from '../../store';
-import { maskPath } from '../../store/privacy';
+import { maskPath, maskProjectName, maskWorktreeLabel } from '../../store/privacy';
+import {
+  buildPseudonymIndex, projectPseudonymIndex, worktreePseudonymIndex,
+} from '../../lib/pseudonyms';
+import type { PseudonymIndex } from '../../lib/pseudonyms';
 import {
   EmptyState, MeasuredValue, Panel, QualityBadge, Tag, formatCompact, formatNumber,
 } from '../../components/ui';
@@ -23,8 +28,17 @@ function worktreeFor(snapshot: DashboardSnapshot | null, agent: AgentInstance): 
   return snapshot?.worktrees.find((candidate) => candidate.ownerAgentId === agent.id) ?? null;
 }
 
+/** Branch names can carry the repository name, so privacy mode masks them too. */
+function branchLabel(worktree: Worktree, pseudonyms: PseudonymIndex, privacyMode: boolean): string {
+  const branch = worktree.branch.value;
+  if (branch === null) return 'Unknown branch';
+  return maskWorktreeLabel(branch, worktreePseudonymIndex(pseudonyms, worktree.id), privacyMode) ?? 'Unknown branch';
+}
+
 export function ToolIntegrationCard({ agent }: { agent: AgentInstance }) {
   const snapshot = useDashboard((state) => state.snapshot);
+  const privacyMode = useDashboard((state) => state.privacyMode);
+  const pseudonyms = useMemo(() => buildPseudonymIndex(snapshot), [snapshot]);
   const worktree = worktreeFor(snapshot, agent);
   const connection = snapshot?.connections.find((candidate) => candidate.id === agent.connectionId) ?? null;
   const integration = connection
@@ -70,7 +84,7 @@ export function ToolIntegrationCard({ agent }: { agent: AgentInstance }) {
         </div>
         <div>
           <dt>Worktree</dt>
-          <dd>{worktree ? worktree.branch.value ?? 'Unknown branch' : 'Not observed'}</dd>
+          <dd>{worktree ? branchLabel(worktree, pseudonyms, privacyMode) : 'Not observed'}</dd>
         </div>
       </dl>
       {health?.reason ? <p className="xs muted">Adapter note: {health.reason}</p> : null}
@@ -81,6 +95,7 @@ export function ToolIntegrationCard({ agent }: { agent: AgentInstance }) {
 export function WorktreeCard({ agent }: { agent: AgentInstance }) {
   const snapshot = useDashboard((state) => state.snapshot);
   const privacyMode = useDashboard((state) => state.privacyMode);
+  const pseudonyms = useMemo(() => buildPseudonymIndex(snapshot), [snapshot]);
   const worktree = worktreeFor(snapshot, agent);
   const project = worktree
     ? snapshot?.projects.find((candidate) => candidate.id === worktree.projectId) ?? null
@@ -102,11 +117,15 @@ export function WorktreeCard({ agent }: { agent: AgentInstance }) {
   const path = maskPath(worktree.rootPath, privacyMode);
 
   return (
-    <Panel title="Git Worktree" subtitle={project?.name ?? 'Project'} className="dr-card">
+    <Panel
+      title="Git Worktree"
+      subtitle={project ? maskProjectName(project.name, projectPseudonymIndex(pseudonyms, project.id), privacyMode) : 'Project'}
+      className="dr-card"
+    >
       <div className="dr-worktree">
         <div className="dr-worktree-head">
           <Tag tone="iris">
-            <GitBranch size={12} aria-hidden="true" /> {worktree.branch.value ?? 'Branch unknown'}
+            <GitBranch size={12} aria-hidden="true" /> {branchLabel(worktree, pseudonyms, privacyMode)}
           </Tag>
           {dirty === null ? (
             <Tag tone="neutral">Unknown state</Tag>

@@ -1,8 +1,9 @@
 import { ArrowLeft, Bot, Users } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { AgentInstance } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { maskAgentName } from '../../store/privacy';
+import { agentPseudonymIndex, buildPseudonymIndex, groupPseudonymIndex } from '../../lib/pseudonyms';
 import { EmptyState, Panel, StatusChip, Tag } from '../../components/ui';
 import { navigate } from '../../app/router';
 import { AgentsSidebar } from './AgentsSidebar';
@@ -52,7 +53,7 @@ export function Agent({ agentId }: { agentId: string }) {
   const agents = snapshot?.agents ?? EMPTY_AGENTS;
   const agent = agents.find((candidate) => candidate.id === agentId) ?? null;
   const group = agent ? null : snapshot?.groups.find((candidate) => candidate.id === agentId) ?? null;
-  const agentIndex = agents.findIndex((candidate) => candidate.id === agentId);
+  const pseudonyms = useMemo(() => buildPseudonymIndex(snapshot), [snapshot]);
   const members = group ? groupMembers(snapshot, group) : agent ? childAgents(snapshot, agent.id) : [];
 
   function selectTab(next: AgentTab): void {
@@ -73,8 +74,8 @@ export function Agent({ agentId }: { agentId: string }) {
   }
 
   const name = agent
-    ? maskAgentName(agent.name, Math.max(agentIndex, 0), privacyMode)
-    : maskAgentName(group?.name ?? 'Agent group', 0, privacyMode);
+    ? maskAgentName(agent.name, agentPseudonymIndex(pseudonyms, agent.id), privacyMode)
+    : maskAgentName(group?.name ?? 'Agent group', groupPseudonymIndex(pseudonyms, group?.id), privacyMode);
   const tool = agent && snapshot ? toolLabel(snapshot, agent) : 'Agent group';
   const role = agent?.role ?? agent?.model ?? agent?.provider ?? `${members.length} agents`;
   const groupBusy = members.filter((member) => member.status === 'active' || member.status === 'awaiting_tool' ||

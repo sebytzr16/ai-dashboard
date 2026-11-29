@@ -3,9 +3,10 @@ import { useEffect, useReducer, useRef, useState } from 'react';
 import { getJson } from '../../net/api';
 import { useDashboard } from '../../store';
 import { EmptyState, IconButton, Panel, Skeleton, Tag } from '../../components/ui';
-import { formatClock } from '../../components/ui/format';
+import { formatClock24h } from '../../lib/format';
 import {
-  CONVERSATION_LIMITS, INITIAL_CONVERSATION, conversationReducer, parseConversationResponse,
+  CONVERSATION_LIMITS, INITIAL_CONVERSATION, canCopyEntry, conversationReducer, parseConversationLimit,
+  parseConversationResponse, visibleEntries,
 } from './conversation';
 import type { ConversationEntry, ConversationLimit } from './conversation';
 
@@ -83,7 +84,15 @@ export function ChatTab({ agentId }: { agentId: string }) {
     }
   }
 
-  const entries = view.entries;
+  // The "Copied" flag is a short-lived acknowledgement, not sticky state.
+  useEffect(() => {
+    if (copiedId === null) return;
+    const timer = setTimeout(() => setCopiedId(null), 2_000);
+    return () => clearTimeout(timer);
+  }, [copiedId]);
+
+  // Only the active WorkSession's entries may be painted under this header.
+  const entries = visibleEntries(view, workSessionId);
   const captureOff = !captureContent || (view.status === 'ready' && !view.captureEnabled);
 
   return (
@@ -99,7 +108,7 @@ export function ChatTab({ agentId }: { agentId: string }) {
             id="chat-limit"
             className="dr-select chat-limit"
             value={limit}
-            onChange={(event) => setLimit(Number(event.target.value) as ConversationLimit)}
+            onChange={(event) => setLimit(parseConversationLimit(event.target.value, limit))}
           >
             {CONVERSATION_LIMITS.map((value) => (
               <option key={value} value={value}>{`Last ${value} messages`}</option>
@@ -177,7 +186,7 @@ export function ChatTab({ agentId }: { agentId: string }) {
                       {entry.role === 'prompt' ? 'P' : 'R'}
                     </span>
                     <span className="chat-role">{entry.role === 'prompt' ? 'Prompt' : 'Response'}</span>
-                    <span className="chat-time tabular">{formatClock(entry.at)}</span>
+                    <span className="chat-time tabular">{formatClock24h(entry.at)}</span>
                     {entry.role === 'response' && entry.state !== 'complete' ? (
                       <Tag tone={entry.state === 'unavailable' ? 'neutral' : 'amber'}>{STATE_LABEL[entry.state]}</Tag>
                     ) : null}
@@ -204,7 +213,7 @@ export function ChatTab({ agentId }: { agentId: string }) {
                         {isExpanded ? 'Collapse' : 'Expand'}
                       </button>
                     ) : null}
-                    {text !== null ? (
+                    {canCopyEntry(text, privacyMode, revealed[entry.id] === true) ? (
                       <IconButton
                         label={copiedId === entry.id ? 'Copied' : 'Copy text'}
                         size="sm"

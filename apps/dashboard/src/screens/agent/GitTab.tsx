@@ -1,11 +1,16 @@
+import { useMemo } from 'react';
 import type { AgentInstance } from '@aidash/contracts';
 import { useDashboard } from '../../store';
+import { maskProjectName } from '../../store/privacy';
+import { buildPseudonymIndex, projectPseudonymIndex } from '../../lib/pseudonyms';
 import { EmptyState, Panel, Tag, formatNumber } from '../../components/ui';
 import { WorktreeCard } from './cards';
 import { ageLabel } from './helpers';
 
 export function GitTab({ agent }: { agent: AgentInstance }) {
   const snapshot = useDashboard((state) => state.snapshot);
+  const privacyMode = useDashboard((state) => state.privacyMode);
+  const pseudonyms = useMemo(() => buildPseudonymIndex(snapshot), [snapshot]);
   const worktree = snapshot?.worktrees.find((candidate) => candidate.ownerAgentId === agent.id) ??
     (agent.worktreeId ? snapshot?.worktrees.find((candidate) => candidate.id === agent.worktreeId) : undefined) ??
     null;
@@ -30,7 +35,7 @@ export function GitTab({ agent }: { agent: AgentInstance }) {
         <dl className="dr-facts">
           <div>
             <dt>Project</dt>
-            <dd>{project?.name ?? '—'}</dd>
+            <dd>{project ? maskProjectName(project.name, projectPseudonymIndex(pseudonyms, project.id), privacyMode) : '—'}</dd>
           </div>
           <div>
             <dt>Working tree</dt>

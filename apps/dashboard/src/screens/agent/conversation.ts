@@ -100,6 +100,35 @@ export function conversationReducer(state: ConversationView, action: Conversatio
   }
 }
 
+/**
+ * Entries may only be rendered when the reducer's view belongs to the active
+ * WorkSession. The after-paint effect is not enough: React paints first, so a
+ * session change could show the previous session's text under the new header.
+ */
+export function visibleEntries(
+  view: ConversationView,
+  workSessionId: string | null,
+): readonly ConversationEntry[] {
+  return view.sessionId === workSessionId ? view.entries : [];
+}
+
+/**
+ * Copy must stay unavailable while privacy mode blurs the text. Otherwise the
+ * Clipboard button bypasses tap-to-reveal and moves hidden content to the OS.
+ */
+export function canCopyEntry(text: string | null, privacyMode: boolean, revealed: boolean): boolean {
+  if (text === null) return false;
+  return !privacyMode || revealed;
+}
+
+/** The DOM is untrusted: only an offered limit may replace the current one. */
+export function parseConversationLimit(raw: string, current: ConversationLimit): ConversationLimit {
+  const parsed = Number(raw);
+  return (CONVERSATION_LIMITS as readonly number[]).includes(parsed)
+    ? parsed as ConversationLimit
+    : current;
+}
+
 /** Bounded, defensive parse of the route payload before it reaches the UI. */
 export function parseConversationResponse(value: unknown, agentId: string): ConversationResponse {
   if (typeof value !== 'object' || value === null) {

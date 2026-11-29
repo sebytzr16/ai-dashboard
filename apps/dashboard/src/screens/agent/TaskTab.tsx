@@ -1,6 +1,9 @@
 import { CheckCircle2, Circle, ListChecks } from 'lucide-react';
+import { useMemo } from 'react';
 import type { AgentInstance, Task } from '@aidash/contracts';
 import { useDashboard } from '../../store';
+import { maskAgentName } from '../../store/privacy';
+import { agentPseudonymIndex, buildPseudonymIndex } from '../../lib/pseudonyms';
 import { EmptyState, Panel, QualityBadge, Tag } from '../../components/ui';
 import { ageLabel, milestoneProgress } from './helpers';
 
@@ -119,7 +122,9 @@ export function CurrentTaskCard({ agent }: { agent: AgentInstance }) {
 
 export function TaskTab({ agent }: { agent: AgentInstance }) {
   const snapshot = useDashboard((state) => state.snapshot);
+  const privacyMode = useDashboard((state) => state.privacyMode);
   const task = agentTask(agent, snapshot?.tasks ?? []);
+  const pseudonyms = useMemo(() => buildPseudonymIndex(snapshot), [snapshot]);
 
   if (!task) {
     return (
@@ -140,6 +145,12 @@ export function TaskTab({ agent }: { agent: AgentInstance }) {
     const dependency = snapshot?.tasks.find((candidate) => candidate.id === id);
     return dependency ? [dependency] : [];
   });
+  const owner = task.ownerAgentId
+    ? snapshot?.agents.find((candidate) => candidate.id === task.ownerAgentId) ?? null
+    : null;
+  const ownerLabel = task.ownerAgentId
+    ? (owner ? maskAgentName(owner.name, agentPseudonymIndex(pseudonyms, owner.id), privacyMode) : task.ownerAgentId)
+    : '—';
 
   return (
     <div className="dr-tab-grid">
@@ -160,7 +171,7 @@ export function TaskTab({ agent }: { agent: AgentInstance }) {
           </div>
           <div>
             <dt>Owner</dt>
-            <dd>{task.ownerAgentId ? (snapshot?.agents.find((candidate) => candidate.id === task.ownerAgentId)?.name ?? task.ownerAgentId) : '—'}</dd>
+            <dd>{ownerLabel}</dd>
           </div>
           <div>
             <dt>Completed</dt>

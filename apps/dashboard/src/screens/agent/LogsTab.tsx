@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useDashboard } from '../../store';
 import { EmptyState, Panel, Tag } from '../../components/ui';
-import { formatClock } from '../../components/ui/format';
+import { formatClock24h } from '../../lib/format';
 import { toolLogRows } from './helpers';
 import type { LogLevel } from './helpers';
 
@@ -33,7 +33,7 @@ export function ToolLog({ agentId, limit = 8, title = 'Live Logs' }: { agentId: 
         <ol className="dr-log" aria-label="Tool log lines">
           {rows.map((row) => (
             <li key={row.eventId} className="dr-log-line">
-              <span className="dr-log-time tabular">{formatClock(row.at)}</span>
+              <span className="dr-log-time tabular">{formatClock24h(row.at)}</span>
               <Tag tone={LEVEL_TONE[row.level]}>{row.level}</Tag>
               <span className="dr-log-text">{row.text}</span>
             </li>

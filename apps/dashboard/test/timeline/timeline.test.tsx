@@ -2,11 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { SCHEMA_VERSION } from '@aidash/contracts';
 import type {
-  AgentInstance, EventPayloads, EventSource, EventType, NormalizedEvent,
+  AgentInstance, DashboardSnapshot, EventPayloads, EventSource, EventType, NormalizedEvent,
 } from '@aidash/contracts';
 import { Timeline } from '../../src/screens/timeline';
+import { MinuteChart } from '../../src/screens/timeline/MinuteChart';
 import { EventRow } from '../../src/screens/timeline/EventRow';
 import { EventDetails } from '../../src/screens/timeline/EventDetails';
+import { formatClock24h } from '../../src/lib/format';
+import { useDashboard } from '../../src/store';
 import {
   buildTimelineRows, defaultFilters, eventsPerMinute, splitByPause,
 } from '../../src/screens/timeline/filters';
@@ -105,13 +108,26 @@ describe('timeline filters and search', () => {
     expect(buildTimelineRows(events, AGENTS, defaultFilters(), 60, NOW)).toHaveLength(5);
   });
 
+  it('orders by displayed event time and uses host sequence only as a tie-break', () => {
+    const backfill = makeEvent('tool.started', { tool: 'Read' }, { agentId: 'a1', at: '2026-11-28T09:00:00.000Z' });
+    const newest = makeEvent('tool.completed', { tool: 'Bash' }, { agentId: 'a1', at: '2026-11-28T11:00:00.000Z' });
+    const tie = makeEvent('tool.started', { tool: 'Bash' }, { agentId: 'a1', at: '2026-11-28T11:00:00.000Z' });
+    const rows = buildTimelineRows([backfill, newest, tie], AGENTS, defaultFilters(), null, NOW);
+    expect(rows.map((row) => row.event.eventId)).toEqual([tie.eventId, newest.eventId, backfill.eventId]);
+  });
+
   it('keeps only feed events and orders newest first', () => {
     const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), null, NOW);
-    expect(rows[0]?.event.type).toBe('agent.status');
+    expect(rows[0]?.event.type).toBe('tool.completed');
+    expect(rows[rows.length - 1]?.event.type).toBe('agent.status');
     expect(rows.every((row, index) => index === 0 ||
-      (rows[index - 1]?.event.hostSequence ?? 0) > row.event.hostSequence)).toBe(true);
+      eventTimeMsOf(rows[index - 1]!.event) >= eventTimeMsOf(row.event))).toBe(true);
   });
 });
+
+function eventTimeMsOf(event: NormalizedEvent): number {
+  return Date.parse(event.sourceTimestamp ?? event.observedTimestamp);
+}
 
 describe('timeline pause behaviour', () => {
   it('freezes visible rows and counts newer events', () => {
@@ -127,14 +143,46 @@ describe('timeline pause behaviour', () => {
   it('buckets events per minute for the histogram', () => {
     const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), 15, NOW);
     const histogram = eventsPerMinute(rows, 15, NOW);
-    expect(histogram.values).toHaveLength(15);
+    expect(histogram.values).toHaveLength(5);
     expect(histogram.peak).toBeGreaterThan(0);
     expect(histogram.values.reduce((sum, value) => sum + value, 0)).toBe(rows.length);
   });
+
+  it('plots only the observed span instead of zero-filling an empty range', () => {
+    expect(eventsPerMinute([], 1440, NOW)).toEqual({ values: [], peak: 0, startMs: null, endMs: null });
+
+    const single = buildTimelineRows(
+      [makeEvent('tool.started', { tool: 'Read' }, { agentId: 'a1', at: '2026-11-28T11:59:00.000Z' })],
+      AGENTS,
+      defaultFilters(),
+      1440,
+      NOW,
+    );
+    const histogram = eventsPerMinute(single, 1440, NOW);
+    expect(histogram.values).toEqual([1]);
+    expect(histogram.peak).toBe(1);
+  });
 });
 
-describe('Timeline event rows and details', () => {
-  it('renders title, one-line detail and the alert tint', () => {
+describe('minute chart and shared clock', () => {
+  it('renders "No data" for an all-zero minute series instead of a full-height bar', () => {
+    const empty = renderToStaticMarkup(<MinuteChart values={[0, 0, 0]} label="Events per minute" />);
+    expect(empty).toContain('No data');
+    expect(empty).not.toContain('<rect');
+
+    const chart = renderToStaticMarkup(<MinuteChart values={[0, 2, 0]} label="Events per minute" />);
+    expect(chart).toContain('peak 2');
+    expect(chart).toContain('<rect');
+  });
+
+  it('formats one 24-hour clock label everywhere', () => {
+    const local = new Date(2026, 10, 28, 7, 4, 9);
+    expect(formatClock24h(local.toISOString())).toBe('07:04:09');
+    expect(formatClock24h('not-a-time')).toBe('not-a-time');
+  });
+});
+
+describe('Timeline event rows and details', () => {  it('renders title, one-line detail and the alert tint', () => {
     const rows = buildTimelineRows(sampleEvents(), AGENTS, defaultFilters(), null, NOW);
     const git = rows.find((row) => row.event.type === 'git.changed');
     const alert = rows.find((row) => row.event.type === 'alert.raised');
@@ -184,5 +232,32 @@ describe('Timeline event rows and details', () => {
     const html = renderToStaticMarkup(<Timeline />);
     expect(html).toContain('Waiting for the host');
     expect(html).not.toContain('All events');
+  });
+
+  it('pages at the bounded buffer size and labels the session token rollup honestly', () => {
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const events = Array.from({ length: 200 }, () => (
+      makeEvent('tool.started', { tool: 'Read' }, { agentId: 'a1', projectId: 'p1', at })
+    ));
+    useDashboard.setState({
+      snapshot: {
+        workSession: {
+          id: 'ws:1', startedAt: new Date(Date.now() - 3_600_000).toISOString(), status: 'active',
+          captureContent: false, retainAnonymousAggregates: false,
+        },
+        agents: AGENTS, groups: [], projects: [], tasks: [], worktrees: [], alerts: [],
+        connections: [], integrations: [], runtimeSessions: [], panels: [], notes: [],
+        rollups: [], samples: [], recentEvents: events, throughHostSequence: 200,
+      } as unknown as DashboardSnapshot,
+      events,
+      privacyMode: false,
+    });
+
+    const html = renderToStaticMarkup(<Timeline />);
+    expect(html).toContain('Showing 128 of 200 events.');
+    expect(html).toContain('Load older');
+    expect(html).toContain('Session tokens');
+    expect(html).not.toContain('Tokens today');
+    useDashboard.setState({ snapshot: null, events: [] });
   });
 });

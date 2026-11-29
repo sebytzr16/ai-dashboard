@@ -1,13 +1,24 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
+import type {
+  AgentGroup, AgentInstance, DashboardSnapshot, NormalizedEvent, Project, Task, Worktree,
+} from '@aidash/contracts';
 import { AgentContext } from '../../src/screens/agent/AgentsSidebar';
 import { ChatTab } from '../../src/screens/agent/ChatTab';
+import { GitTab } from '../../src/screens/agent/GitTab';
+import { OverviewTab } from '../../src/screens/agent/OverviewTab';
+import { TaskTab } from '../../src/screens/agent/TaskTab';
+import { ToolIntegrationCard, WorktreeCard } from '../../src/screens/agent/cards';
 import {
-  INITIAL_CONVERSATION, conversationReducer, parseConversationResponse,
+  INITIAL_CONVERSATION, canCopyEntry, conversationReducer, parseConversationLimit, parseConversationResponse,
+  visibleEntries,
 } from '../../src/screens/agent/conversation';
 import type { ConversationEntry, ConversationView } from '../../src/screens/agent/conversation';
 import { contextPercentSeries, milestoneProgress, parseTab, toolLogRows } from '../../src/screens/agent/helpers';
-import type { NormalizedEvent } from '@aidash/contracts';
+import {
+  agentPseudonymIndex, buildPseudonymIndex, groupPseudonymIndex, projectPseudonymIndex,
+} from '../../src/lib/pseudonyms';
+import { useDashboard } from '../../src/store';
 
 function entry(id: string, text: string): ConversationEntry {
   return { id, role: 'response', at: '2026-11-28T11:00:00.000Z', text, truncated: false, state: 'complete' };
@@ -121,5 +132,123 @@ describe('agent log rows', () => {
     expect(rows.map((row) => row.level)).toEqual(['ERROR', 'DEBUG']);
     expect(rows[0]?.text).toBe('Bash');
     expect(rows).toHaveLength(2);
+  });
+});
+
+const AGENT = {
+  id: 'a1', workSessionId: 'ws1', connectionId: 'c1', name: 'Claude Real', runtimeSessionIds: [],
+  parentAgentId: null, status: 'active', statusProvenance: { quality: 'exact', method: 'reported' },
+  lastObservedAt: null, projectId: 'p1', taskId: 't1', role: 'Worker',
+} as unknown as AgentInstance;
+const GROUP = { id: 'g1', name: 'Core Squad', agentIds: [], runtimeSessionIds: [] } as unknown as AgentGroup;
+const PROJECT = { id: 'p1', name: 'Secret Project' } as unknown as Project;
+const TASK = {
+  id: 't1', workSessionId: 'ws1', title: 'Ship', status: 'active', ownerAgentId: 'a1', milestones: [],
+} as unknown as Task;
+const WORKTREE = {
+  id: 'w1', projectId: 'p1', ownerAgentId: 'a1', rootPath: '/repo/secret',
+  attribution: { quality: 'exact', method: 'reported', asOf: '2026-11-28T10:00:00.000Z' },
+  branch: { value: 'feature/secret', quality: 'exact' },
+  dirty: { value: true, quality: 'exact' },
+  changedFiles: { value: 3, quality: 'exact' },
+  insertions: { value: 10, quality: 'exact' },
+  deletions: { value: 2, quality: 'exact' },
+} as unknown as Worktree;
+
+function snapshot(overrides: Partial<Record<string, unknown>> = {}): DashboardSnapshot {
+  return {
+    workSession: {
+      id: 'ws1', startedAt: '2026-11-28T09:00:00.000Z', status: 'active',
+      captureContent: true, retainAnonymousAggregates: false,
+    },
+    agents: [AGENT], groups: [], projects: [], tasks: [TASK], worktrees: [],
+    alerts: [], connections: [], integrations: [], runtimeSessions: [], panels: [], notes: [],
+    rollups: [], samples: [], recentEvents: [], throughHostSequence: 0,
+    ...overrides,
+  } as unknown as DashboardSnapshot;
+}
+
+describe('shared pseudonyms and privacy masking', () => {
+  beforeEach(() => {
+    useDashboard.setState({ snapshot: null, privacyMode: false, events: [] });
+  });
+
+  it('derives one stable index per entity from snapshot order', () => {
+    const index = buildPseudonymIndex(snapshot({ agents: [AGENT, { ...AGENT, id: 'a2', name: 'Second' }] }));
+    expect(agentPseudonymIndex(index, 'a1')).toBe(0);
+    expect(agentPseudonymIndex(index, 'a2')).toBe(1);
+    expect(agentPseudonymIndex(index, 'missing')).toBe(0);
+    expect(groupPseudonymIndex(index, 'g1')).toBe(0);
+    expect(projectPseudonymIndex(index, 'p1')).toBe(0);
+    expect(agentPseudonymIndex(buildPseudonymIndex(snapshot()), 'a1')).toBe(0);
+  });
+
+  it('masks the group overview tag with the shared group index', () => {
+    useDashboard.setState({ snapshot: snapshot({ groups: [GROUP] }), privacyMode: true });
+    const html = renderToStaticMarkup(<OverviewTab agent={null} group={GROUP} members={[]} />);
+    expect(html).toContain('Agent 1');
+    expect(html).not.toContain('Core Squad');
+  });
+
+  it('masks the task owner with the agent global index', () => {
+    useDashboard.setState({ snapshot: snapshot(), privacyMode: true });
+    const html = renderToStaticMarkup(<TaskTab agent={AGENT} />);
+    expect(html).toContain('Agent 1');
+    expect(html).not.toContain('Claude Real');
+  });
+
+  it('masks project names and branch labels in the Git tab and cards', () => {
+    useDashboard.setState({
+      snapshot: snapshot({ projects: [PROJECT], worktrees: [WORKTREE] }),
+      privacyMode: true,
+    });
+    const git = renderToStaticMarkup(<GitTab agent={AGENT} />);
+    expect(git).toContain('Project 1');
+    expect(git).not.toContain('Secret Project');
+    expect(git).not.toContain('feature/secret');
+    expect(git).toContain('worktree-1');
+
+    const worktree = renderToStaticMarkup(<WorktreeCard agent={AGENT} />);
+    expect(worktree).toContain('Project 1');
+    expect(worktree).not.toContain('Secret Project');
+    expect(worktree).not.toContain('feature/secret');
+    expect(worktree).toContain('worktree-1');
+
+    const integration = renderToStaticMarkup(<ToolIntegrationCard agent={AGENT} />);
+    expect(integration).not.toContain('feature/secret');
+    expect(integration).toContain('worktree-1');
+  });
+});
+
+describe('Chat Inspector privacy guards', () => {
+  function loaded(): ConversationView {
+    let state = conversationReducer(INITIAL_CONVERSATION, { type: 'begin', sessionId: 'ws1', token: 1 });
+    state = conversationReducer(state, {
+      type: 'loaded', sessionId: 'ws1', token: 1,
+      payload: { agentId: 'a1', captureEnabled: true, entries: [entry('m1', 'secret text')] },
+    });
+    return state;
+  }
+
+  it('renders entries only for the active WorkSession', () => {
+    const view = loaded();
+    expect(visibleEntries(view, 'ws1')).toHaveLength(1);
+    expect(visibleEntries(view, 'ws2')).toEqual([]);
+    expect(visibleEntries(view, null)).toEqual([]);
+  });
+
+  it('keeps Copy unavailable until a blurred entry is revealed', () => {
+    expect(canCopyEntry('secret', true, false)).toBe(false);
+    expect(canCopyEntry('secret', true, true)).toBe(true);
+    expect(canCopyEntry('secret', false, false)).toBe(true);
+    expect(canCopyEntry(null, false, false)).toBe(false);
+  });
+
+  it('rejects a limit the UI does not offer', () => {
+    expect(parseConversationLimit('25', 10)).toBe(25);
+    expect(parseConversationLimit('2.5', 10)).toBe(10);
+    expect(parseConversationLimit('0', 10)).toBe(10);
+    expect(parseConversationLimit('100', 10)).toBe(10);
+    expect(parseConversationLimit('not-a-number', 25)).toBe(25);
   });
 });

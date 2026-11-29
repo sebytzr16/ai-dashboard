@@ -84,7 +84,10 @@ export function buildTimelineRows(
       projectId,
     });
   }
-  return rows.sort((left, right) => right.event.hostSequence - left.event.hostSequence);
+  // Display order follows the timestamp the row shows. Host sequence only
+  // breaks ties, because a backfilled event can arrive after newer ones.
+  return rows.sort((left, right) => eventTimeMs(right.event) - eventTimeMs(left.event) ||
+    right.event.hostSequence - left.event.hostSequence);
 }
 
 export interface PauseSplit {
@@ -115,21 +118,51 @@ export function collectTools(events: readonly NormalizedEvent[]): string[] {
   return [...tools].sort((left, right) => left.localeCompare(right));
 }
 
-/** Events per minute for the visible range; the histogram receives this bounded count series. */
+export interface MinuteSeries {
+  /** Counts for the observed span only: never a zero-filled copy of the whole range. */
+  values: number[];
+  peak: number;
+  startMs: number | null;
+  endMs: number | null;
+}
+
+/**
+ * Per-minute counts for the observed span of the visible range. With a bounded
+ * 256-event buffer, zero-filling every minute of 1h/4h/24h would report minutes
+ * that were never observed as zero activity. Minutes inside the observed span
+ * are still zero when the feed recorded nothing there.
+ */
 export function eventsPerMinute(
   rows: readonly TimelineRow[],
   rangeMinutes: number | null,
   nowMs: number,
-): { values: number[]; peak: number } {
+): MinuteSeries {
   const minutes = rangeMinutes ?? 15;
-  const buckets = new Array<number>(minutes).fill(0);
   const start = nowMs - minutes * 60_000;
+  let firstMinute = Number.POSITIVE_INFINITY;
+  let lastMinute = Number.NEGATIVE_INFINITY;
+  const observed: number[] = [];
   for (const row of rows) {
     const at = eventTimeMs(row.event);
-    if (at < start) continue;
-    const index = Math.min(minutes - 1, Math.max(0, Math.floor((at - start) / 60_000)));
-    buckets[index] = (buckets[index] ?? 0) + 1;
+    if (!Number.isFinite(at) || at < start) continue;
+    const minute = Math.min(minutes - 1, Math.max(0, Math.floor((at - start) / 60_000)));
+    observed.push(minute);
+    firstMinute = Math.min(firstMinute, minute);
+    lastMinute = Math.max(lastMinute, minute);
   }
-  const peak = buckets.reduce((highest, count) => Math.max(highest, count), 0);
-  return { values: buckets, peak };
+  if (observed.length === 0) {
+    return { values: [], peak: 0, startMs: null, endMs: null };
+  }
+  const values = new Array<number>(lastMinute - firstMinute + 1).fill(0);
+  for (const minute of observed) {
+    const index = minute - firstMinute;
+    values[index] = (values[index] ?? 0) + 1;
+  }
+  const peak = values.reduce((highest, count) => Math.max(highest, count), 0);
+  return {
+    values,
+    peak,
+    startMs: start + firstMinute * 60_000,
+    endMs: start + (lastMinute + 1) * 60_000,
+  };
 }
