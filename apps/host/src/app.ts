@@ -13,6 +13,8 @@ import { DEFAULT_PORT, resolveLanAddress, resolveMode } from './app/config.js';
 import type { AppConfig } from './app/config.js';
 import { createHostListeners } from './app/listen.js';
 import { AdapterRegistry, registerBuiltInAdapters } from './adapters/registry.js';
+import { IntegrationEnablement, adapterServesIntegration } from './observers/IntegrationEnablement.js';
+import { IntegrationSupervisor } from './observers/IntegrationSupervisor.js';
 import { DiscoveryService } from './discovery/DiscoveryService.js';
 import { GitWatcher } from './git/GitWatcher.js';
 import { ResourceSampler } from './hardware/ResourceSampler.js';
@@ -92,6 +94,17 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     for (const alert of alerts.evaluate(event, currentSettings)) {
       projection.applyAlert(alert);
       hub?.publishAlert(alert, event.hostSequence);
+    }
+  });
+
+  const integrationEnablement = new IntegrationEnablement();
+  const supervisor = new IntegrationSupervisor(registry, integrationEnablement, (event) => bus.enqueue(event));
+  const unsubscribeEnablement = integrationEnablement.onChange((integrationId, enabled) => {
+    if (mode !== 'live') return;
+    for (const adapterId of registry.ids()) {
+      if (!adapterServesIntegration(adapterId, integrationId)) continue;
+      if (enabled) supervisor.start(adapterId);
+      else supervisor.stop(adapterId);
     }
   });
 
@@ -179,19 +192,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
       await registerBuiltInAdapters(registry);
     }
     if (signal.aborted) return;
-    for (const adapterId of registry.ids()) {
-      void registry.supervise(adapterId, async (adapter) => {
-        await adapter.connect({
-          connectionId: `adapter:${adapterId}`,
-          workSessionId: session.id,
-          boundary: { startedAt: session.startedAt, sourceCursor: null },
-          captureContent: session.captureContent,
-          signal,
-        });
-        const unsubscribe = await adapter.subscribe((event) => bus.enqueue(event));
-        return () => unsubscribe();
-      }, { signal, initialDelayMs: 1_000, restartMaxDelayMs: 30_000 });
-    }
+    supervisor.startSession(session, signal);
     ensureLiveSources(session.id);
     maybeStartSampler(session.id);
   }
@@ -207,6 +208,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   function stopSources(): void {
     sourceAbort?.abort();
     sourceAbort = undefined;
+    supervisor.stopAll();
     stopDemo?.();
     stopDemo = undefined;
     if (gitTimer) clearInterval(gitTimer);
@@ -291,6 +293,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   app.addHook('preClose', async () => {
     if (sweepTimer) clearInterval(sweepTimer);
     unsubscribeSettings();
+    unsubscribeEnablement();
     stopSources();
     hub?.close();
     await listeners.close();
@@ -350,7 +353,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
       aggregateHistoryEnabled: aggregateHistory.enabled,
       localOnly,
     });
-    registerIntegrationRoutes(app, snapshot, { ...liveDeps, localOnly });
+    registerIntegrationRoutes(app, snapshot, { ...liveDeps, localOnly, enablement: integrationEnablement });
     registerConversationRoutes(app, content, sessions);
     registerAgentConversationRoutes(app, { content, sessions, snapshot });
     registerSettingsRoutes(app, snapshot, { settings: settingsService, auth });
@@ -371,6 +374,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   } catch (error) {
     if (sweepTimer) clearInterval(sweepTimer);
     unsubscribeSettings();
+    unsubscribeEnablement();
     stopSources();
     hub?.close();
     await app.close();
