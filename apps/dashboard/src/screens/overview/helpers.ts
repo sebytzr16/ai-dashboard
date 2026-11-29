@@ -1,9 +1,9 @@
 import { EVENT_FEED_CLASS } from '@aidash/contracts';
 import type { AgentInstance, EventType, NormalizedEvent } from '@aidash/contracts';
-import { formatClock } from '../../components/ui/format';
 import { maskAgentName } from '../../store/privacy';
 
-export type TimelineCategory = 'agent' | 'task' | 'tool' | 'git' | 'review' | 'alert' | 'message' | 'health';
+export type TimelineCategory =
+  | 'agent' | 'task' | 'tool' | 'git' | 'review' | 'alert' | 'message' | 'failed' | 'health';
 
 export const CATEGORY_LABEL: Readonly<Record<TimelineCategory, string>> = {
   agent: 'Agent',
@@ -13,18 +13,21 @@ export const CATEGORY_LABEL: Readonly<Record<TimelineCategory, string>> = {
   review: 'Review',
   alert: 'Alert',
   message: 'Message',
+  failed: 'Failed',
   health: 'Health',
 };
 
+/** Colours from the design system: Tool cyan, Message iris, Agent mint, Alert amber, Failed coral. */
 export const CATEGORY_TONE: Readonly<Record<TimelineCategory, 'iris' | 'cyan' | 'mint' | 'amber' | 'coral' | 'neutral'>> = {
-  agent: 'iris',
+  agent: 'mint',
   task: 'cyan',
-  tool: 'mint',
+  tool: 'cyan',
   git: 'neutral',
   review: 'amber',
-  alert: 'coral',
+  alert: 'amber',
   message: 'iris',
-  health: 'amber',
+  failed: 'coral',
+  health: 'neutral',
 };
 
 const CATEGORY_BY_TYPE: Readonly<Record<EventType, TimelineCategory>> = {
@@ -37,18 +40,18 @@ const CATEGORY_BY_TYPE: Readonly<Record<EventType, TimelineCategory>> = {
   'task.updated': 'task',
   'task.blocked': 'task',
   'task.completed': 'task',
-  'task.failed': 'task',
+  'task.failed': 'failed',
   'prompt.created': 'message',
   'response.started': 'message',
   'response.delta': 'message',
   'response.completed': 'message',
   'tool.started': 'tool',
   'tool.completed': 'tool',
-  'tool.failed': 'tool',
+  'tool.failed': 'failed',
   'git.changed': 'git',
   'review.requested': 'review',
   'review.passed': 'review',
-  'review.rejected': 'review',
+  'review.rejected': 'failed',
   'alert.raised': 'alert',
   'metric.usage': 'agent',
   'metric.context': 'agent',
@@ -64,8 +67,48 @@ export function isFeedEvent(event: NormalizedEvent): boolean {
   return EVENT_FEED_CLASS[event.type] === 'render';
 }
 
+function pad2(value: number): string {
+  return value.toString().padStart(2, '0');
+}
+
+/** 24-hour HH:MM:SS in local time; tabular numerals are applied by the strip CSS. */
 export function eventTime(event: NormalizedEvent): string {
-  return formatClock(event.sourceTimestamp ?? event.observedTimestamp);
+  const timestamp = event.sourceTimestamp ?? event.observedTimestamp;
+  const parsed = Date.parse(timestamp);
+  if (!Number.isFinite(parsed)) return timestamp;
+  const date = new Date(parsed);
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+}
+
+export interface TimelineRow {
+  event: NormalizedEvent;
+  category: TimelineCategory;
+  time: string;
+  text: string;
+}
+
+/** Newest-first feed rows, bounded to the strip height. */
+export function timelineRows(
+  events: readonly NormalizedEvent[],
+  agents: readonly AgentInstance[],
+  filter: TimelineCategory | 'all',
+  privacyMode: boolean,
+  maxRows: number,
+): TimelineRow[] {
+  if (maxRows <= 0) return [];
+  const index = new Map<string, { agent: AgentInstance; index: number }>();
+  agents.forEach((agent, position) => index.set(agent.id, { agent, index: position }));
+  return events
+    .filter(isFeedEvent)
+    .filter((event) => filter === 'all' || eventCategory(event.type) === filter)
+    .slice(-maxRows)
+    .reverse()
+    .map((event) => ({
+      event,
+      category: eventCategory(event.type),
+      time: eventTime(event),
+      text: eventSummary(event, index, privacyMode),
+    }));
 }
 
 /** Metadata-only summaries; prompts, responses and tool output never enter this list. */

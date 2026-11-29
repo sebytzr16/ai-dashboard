@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type {
-  AgentGroup, AgentInstance, DashboardSnapshot, MetricSample, NormalizedEvent,
+  AgentGroup, AgentInstance, DashboardSnapshot, Measured, MetricRollup, MetricSample, NormalizedEvent, Quality,
 } from '@aidash/contracts';
 import { useDashboard } from '../src/store';
 import { maskAgentName, maskPath, maskProjectName, maskWorktreeLabel, PRIVACY_PLACEHOLDER } from '../src/store/privacy';
 import { pointsFromSamples } from '../src/store/metrics';
-import { resolvePanels } from '../src/store/selectors';
+import { resolvePanels, selectGroupAggregate, selectWorkSessionCost } from '../src/store/selectors';
 
 const WORK_SESSION = {
   id: 'ws1',
@@ -106,6 +106,67 @@ function sample(metric: string, value: number | null, seconds: number): MetricSa
   };
 }
 
+function agentRateSample(agentId: string, value: number, seconds: number): MetricSample {
+  return {
+    ...sample('tokensPerSecond', value, seconds),
+    scope: { kind: 'agent', id: agentId },
+    agentId,
+  };
+}
+
+function measured<T>(value: T | null, quality: Quality = 'exact'): Measured<T> {
+  return { value, quality };
+}
+
+function agentRollup(
+  id: string,
+  totals: { tokens?: number | null; quality?: Quality; rate?: number | null; context?: { used: number; max: number } },
+): MetricRollup {
+  const unavailable = measured<number>(null, 'unavailable');
+  return {
+    scope: { kind: 'agent', id },
+    inputTokens: unavailable,
+    outputTokens: unavailable,
+    totalTokens: measured(totals.tokens ?? null, totals.quality ?? 'exact'),
+    cacheReadTokens: unavailable,
+    cacheWriteTokens: unavailable,
+    reasoningTokens: unavailable,
+    tokensPerSecond: measured(totals.rate ?? null, totals.rate === null ? 'unavailable' : 'derived'),
+    firstTokenLatencyMs: unavailable,
+    responseDurationMs: unavailable,
+    contextUsedTokens: measured(totals.context?.used ?? null, totals.context ? 'exact' : 'unavailable'),
+    contextMaxTokens: measured(totals.context?.max ?? null, totals.context ? 'exact' : 'unavailable'),
+    quotaUsedPercent: unavailable,
+    cost: measured<{ amount: number; currency: string }>(null, 'unavailable'),
+    requests: unavailable,
+    errors: unavailable,
+    retries: unavailable,
+    activeAgents: measured(0, 'derived'),
+  };
+}
+
+function costSample(amount: number, seconds: number, scope: MetricSample['scope'] = { kind: 'workSession', id: 'ws1' }): MetricSample {
+  return {
+    workSessionId: 'ws1',
+    metric: 'cost',
+    scope,
+    source: {
+      integrationId: 'demo-opencode',
+      sourceVersion: '1',
+      connectionId: 'mock:demo',
+      sourceSessionId: null,
+      method: 'synthetic',
+    },
+    measurement: { value: amount, quality: 'estimated', note: 'Estimated from the synthetic demo price table' },
+    unit: 'currency',
+    currency: 'USD',
+    periodStart: new Date(Date.UTC(2026, 10, 28, 10, 0, seconds)).toISOString(),
+    periodEnd: new Date(Date.UTC(2026, 10, 28, 10, 0, seconds)).toISOString(),
+    mode: 'cumulative',
+    assumptions: 'Demo price table; not a billed amount.',
+  };
+}
+
 describe('dashboard state', () => {
   beforeEach(() => useDashboard.getState().reset());
 
@@ -198,20 +259,51 @@ describe('privacy masking', () => {
 });
 
 describe('panel resolution', () => {
-  it('auto-assigns the largest group first, then the busiest agents', () => {
-    const groups: AgentGroup[] = [
-      { id: 'group:big', name: 'Big group', agentIds: ['a1', 'a2', 'a3'], runtimeSessionIds: [] },
-      { id: 'group:small', name: 'Small group', agentIds: ['a4'], runtimeSessionIds: [] },
+  it('promotes a team only when it has two or more worker children', () => {
+    const agents = [
+      agent('orchestrator', 'active'),
+      agent('wrapper', 'active', 'orchestrator'),
+      agent('w1', 'active', 'wrapper'),
+      agent('w2', 'idle', 'wrapper'),
+      agent('reviewer', 'idle'),
     ];
-    const snapshot = makeSnapshot({
-      agents: [agent('a1', 'active'), agent('a2', 'active'), agent('a3', 'idle'), agent('a4', 'idle'), agent('a5', 'blocked')],
-      groups,
-    });
-    const panels = resolvePanels(snapshot, null);
+    const groups: AgentGroup[] = [
+      { id: 'group:orchestrator', name: 'Orchestrator team', agentIds: ['wrapper'], runtimeSessionIds: [] },
+      { id: 'group:wrapper', name: 'Worker group', agentIds: ['w1', 'w2'], runtimeSessionIds: [] },
+    ];
+    const panels = resolvePanels(makeSnapshot({ agents, groups }), null);
     expect(panels.map((panel) => panel.target)).toEqual([
-      { kind: 'group', id: 'group:big' },
-      { kind: 'group', id: 'group:small' },
-      { kind: 'agent', id: 'a5' },
+      { kind: 'group', id: 'group:wrapper' },
+      { kind: 'agent', id: 'orchestrator' },
+      { kind: 'agent', id: 'reviewer' },
+      null,
+    ]);
+  });
+
+  it('never shows the same agent in two panels', () => {
+    const agents = [
+      agent('lead', 'active'),
+      agent('w1', 'active', 'lead'),
+      agent('w2', 'active', 'lead'),
+      agent('w3', 'active', 'lead'),
+    ];
+    const groups: AgentGroup[] = [
+      { id: 'group:lead', name: 'Lead team', agentIds: ['w1', 'w2', 'w3'], runtimeSessionIds: [] },
+    ];
+    const targets = resolvePanels(makeSnapshot({ agents, groups }), null)
+      .flatMap((panel) => (panel.target ? [panel.target] : []));
+    const shown = targets.flatMap((target) => (target.kind === 'group' ? ['w1', 'w2', 'w3', target.id] : [target.id]));
+    expect(new Set(shown).size).toBe(shown.length);
+    expect(targets[0]).toEqual({ kind: 'group', id: 'group:lead' });
+  });
+
+  it('keeps single agents when no hierarchy is reported', () => {
+    const agents = [agent('solo-a', 'active'), agent('solo-b', 'idle'), agent('solo-c', 'blocked')];
+    const panels = resolvePanels(makeSnapshot({ agents }), null);
+    expect(panels.map((panel) => panel.target)).toEqual([
+      { kind: 'agent', id: 'solo-a' },
+      { kind: 'agent', id: 'solo-b' },
+      { kind: 'agent', id: 'solo-c' },
       null,
     ]);
   });
@@ -223,5 +315,108 @@ describe('panel resolution', () => {
     ]);
     expect(panels[1]?.target).toEqual({ kind: 'agent', id: 'a9' });
     expect(panels[0]?.target).toBeNull();
+  });
+});
+
+describe('group aggregates', () => {
+  function storeWithMembers() {
+    const agents = [agent('w1', 'active', 'lead'), agent('w2', 'active', 'lead'), agent('w3', 'idle', 'lead')];
+    const groups: AgentGroup[] = [
+      { id: 'group:lead', name: 'Lead team', agentIds: ['w1', 'w2', 'w3'], runtimeSessionIds: [] },
+    ];
+    const rollups = [
+      agentRollup('w1', { tokens: 1000, quality: 'exact', rate: 5, context: { used: 100_000, max: 200_000 } }),
+      agentRollup('w2', { tokens: 2000, quality: 'derived', rate: 9, context: { used: 120_000, max: 200_000 } }),
+      agentRollup('w3', { tokens: null, quality: 'unavailable', rate: null }),
+    ];
+    const store = useDashboard.getState();
+    store.applySnapshot(makeSnapshot({ agents, groups, rollups }));
+    store.applyMetrics([
+      agentRateSample('w1', 5, 1),
+      agentRateSample('w2', 9, 1),
+      agentRateSample('w1', 7, 2),
+      agentRateSample('w2', 11, 2),
+    ], 'ws1');
+    return useDashboard.getState();
+  }
+
+  it('sums member totals and current rates instead of reporting nothing', () => {
+    const aggregate = selectGroupAggregate(storeWithMembers(), 'group:lead');
+    expect(aggregate.totalTokens.value).toBe(3000);
+    expect(aggregate.totalTokens.quality).toBe('derived');
+    // Latest series points (7 + 11) win over older values.
+    expect(aggregate.tokensPerSecond.value).toBe(18);
+    expect(aggregate.tokensPerSecond.quality).toBe('derived');
+  });
+
+  it('averages context over members with a known capacity', () => {
+    const aggregate = selectGroupAggregate(storeWithMembers(), 'group:lead');
+    expect(aggregate.context?.used).toBe(110_000);
+    expect(aggregate.context?.max).toBe(200_000);
+    expect(aggregate.context?.percent).toBeCloseTo(55, 5);
+  });
+
+  it('reports exact group tokens only when every member is exact', () => {
+    const agents = [agent('w1', 'active', 'lead'), agent('w2', 'active', 'lead')];
+    const groups: AgentGroup[] = [
+      { id: 'group:lead', name: 'Lead team', agentIds: ['w1', 'w2'], runtimeSessionIds: [] },
+    ];
+    const store = useDashboard.getState();
+    store.applySnapshot(makeSnapshot({
+      agents,
+      groups,
+      rollups: [
+        agentRollup('w1', { tokens: 10, quality: 'exact', rate: 1 }),
+        agentRollup('w2', { tokens: 5, quality: 'exact', rate: 2 }),
+      ],
+    }));
+    const aggregate = selectGroupAggregate(useDashboard.getState(), 'group:lead');
+    expect(aggregate.totalTokens).toEqual({ value: 15, quality: 'exact' });
+    expect(aggregate.tokensPerSecond.value).toBe(3);
+  });
+
+  it('keeps unknown values null instead of zero', () => {
+    const agents = [agent('w1', 'idle', 'lead'), agent('w2', 'idle', 'lead')];
+    const groups: AgentGroup[] = [
+      { id: 'group:lead', name: 'Lead team', agentIds: ['w1', 'w2'], runtimeSessionIds: [] },
+    ];
+    const store = useDashboard.getState();
+    store.applySnapshot(makeSnapshot({
+      agents,
+      groups,
+      rollups: [
+        agentRollup('w1', { tokens: null, quality: 'unavailable', rate: null }),
+        agentRollup('w2', { tokens: null, quality: 'unavailable', rate: null }),
+      ],
+    }));
+    const aggregate = selectGroupAggregate(useDashboard.getState(), 'group:lead');
+    expect(aggregate.totalTokens).toEqual({ value: null, quality: 'unavailable' });
+    expect(aggregate.tokensPerSecond).toEqual({ value: null, quality: 'unavailable' });
+    expect(aggregate.context).toBeNull();
+  });
+});
+
+describe('estimated cost', () => {
+  it('picks the latest WorkSession cost sample with its estimated quality', () => {
+    const store = useDashboard.getState();
+    store.applySnapshot(makeSnapshot({
+      samples: [costSample(1.25, 1), costSample(2.46, 5)],
+    }));
+    const cost = selectWorkSessionCost(useDashboard.getState());
+    expect(cost?.amount).toBe(2.46);
+    expect(cost?.currency).toBe('USD');
+    expect(cost?.quality).toBe('estimated');
+    expect(cost?.note).toContain('not a billed amount');
+  });
+
+  it('ignores unavailable cost samples and other scopes', () => {
+    const store = useDashboard.getState();
+    store.applySnapshot(makeSnapshot({
+      samples: [
+        { ...costSample(4, 9), measurement: { value: null, quality: 'unavailable' } },
+        costSample(7, 9, { kind: 'agent', id: 'agent-1' }),
+      ],
+    }));
+    expect(selectWorkSessionCost(useDashboard.getState())).toBeNull();
   });
 });

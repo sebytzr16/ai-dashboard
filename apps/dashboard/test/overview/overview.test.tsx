@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
+import type { AgentInstance, EventType, MetricSample, NormalizedEvent } from '@aidash/contracts';
 import { ContextMeter, MeasuredValue, QualityBadge, StatusChip } from '../../src/components/ui';
 import { Sparkline } from '../../src/components/charts/Sparkline';
+import { costTileModel } from '../../src/screens/overview/StatRow';
+import {
+  CATEGORY_TONE, eventCategory, eventTime, timelineRows,
+} from '../../src/screens/overview/helpers';
+import overviewCss from '../../src/screens/overview/overview.css?raw';
 
 describe('MeasuredValue', () => {
   it('renders an em dash and an unavailable tooltip for null, never a zero', () => {
@@ -85,5 +91,156 @@ describe('Sparkline', () => {
     const html = renderToStaticMarkup(<Sparkline values={[1, null, 3, 2]} label="Throughput" />);
     expect(html).toContain('sparkline-line');
     expect(html).not.toContain('NaN');
+  });
+
+  it('draws a member trend when the agent has series points', () => {
+    const html = renderToStaticMarkup(<Sparkline values={[5, 7, 6]} label="Worker 1 trend" width={64} height={20} />);
+    expect(html).toContain('<svg');
+    expect(html).toContain('sparkline-line');
+    expect(html).not.toContain('No samples');
+  });
+});
+
+function feedEvent(type: EventType, index: number, at: Date): NormalizedEvent {
+  return {
+    eventId: `event:${index}`,
+    schemaVersion: 1,
+    type,
+    source: {
+      integrationId: 'demo-claude-code',
+      sourceVersion: '1',
+      connectionId: 'mock:demo',
+      sourceSessionId: null,
+      method: 'synthetic',
+    },
+    observedTimestamp: at.toISOString(),
+    sourceTimestamp: at.toISOString(),
+    severity: 'info',
+    quality: 'exact',
+    containsSensitiveContent: false,
+    workSessionId: 'ws1',
+    agentId: 'a1',
+    hostSequence: index,
+    payload: {
+      status: 'active',
+      statusProvenance: { quality: 'exact', method: 'reported' },
+      tool: 'edit',
+      title: 'Demo task',
+      summary: 'Demo summary',
+    },
+  } as unknown as NormalizedEvent;
+}
+
+const AGENTS: readonly AgentInstance[] = [{
+  id: 'a1',
+  workSessionId: 'ws1',
+  connectionId: 'mock:demo',
+  name: 'Claude Code orchestrator',
+  runtimeSessionIds: [],
+  parentAgentId: null,
+  status: 'active',
+  statusProvenance: { quality: 'exact', method: 'reported' },
+  lastObservedAt: '2026-11-28T10:00:00.000Z',
+}];
+
+describe('KPI row layout', () => {
+  it('puts the six tiles in one row, 3x2 and 2x3 at the design breakpoints', () => {
+    expect(overviewCss).toMatch(/\.stat-grid\.overview-stats\s*\{[^}]*repeat\(2, minmax\(0, 1fr\)\)/);
+    expect(overviewCss).toMatch(/@media \(min-width: 600px\)[\s\S]*?repeat\(3, minmax\(0, 1fr\)\)/);
+    expect(overviewCss).toMatch(/@media \(min-width: 1200px\)[\s\S]*?repeat\(6, minmax\(0, 1fr\)\)/);
+    // The responsive rules must target the row the Overview screen renders.
+    expect(overviewCss).toContain('.stat-grid.overview-stats');
+  });
+});
+
+const COST_SAMPLE: MetricSample = {
+  workSessionId: 'ws1',
+  metric: 'cost',
+  scope: { kind: 'workSession', id: 'ws1' },
+  source: {
+    integrationId: 'demo-opencode',
+    sourceVersion: '1',
+    connectionId: 'mock:demo',
+    sourceSessionId: null,
+    method: 'synthetic',
+  },
+  measurement: { value: 2.46, quality: 'estimated', note: 'Estimated from the synthetic demo price table' },
+  unit: 'currency',
+  currency: 'USD',
+  periodStart: '2026-11-28T10:00:00.000Z',
+  periodEnd: '2026-11-28T10:00:00.000Z',
+  mode: 'cumulative',
+  assumptions: 'Demo price table; not a billed amount.',
+};
+
+describe('estimated cost tile', () => {
+  it('shows the estimated amount with the est. marker', () => {
+    const cost = costTileModel(null, COST_SAMPLE);
+    expect(cost.amount).toBe(2.46);
+    expect(cost.currency).toBe('USD');
+    expect(cost.quality).toBe('estimated');
+    expect(cost.estimated).toBe(true);
+    expect(renderToStaticMarkup(
+      <QualityBadge quality={cost.quality} {...(cost.estimated ? { label: 'est.' } : {})} />,
+    )).toContain('est.');
+  });
+
+  it('keeps an unknown cost null, never zero', () => {
+    const cost = costTileModel({ value: null, quality: 'unavailable' }, null);
+    expect(cost.amount).toBeNull();
+    expect(cost.quality).toBe('unavailable');
+    expect(cost.estimated).toBe(false);
+  });
+});
+
+describe('unified timeline rows', () => {
+  it('formats time as 24-hour HH:MM:SS', () => {
+    const at = new Date(2026, 10, 28, 14, 5, 9);
+    expect(eventTime(feedEvent('agent.status', 1, at))).toBe('14:05:09');
+    const midnight = new Date(2026, 10, 28, 0, 0, 3);
+    expect(eventTime(feedEvent('agent.status', 2, midnight))).toBe('00:00:03');
+  });
+
+  it('keeps at most six rows, newest first', () => {
+    const base = Date.UTC(2026, 10, 28, 10, 0, 0);
+    const events = Array.from({ length: 9 }, (_, index) =>
+      feedEvent('agent.status', index + 1, new Date(base + index * 1000)));
+    const rows = timelineRows(events, AGENTS, 'all', false, 6);
+    expect(rows).toHaveLength(6);
+    expect(rows[0]?.event.eventId).toBe('event:9');
+    expect(rows[5]?.event.eventId).toBe('event:4');
+  });
+
+  it('filters by category and masks agent names in privacy mode', () => {
+    const base = Date.UTC(2026, 10, 28, 10, 0, 0);
+    const events = [
+      feedEvent('tool.started', 1, new Date(base)),
+      feedEvent('agent.status', 2, new Date(base + 1000)),
+      feedEvent('tool.failed', 3, new Date(base + 2000)),
+    ];
+    const tools = timelineRows(events, AGENTS, 'tool', false, 6);
+    expect(tools).toHaveLength(1);
+    expect(tools[0]?.event.eventId).toBe('event:1');
+
+    const failed = timelineRows(events, AGENTS, 'failed', false, 6);
+    expect(failed.map((row) => row.category)).toEqual(['failed']);
+
+    const masked = timelineRows([feedEvent('agent.status', 4, new Date(base))], AGENTS, 'all', true, 6);
+    expect(masked[0]?.text).toContain('Agent 1');
+    expect(masked[0]?.text).not.toContain('Claude Code orchestrator');
+  });
+
+  it('maps categories to the design accent colours', () => {
+    expect(eventCategory('tool.started')).toBe('tool');
+    expect(eventCategory('prompt.created')).toBe('message');
+    expect(eventCategory('agent.started')).toBe('agent');
+    expect(eventCategory('alert.raised')).toBe('alert');
+    expect(eventCategory('tool.failed')).toBe('failed');
+    expect(eventCategory('review.rejected')).toBe('failed');
+    expect(CATEGORY_TONE.tool).toBe('cyan');
+    expect(CATEGORY_TONE.message).toBe('iris');
+    expect(CATEGORY_TONE.agent).toBe('mint');
+    expect(CATEGORY_TONE.alert).toBe('amber');
+    expect(CATEGORY_TONE.failed).toBe('coral');
   });
 });

@@ -4,11 +4,12 @@ import type { AgentInstance } from '@aidash/contracts';
 import { useDashboard } from '../../store';
 import { Panel, Tag } from '../../components/ui';
 import {
-  CATEGORY_LABEL, CATEGORY_TONE, eventCategory, eventSummary, eventTime, isFeedEvent,
+  CATEGORY_LABEL, CATEGORY_TONE, timelineRows,
 } from './helpers';
 import type { TimelineCategory } from './helpers';
 
 const EMPTY_AGENTS: readonly AgentInstance[] = [];
+/** The strip is a glance, not the timeline screen: six rows keep it above the fold. */
 const MAX_ROWS = 6;
 
 const FILTERS: readonly { value: TimelineCategory | 'all'; label: string }[] = [
@@ -16,8 +17,10 @@ const FILTERS: readonly { value: TimelineCategory | 'all'; label: string }[] = [
   { value: 'agent', label: 'Agents' },
   { value: 'task', label: 'Tasks' },
   { value: 'tool', label: 'Tools' },
+  { value: 'message', label: 'Messages' },
   { value: 'review', label: 'Reviews' },
   { value: 'alert', label: 'Alerts' },
+  { value: 'failed', label: 'Failed' },
   { value: 'git', label: 'Git' },
 ];
 
@@ -28,25 +31,14 @@ export function TimelineStrip() {
   const connection = useDashboard((state) => state.connection);
   const [filter, setFilter] = useState<TimelineCategory | 'all'>('all');
 
-  const rows = useMemo(() => {
-    const index = new Map<string, { agent: AgentInstance; index: number }>();
-    agents.forEach((agent, position) => index.set(agent.id, { agent, index: position }));
-    return events
-      .filter(isFeedEvent)
-      .filter((event) => filter === 'all' || eventCategory(event.type) === filter)
-      .slice(-MAX_ROWS)
-      .reverse()
-      .map((event) => ({
-        event,
-        category: eventCategory(event.type),
-        time: eventTime(event),
-        text: eventSummary(event, index, privacyMode),
-      }));
-  }, [events, agents, filter, privacyMode]);
+  const rows = useMemo(
+    () => timelineRows(events, agents, filter, privacyMode, MAX_ROWS),
+    [events, agents, filter, privacyMode],
+  );
 
   return (
     <Panel
-      className="timeline-strip"
+      className="timeline-strip overview-timeline"
       title="Unified Timeline"
       subtitle="Real-time events across all agents"
       ariaLabel="Unified timeline"

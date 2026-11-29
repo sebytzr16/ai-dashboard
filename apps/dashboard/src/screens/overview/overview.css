@@ -1,0 +1,34 @@
+/*
+ * Overview screen layout.
+ * Tokens live in src/styles/tokens.css; only Overview-specific grid rules go here.
+ *
+ * The KPI row uses the spec's viewport breakpoints (1200 / 600 px) so the six
+ * tiles are exactly 6x1, 3x2 or 2x3. Panel layout keeps container queries in
+ * styles/overview.css because panels also live inside narrower containers.
+ */
+
+.stat-grid.overview-stats {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.stat-grid.overview-stats > .stat-tile {
+  min-width: 0;
+}
+
+@media (min-width: 600px) {
+  .stat-grid.overview-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1200px) {
+  .stat-grid.overview-stats {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
+/* Timeline strip: 24-hour clock with tabular numerals so columns stay aligned. */
+.overview-timeline .timeline-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

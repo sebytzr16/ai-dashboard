@@ -1,6 +1,6 @@
 import type {
   AgentGroup, AgentInstance, AgentStatus, DashboardPanel, DashboardSnapshot, Id, MetricRollup,
-  MetricScope, PanelTarget, Quality,
+  MetricSample, MetricScope, PanelTarget, Quality,
 } from '@aidash/contracts';
 import type { DashboardStore } from './index';
 import type { MetricPoint } from './metrics';
@@ -25,6 +25,27 @@ export interface ContextUsage {
   max: number;
   percent: number;
   quality: Quality;
+}
+
+export interface MetricSummary {
+  value: number | null;
+  quality: Quality;
+}
+
+/** Member-derived totals for a group panel: sums over agents, never the group rollup alone. */
+export interface GroupAggregate {
+  totalTokens: MetricSummary;
+  tokensPerSecond: MetricSummary;
+  context: ContextUsage | null;
+}
+
+/** Estimated cost published as a metric sample by the host (demo price table). */
+export interface CostEstimate {
+  amount: number;
+  currency: string;
+  quality: Quality;
+  asOf?: string;
+  note?: string;
 }
 
 export function isBusyStatus(status: AgentStatus): boolean {
@@ -106,6 +127,124 @@ export function selectWorkSessionSeries(
   return state.series[seriesKey('workSession', workSessionId, metric)] ?? EMPTY_POINTS;
 }
 
+function lastSeriesValue(points: readonly MetricPoint[]): number | null {
+  for (let index = points.length - 1; index >= 0; index -= 1) {
+    const value = points[index]?.v;
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
+/**
+ * Newest WorkSession cost sample. Components subscribe to the sample (stable
+ * reference) and read fields during render; `selectWorkSessionCost` wraps it for
+ * non-React consumers and tests.
+ */
+export function selectWorkSessionCostSample(state: DashboardStore): MetricSample | null {
+  const workSessionId = state.snapshot?.workSession?.id ?? null;
+  let best: MetricSample | null = null;
+  for (const sample of state.samples) {
+    if (sample.metric !== METRIC_NAMES.cost || sample.scope.kind !== 'workSession') continue;
+    if (workSessionId !== null && sample.scope.id !== workSessionId) continue;
+    const amount = sample.measurement.value;
+    if (amount === null || !Number.isFinite(amount)) continue;
+    if (best && best.periodEnd >= sample.periodEnd) continue;
+    best = sample;
+  }
+  return best;
+}
+
+/** Latest WorkSession cost estimate; the host publishes it with quality `estimated`. */
+export function selectWorkSessionCost(state: DashboardStore): CostEstimate | null {
+  const sample = selectWorkSessionCostSample(state);
+  if (!sample) return null;
+  const amount = sample.measurement.value;
+  if (amount === null || !Number.isFinite(amount)) return null;
+  const note = sample.assumptions ?? sample.measurement.note;
+  return {
+    amount,
+    currency: sample.currency ?? 'USD',
+    quality: sample.measurement.quality,
+    asOf: sample.periodEnd,
+    ...(note ? { note } : {}),
+  };
+}
+
+/**
+ * Group totals built from member agents, so a group panel stays truthful when the
+ * host rollup for the group scope is missing or reports its own average instead:
+ * tokens are summed, rates are summed, context is averaged over known members.
+ */
+export function groupAggregate(
+  state: Pick<DashboardStore, 'snapshot' | 'series'>,
+  groupId: Id,
+): GroupAggregate {
+  const group = (state.snapshot?.groups ?? []).find((candidate) => candidate.id === groupId) ?? null;
+  if (!group) {
+    return {
+      totalTokens: { value: null, quality: 'unavailable' },
+      tokensPerSecond: { value: null, quality: 'unavailable' },
+      context: null,
+    };
+  }
+
+  let tokens = 0;
+  let tokensKnown = false;
+  let allExact = true;
+  let rate = 0;
+  let rateKnown = false;
+  let usedSum = 0;
+  let maxSum = 0;
+  let contextCount = 0;
+
+  for (const id of group.agentIds) {
+    const rollup = findRollup(state.snapshot, 'agent', id);
+    const total = rollup?.totalTokens;
+    if (total && total.value !== null) {
+      tokens += total.value;
+      tokensKnown = true;
+      if (total.quality !== 'exact') allExact = false;
+    }
+    const seriesRate = lastSeriesValue(state.series[seriesKey('agent', id, METRIC_NAMES.tokensPerSecond)] ?? EMPTY_POINTS);
+    const memberRate = seriesRate ?? rollup?.tokensPerSecond.value ?? null;
+    if (memberRate !== null) {
+      rate += memberRate;
+      rateKnown = true;
+    }
+    const context = contextFromRollup(rollup);
+    if (context) {
+      usedSum += context.used;
+      maxSum += context.max;
+      contextCount += 1;
+    }
+  }
+
+  const context: ContextUsage | null = contextCount > 0 && maxSum > 0
+    ? {
+        used: usedSum / contextCount,
+        max: maxSum / contextCount,
+        percent: Math.min(100, (usedSum / maxSum) * 100),
+        quality: 'derived',
+      }
+    : null;
+
+  return {
+    totalTokens: {
+      value: tokensKnown ? tokens : null,
+      quality: tokensKnown ? (allExact ? 'exact' : 'derived') : 'unavailable',
+    },
+    tokensPerSecond: {
+      value: rateKnown ? rate : null,
+      quality: rateKnown ? 'derived' : 'unavailable',
+    },
+    context,
+  };
+}
+
+export function selectGroupAggregate(state: DashboardStore, groupId: Id): GroupAggregate {
+  return groupAggregate(state, groupId);
+}
+
 /** Context ratio is only reported when both sides are measured and the capacity is usable. */
 export function contextFromRollup(rollup: MetricRollup | null): ContextUsage | null {
   if (!rollup) return null;
@@ -131,19 +270,61 @@ function busyScore(agent: AgentInstance, rollups: Map<string, MetricRollup>): nu
   return rate * 1000 + tokens + (isBusyStatus(agent.status) ? 1_000_000 : 0);
 }
 
+interface GroupCandidate {
+  group: AgentGroup;
+  parentId: Id | null;
+  workers: number;
+}
+
+/**
+ * A group panel is only useful when the parent really coordinates workers. One
+ * child is a wrapper (a worker group behind an orchestrator), not a team.
+ */
+function groupCandidates(snapshot: DashboardSnapshot): GroupCandidate[] {
+  const byId = new Map(snapshot.agents.map((agent) => [agent.id, agent]));
+  const children = new Map<Id, number>();
+  for (const agent of snapshot.agents) {
+    if (!agent.parentAgentId) continue;
+    children.set(agent.parentAgentId, (children.get(agent.parentAgentId) ?? 0) + 1);
+  }
+  return snapshot.groups
+    .map((group) => {
+      const parents = new Set<Id | null>(group.agentIds.map((id) => byId.get(id)?.parentAgentId ?? null));
+      const [onlyParent] = parents;
+      const parentId = parents.size === 1 && onlyParent !== undefined ? onlyParent : null;
+      const workers = group.agentIds.filter((id) => (children.get(id) ?? 0) === 0).length;
+      return { group, parentId, workers };
+    })
+    .filter((candidate) => candidate.workers >= 2)
+    .sort((left, right) =>
+      right.group.agentIds.length - left.group.agentIds.length ||
+      right.workers - left.workers ||
+      left.group.name.localeCompare(right.group.name));
+}
+
 function autoTargets(snapshot: DashboardSnapshot | null): PanelTarget[] {
   if (!snapshot) return [];
-  const groups = [...snapshot.groups].sort((a, b) => b.agentIds.length - a.agentIds.length || a.name.localeCompare(b.name));
-  const targets: PanelTarget[] = groups.slice(0, PANEL_SLOTS.length).map((group) => ({ kind: 'group', id: group.id }));
+  const targets: PanelTarget[] = [];
+  const shown = new Set<Id>();
+
+  for (const candidate of groupCandidates(snapshot)) {
+    if (targets.length >= PANEL_SLOTS.length) break;
+    // Never nest a group inside itself or repeat a member already on screen.
+    if (candidate.parentId && shown.has(candidate.parentId)) continue;
+    if (candidate.group.agentIds.some((id) => shown.has(id))) continue;
+    targets.push({ kind: 'group', id: candidate.group.id });
+    for (const id of candidate.group.agentIds) shown.add(id);
+    // The group title already represents its parent agent.
+    if (candidate.parentId) shown.add(candidate.parentId);
+  }
   if (targets.length >= PANEL_SLOTS.length) return targets;
 
   const rollups = new Map(snapshot.rollups.map((rollup) => [`${rollup.scope.kind}:${rollup.scope.id}`, rollup]));
-  const groupedIds = new Set(groups.flatMap((group) => group.agentIds));
-  const ungrouped = snapshot.agents.filter((agent) => !groupedIds.has(agent.id));
-  const pool = ungrouped.length ? ungrouped : snapshot.agents;
-  const sorted = [...pool].sort((a, b) =>
-    busyScore(b, rollups) - busyScore(a, rollups) ||
-    (b.lastObservedAt ?? '').localeCompare(a.lastObservedAt ?? ''));
+  const sorted = snapshot.agents
+    .filter((agent) => !shown.has(agent.id))
+    .sort((a, b) =>
+      busyScore(b, rollups) - busyScore(a, rollups) ||
+      (b.lastObservedAt ?? '').localeCompare(a.lastObservedAt ?? ''));
   for (const agent of sorted) {
     if (targets.length >= PANEL_SLOTS.length) break;
     targets.push({ kind: 'agent', id: agent.id });
@@ -153,7 +334,8 @@ function autoTargets(snapshot: DashboardSnapshot | null): PanelTarget[] {
 
 /**
  * Panel targets in slot order. Configured targets win; when none are configured the
- * dashboard auto-assigns the largest groups first, then the busiest agents.
+ * dashboard auto-assigns teams (a parent with at least two worker children) from the
+ * largest down, then the busiest agents that no chosen group already shows.
  */
 export function resolvePanels(
   snapshot: DashboardSnapshot | null,
