@@ -65,9 +65,20 @@ export function LineChart({ points, label, height = 120, tone = 'cyan', unit, fi
         {
           stroke: '#8b9bb4',
           font: '10px system-ui, sans-serif',
-          size: 20,
+          size: 24,
+          gap: 3,
+          // One line per tick; uPlot's default adds a second date row that the band clips.
+          values: (_u: unknown, splits: number[]) => {
+            const withSeconds = splits.some((s) => Math.round(s) % 60 !== 0);
+            const pad = (n: number): string => String(n).padStart(2, '0');
+            return splits.map((s) => {
+              const d = new Date(s * 1000);
+              const hm = `${d.getHours()}:${pad(d.getMinutes())}`;
+              return withSeconds ? `${hm}:${pad(d.getSeconds())}` : hm;
+            });
+          },
           grid: { stroke: 'rgba(175, 189, 210, .10)', width: 1 },
-          ticks: { stroke: 'rgba(175, 189, 210, .18)', width: 1 },
+          ticks: { stroke: 'rgba(175, 189, 210, .18)', width: 1, size: 4 },
         },
         {
           stroke: '#8b9bb4',
