@@ -23,6 +23,16 @@ export interface BuiltInAdapterRegistration {
   reason?: string;
 }
 
+/** Host-owned integration enablement check handed to multi-label adapters. */
+export interface BuiltInAdapterOptions {
+  /**
+   * False for an integration label the user has not enabled. Multi-label
+   * adapters use it to leave that label's source directories untouched.
+   */
+  isIntegrationEnabled?: (integrationId: string) => boolean;
+  getIntegrationGeneration?: (integrationId: string) => number;
+}
+
 function untilAborted(signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -182,8 +192,15 @@ export class AdapterRegistry {
  * Registers the audited built-in passive adapters. Registration is isolated per
  * adapter so one broken factory cannot prevent the others from starting.
  */
-export async function registerBuiltInAdapters(registry: AdapterRegistry): Promise<readonly BuiltInAdapterRegistration[]> {
+export async function registerBuiltInAdapters(
+  registry: AdapterRegistry,
+  options: BuiltInAdapterOptions = {},
+): Promise<readonly BuiltInAdapterRegistration[]> {
   const results: BuiltInAdapterRegistration[] = [];
+  const clineOptions = {
+    ...(options.isIntegrationEnabled ? { isLabelEnabled: options.isIntegrationEnabled } : {}),
+    ...(options.getIntegrationGeneration ? { getLabelGeneration: options.getIntegrationGeneration } : {}),
+  };
 
   const register = (adapterId: string, create: () => Adapter): void => {
     try {
@@ -207,9 +224,9 @@ export async function registerBuiltInAdapters(registry: AdapterRegistry): Promis
   register('qwen', () => createQwenAdapter());
   register('copilot', () => createCopilotAdapter());
   register('lmstudio', () => createLmStudioAdapter());
-  register('cline', () => createClineAdapter());
-  register('roo', () => createRooAdapter());
-  register('kilo', () => createKiloAdapter());
+  register('cline', () => createClineAdapter(clineOptions));
+  register('roo', () => createRooAdapter(clineOptions));
+  register('kilo', () => createKiloAdapter(clineOptions));
 
   return results;
 }

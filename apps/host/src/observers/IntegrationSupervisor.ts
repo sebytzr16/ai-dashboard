@@ -42,13 +42,13 @@ export class IntegrationSupervisor {
     for (const adapterId of this.registry.ids()) this.start(adapterId);
   }
 
-  /** Starts supervision for one adapter unless it is already running or disabled. */
+  /** Starts supervision for one adapter unless it is already running or not enabled. */
   start(adapterId: string, startedAt?: string): void {
     const session = this.session;
     const sessionSignal = this.sessionSignal;
     if (!session || !sessionSignal || sessionSignal.aborted) return;
     if (this.running.has(adapterId)) return;
-    if (this.enablement.isDisabledForAdapter(adapterId)) return;
+    if (!this.enablement.isEnabledForAdapter(adapterId)) return;
 
     const controller = new AbortController();
     const abort = (): void => controller.abort();

@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, opendir, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import type { BigIntStats, Stats } from 'node:fs';
+import type { BigIntStats, Dirent, Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /**
@@ -17,11 +17,27 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
  */
 
 export type OpenReadOnlyFile = (filePath: string, flags: 'r') => Promise<FileHandle>;
+type CheckAccess = () => void;
 
 export interface PathGuardOptions {
   roots: readonly string[];
   openFn?: OpenReadOnlyFile;
   statFn?: (filePath: string) => Promise<Stats>;
+}
+
+export interface DirectoryPage {
+  children: readonly string[];
+  /** True when the raw allowance was consumed before observing end of directory. */
+  truncated: boolean;
+}
+
+export interface DirectoryCursor {
+  read(maxEntries: number): Promise<DirectoryPage>;
+  close(): Promise<void>;
+}
+
+function assertEntryLimit(maxEntries: number): void {
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new RangeError('Invalid directory entry limit');
 }
 
 export class PathDeniedError extends Error {
@@ -121,7 +137,7 @@ export class PathGuard {
     }
   }
 
-  private async checkPath(absolutePath: string): Promise<CheckedPath> {
+  private async checkPath(absolutePath: string, checkAccess?: CheckAccess): Promise<CheckedPath> {
     // Start at the outermost matching root so overlapping roots cannot hide a link.
     const root = this.roots.find((entry) => isWithin(entry, absolutePath, this.caseInsensitive));
     if (root === undefined) throw new PathDeniedError(absolutePath, 'outside allowlist roots');
@@ -129,9 +145,12 @@ export class PathGuard {
     const suffix = relative(root, absolutePath);
     const segments = suffix === '' ? [] : suffix.split(sep);
     let current = root;
+    checkAccess?.();
     const rootInfo = await lstat(root, { bigint: true });
     if (rootInfo.isSymbolicLink()) throw new PathDeniedError(root, 'symbolic link or junction');
+    checkAccess?.();
     const realRoot = await realpath(root);
+    checkAccess?.();
     const expectedRoot = this.caseInsensitive ? root : join(await realpath(dirname(root)), basename(root));
     if (this.caseInsensitive ? realRoot.toLowerCase() !== expectedRoot.toLowerCase() : realRoot !== expectedRoot) {
       throw new PathDeniedError(root, 'path resolves through a link or junction');
@@ -142,16 +161,21 @@ export class PathGuard {
     for (const segment of segments) {
       if (!info.isDirectory()) throw new PathDeniedError(current, 'not a directory');
       current = join(current, segment);
+      checkAccess?.();
       info = await lstat(current, { bigint: true });
       if (info.isSymbolicLink()) throw new PathDeniedError(current, 'symbolic link or junction');
       if (this.caseInsensitive) {
+        checkAccess?.();
         realPath = await realpath(current);
         if (realPath.toLowerCase() !== current.toLowerCase()) {
           throw new PathDeniedError(current, 'path resolves through a link or junction');
         }
       }
     }
-    if (!this.caseInsensitive && segments.length > 0) realPath = await realpath(absolutePath);
+    if (!this.caseInsensitive && segments.length > 0) {
+      checkAccess?.();
+      realPath = await realpath(absolutePath);
+    }
 
     // Canonical paths must agree component by component, including on case-sensitive
     // Windows directories. Native realpath supplies the on-disk casing for the root.
@@ -165,14 +189,14 @@ export class PathGuard {
     return { realRoot, rootInfo, realPath, info };
   }
 
-  private async checkFile(absolutePath: string): Promise<CheckedPath> {
-    const checked = await this.checkPath(absolutePath);
+  private async checkFile(absolutePath: string, checkAccess?: CheckAccess): Promise<CheckedPath> {
+    const checked = await this.checkPath(absolutePath, checkAccess);
     if (!checked.info.isFile()) throw new PathDeniedError(absolutePath, 'not a regular file');
     return checked;
   }
 
-  private async recheckPath(absolutePath: string, before: CheckedPath): Promise<void> {
-    const after = await this.checkPath(absolutePath);
+  private async recheckPath(absolutePath: string, before: CheckedPath, checkAccess?: CheckAccess): Promise<void> {
+    const after = await this.checkPath(absolutePath, checkAccess);
     if (after.realRoot !== before.realRoot || after.realPath !== before.realPath ||
         !sameIdentity(before.rootInfo, after.rootInfo) || !sameIdentity(before.info, after.info)) {
       throw new PathDeniedError(absolutePath, 'path changed during access');
@@ -180,23 +204,26 @@ export class PathGuard {
   }
 
   /** Validates a regular, non-symlink file and returns its absolute path. */
-  async assertFile(filePath: string): Promise<string> {
+  async assertFile(filePath: string, checkAccess?: CheckAccess): Promise<string> {
     const absolutePath = this.resolve(filePath);
-    await this.checkFile(absolutePath);
+    await this.checkFile(absolutePath, checkAccess);
     return absolutePath;
   }
 
   /** Opens an allowed regular file read-only. This is the only file-open path. */
-  async openReadOnly(filePath: string): Promise<FileHandle> {
+  async openReadOnly(filePath: string, checkAccess?: CheckAccess): Promise<FileHandle> {
     const absolutePath = this.resolve(filePath);
-    const before = await this.checkFile(absolutePath);
+    const before = await this.checkFile(absolutePath, checkAccess);
+    checkAccess?.();
     const handle = await (this.openFn ? this.openFn(absolutePath, 'r') : open(absolutePath, READ_FLAGS));
     try {
+      checkAccess?.();
       const info = await handle.stat({ bigint: true });
       if (!info.isFile() || !sameIdentity(info, before.info)) {
         throw new PathDeniedError(absolutePath, 'opened file differs from the validated file');
       }
-      await this.recheckPath(absolutePath, before);
+      await this.recheckPath(absolutePath, before, checkAccess);
+      checkAccess?.();
       return handle;
     } catch (error) {
       await handle.close();
@@ -205,45 +232,85 @@ export class PathGuard {
   }
 
   /** Stats an allowed regular file. */
-  async statFile(filePath: string): Promise<Stats> {
-    const absolutePath = await this.assertFile(filePath);
+  async statFile(filePath: string, checkAccess?: CheckAccess): Promise<Stats> {
+    const absolutePath = await this.assertFile(filePath, checkAccess);
+    checkAccess?.();
     return this.statFn(absolutePath);
   }
 
   /** Stats an allowed path that may be a directory (no open happens here). */
-  async statPath(filePath: string): Promise<Stats> {
+  async statPath(filePath: string, checkAccess?: CheckAccess): Promise<Stats> {
     const absolutePath = this.resolve(filePath);
-    await this.checkPath(absolutePath);
+    await this.checkPath(absolutePath, checkAccess);
+    checkAccess?.();
     return this.statFn(absolutePath);
   }
 
   /** Lists allowed immediate children, scanning at most maxEntries raw directory entries. */
-  async listDirectory(directoryPath: string, maxEntries = 1024): Promise<readonly string[]> {
-    if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new RangeError('Invalid directory entry limit');
+  async listDirectory(directoryPath: string, maxEntries = 1024, checkAccess?: CheckAccess): Promise<readonly string[]> {
+    return (await this.listDirectoryPage(directoryPath, maxEntries, checkAccess)).children;
+  }
+
+  async listDirectoryPage(directoryPath: string, maxEntries = 1024, checkAccess?: CheckAccess): Promise<DirectoryPage> {
+    const cursor = await this.openDirectoryCursor(directoryPath, maxEntries, checkAccess);
+    try {
+      return await cursor.read(maxEntries);
+    } finally {
+      await cursor.close();
+    }
+  }
+
+  /** Opens one guarded scan whose successive reads each have their own raw-entry allowance. */
+  async openDirectoryCursor(directoryPath: string, maxEntries: number, checkAccess?: CheckAccess): Promise<DirectoryCursor> {
+    assertEntryLimit(maxEntries);
     const absolutePath = this.resolve(directoryPath);
-    const before = await this.checkPath(absolutePath);
+    const before = await this.checkPath(absolutePath, checkAccess);
     if (!before.info.isDirectory()) throw new PathDeniedError(absolutePath, 'not a directory');
 
+    checkAccess?.();
     const directory = await opendir(absolutePath, { bufferSize: Math.min(maxEntries, 32) });
-    try {
-      await this.recheckPath(absolutePath, before);
-      const children: string[] = [];
-      for (let scanned = 0; scanned < maxEntries; scanned += 1) {
-        const entry = await directory.read();
-        if (entry === null) break;
-        if (!entry.isFile() && !entry.isDirectory()) continue;
-        const child = join(absolutePath, entry.name);
-        try {
-          const { info } = await this.checkPath(this.resolve(child));
-          if (info.isFile() || info.isDirectory()) children.push(child);
-        } catch (error) {
-          if (!(error instanceof PathDeniedError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    let closing: Promise<void> | undefined;
+    /** A raw entry read one place ahead to tell "more to come" from "ended at the limit". */
+    let peeked: Dirent | null = null;
+    return {
+      read: async (limit) => {
+        assertEntryLimit(limit);
+        if (limit > maxEntries) throw new RangeError('Directory page exceeds cursor limit');
+        await this.recheckPath(absolutePath, before, checkAccess);
+        const children: string[] = [];
+        let scanned = 0;
+        let exhausted = false;
+        while (scanned < limit) {
+          checkAccess?.();
+          let entry = peeked;
+          peeked = null;
+          if (entry === null) entry = await directory.read();
+          if (entry === null) {
+            exhausted = true;
+            break;
+          }
+          scanned += 1;
+          if (!entry.isFile() && !entry.isDirectory()) continue;
+          const child = join(absolutePath, entry.name);
+          try {
+            const { info } = await this.checkPath(this.resolve(child), checkAccess);
+            if (info.isFile() || info.isDirectory()) children.push(child);
+          } catch (error) {
+            if (!(error instanceof PathDeniedError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
         }
-      }
-      await this.recheckPath(absolutePath, before);
-      return children;
-    } finally {
-      await directory.close();
-    }
+        if (!exhausted) {
+          // One raw entry past the allowance distinguishes a directory that ends
+          // exactly at the limit from one that has more: only the latter is truncated.
+          checkAccess?.();
+          const next = await directory.read();
+          if (next === null) exhausted = true;
+          else peeked = next;
+        }
+        await this.recheckPath(absolutePath, before, checkAccess);
+        return { children, truncated: !exhausted };
+      },
+      close: () => closing ??= directory.close(),
+    };
   }
 }

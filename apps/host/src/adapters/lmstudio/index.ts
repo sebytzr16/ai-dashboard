@@ -1,34 +1,42 @@
 import { createHash } from 'node:crypto';
-import { opendirSync } from 'node:fs';
-import type { Dir, Dirent, Stats } from 'node:fs';
-import { lstat, realpath } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { Stats } from 'node:fs';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
 import type {
   Adapter, AdapterBackfill, AdapterCapabilities, AdapterDetection, AdapterEvent, AdapterHealthPayload,
   ConnectionOptions, ConversationPage, EventPayloads, EventType, Id, RuntimeSession, Timestamp, UsagePayload,
 } from '@aidash/contracts';
 import {
-  BoundedContentBuffer, BoundedIdSet, addUsage, contentFingerprint, makeEvent,
+  BoundedContentBuffer, BoundedIdSet, addUsage, makeEvent,
   type EventContext, type EventDetails, type UsageTotals,
 } from '../shared/eventSupport.js';
 import { PathDeniedError, PathGuard } from '../shared/pathGuard.js';
 import type { PassiveAdapterOptions } from '../shared/passiveOptions.js';
 import { PollScheduler } from '../shared/pollScheduler.js';
 import {
-  LM_STUDIO_CONVERSATION_SUFFIX, latestActivityMs, parseConversation, responseText,
+  LM_STUDIO_CONVERSATION_SUFFIX, baselineStatsMasks, latestActivityMs, parseConversation, responseText, stepBit,
   type LmStudioConversation,
 } from './parse.js';
 import { lmStudioRoots } from './paths.js';
 
-const MAX_LISTED_ENTRIES = 5000;
+const MAX_DIRECTORY_ENTRIES = 1024;
+const MAX_DISCOVERY_ENTRIES = 16_384;
+const MAX_CACHED_DIRECTORIES = 512;
+/** Aggregate child entries kept across every cached directory. */
+const MAX_CACHED_CHILD_ENTRIES = 16_384;
+const DIRECTORY_CHILD_CACHE_MS = 60_000;
 const MAX_FILES = 500;
 const MAX_LISTED_SESSIONS = 128;
 const MAX_SESSIONS = 256;
+/** Pending directories the resumable discovery walk may keep between passes. */
+const MAX_DISCOVERY_STACK_ENTRIES = 4096;
 const MAX_BASELINES = 512;
+const MAX_TRACKED_TURNS = 65_536;
+const MAX_TRACKED_FILE_IDS = 16_384;
+const MAX_COUNTED_VERSIONS = 65_536;
+const MAX_COUNTED_VERSIONS_PER_FILE = 1024;
 const MAX_USAGE_TOTALS = 64;
 const MAX_CONTENT_AGENTS = 32;
-const MAX_MESSAGE_TEXT = 16_384;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 /** Shared read allowance for one poll; files beyond it are deferred to later polls. */
 const MAX_POLL_READ_BYTES = 16 * 1024 * 1024;
@@ -46,6 +54,9 @@ interface FileState {
   fileId: string;
   mtimeMs: number;
   size: number;
+  /** The document existed at connect but its boundary shape has not been read yet. */
+  baselinePending: boolean;
+  rebaseline: boolean;
 }
 
 interface SessionState {
@@ -63,18 +74,29 @@ interface DiscoveredFile {
   fileId: string;
 }
 
+interface DiscoveryDirectory {
+  root: string;
+  directory: string;
+  depth: number;
+  /** Listing allowance to start from when a previous pass could not finish this directory. */
+  cap?: number;
+}
+
+interface CachedDirectory {
+  children: Map<string, 'directory' | 'file'>;
+  expiresAt: number;
+}
+
 interface PollBudget {
   remainingBytes: number;
 }
 
 /** Raw shape of one message at the moment the WorkSession started. */
 interface BaselineMessage {
-  /** Number of versions the source entry carried. */
+  /** Number of versions the source entry carried at the boundary. */
   versionCount: number;
-  /** Version that was selected then. */
-  versionIndex: number;
-  /** Steps in that selected version. */
-  stepCount: number;
+  /** Steps with stats at the boundary, indexed by version position. */
+  statsMasks: readonly (bigint | undefined)[];
 }
 
 /** Metadata-only snapshot of a conversation as it existed before the boundary. */
@@ -120,13 +142,11 @@ function validEpochMs(value: number | null): number | null {
  * poll. One runtime session and agent map to one conversation file; the session
  * id is a hash of the file path relative to its root, never the chat name.
  *
- * WorkSession boundary: connect() records a metadata-only baseline for every
- * existing conversation (message count and, per message, version/step counts).
- * Only turns and steps beyond that baseline are emitted, so an old conversation
- * that receives a new message never republishes its history or its text. A
- * conversation first seen after connect counts as new only when its createdAt is
- * at or after the boundary; otherwise it is baselined the same way. Stable event
- * and usage identities keep a re-read from double counting.
+ * WorkSession boundary: conversations created at or after the boundary are
+ * fully in-session. Older conversations get a metadata-only baseline at connect
+ * (message count and, per message, versions and steps with stats) or on their first read
+ * when the bounded seed cannot reach them. Only turns and steps beyond that
+ * baseline are published.
  *
  * Chat name, system prompt and message text are never placed in an event
  * payload. With capture enabled they live only in a bounded per-agent RAM
@@ -144,17 +164,33 @@ export class LmStudioAdapter implements Adapter {
   private readonly chunkBytes: number;
   private readonly maxFileBytes: number;
   private readonly files = new Map<string, FileState>();
+  private readonly discoveryStack: DiscoveryDirectory[] = [];
+  private readonly directoryChildren = new Map<string, CachedDirectory>();
   private readonly sessions = new Map<Id, SessionState>();
   private readonly baselines = new Map<string, ConversationBaseline>();
   private readonly usageBySession = new Map<Id, SessionUsage>();
   private readonly contentByAgent = new Map<Id, BoundedContentBuffer>();
   private readonly seenEvents = new BoundedIdSet(20_000);
-  private readonly seenUsage = new BoundedIdSet(20_000);
-  private readonly seenContent = new BoundedIdSet(5000);
+  private readonly publishedTurns = new Set<string>();
+  /** Per conversation file: version key -> fixed-width mask of counted steps. */
+  private readonly countedSteps = new Map<string, Map<string, bigint>>();
+  private countedVersionCount = 0;
+  /** Admitted file identities survive retirement for the duration of the connection. */
+  private readonly trackedFileIds = new Set<string>();
+  /** Only published response ids are stored, bounded by MAX_TRACKED_TURNS. */
+  private readonly capturedResponses = new Set<string>();
+  /** Roots currently rejected by the guard; a denial is reported on each transition into this set. */
+  private readonly deniedRoots = new Set<string>();
   private connection: ConnectionOptions | null = null;
   private health: AdapterHealthPayload = { status: 'disconnected', lastEventAt: null };
   private boundaryMs = Number.NaN;
   private lastDiscoveryAt = 0;
+  private rootDenialPending = false;
+  private listingTruncated = false;
+  private listingTruncatedPending = false;
+  private trackingCapped = false;
+  private trackingCappedPending = false;
+  private cachedChildEntries = 0;
   /** Rotating start offset so a poll that exhausts the read budget resumes fairly. */
   private pollCursor = 0;
   private outOfBoundaryFiles = 0;
@@ -210,22 +246,35 @@ export class LmStudioAdapter implements Adapter {
     this.health = this.files.size > 0
       ? { status: 'healthy', lastEventAt: null }
       : { status: 'degraded', lastEventAt: null, reason: 'No readable LM Studio conversations found' };
+    this.preserveDegradedHealth();
   }
 
   async disconnect(): Promise<void> {
     this.connection = null;
     this.files.clear();
+    this.discoveryStack.length = 0;
+    this.directoryChildren.clear();
+    this.cachedChildEntries = 0;
     this.sessions.clear();
     this.baselines.clear();
     this.usageBySession.clear();
     this.purgeContent();
     this.seenEvents.clear();
-    this.seenUsage.clear();
-    this.seenContent.clear();
+    this.publishedTurns.clear();
+    this.countedSteps.clear();
+    this.countedVersionCount = 0;
+    this.trackedFileIds.clear();
+    this.capturedResponses.clear();
+    this.deniedRoots.clear();
     this.seededFiles = 0;
     this.seededBytes = 0;
     this.pollCursor = 0;
     this.boundaryMs = Number.NaN;
+    this.rootDenialPending = false;
+    this.listingTruncated = false;
+    this.listingTruncatedPending = false;
+    this.trackingCapped = false;
+    this.trackingCappedPending = false;
     this.health = { status: 'disconnected', lastEventAt: null };
   }
 
@@ -319,6 +368,7 @@ export class LmStudioAdapter implements Adapter {
         this.lastDiscoveryAt = now;
         await this.discover(false);
       }
+      this.flushDiscoveryHealth(events);
       const entries = [...this.files];
       // One shared allowance per poll: files that do not fit are retried on a later
       // poll, starting where this one stopped.
@@ -338,6 +388,11 @@ export class LmStudioAdapter implements Adapter {
     if (events.some((event) => event.type !== 'adapter.health')) {
       this.health = { status: 'healthy', lastEventAt: events.at(-1)?.sourceTimestamp ?? new Date().toISOString() };
     }
+    if (this.trackingCappedPending) {
+      this.trackingCappedPending = false;
+      this.emitHealthReason(events, 'tracking_capped', 'tracking_capped');
+    }
+    this.preserveDegradedHealth();
     return events;
   }
 
@@ -366,8 +421,7 @@ export class LmStudioAdapter implements Adapter {
       info = await this.guard.statFile(filePath);
     } catch (error) {
       if (isMissingFile(error)) {
-        this.files.delete(filePath);
-        this.baselines.delete(state.fileId);
+        this.forgetFile(filePath, state.fileId);
         return;
       }
       this.noteReadFailure(error, events);
@@ -398,52 +452,74 @@ export class LmStudioAdapter implements Adapter {
       budget.remainingBytes = Math.max(0, budget.remainingBytes - read.bytesRead);
     } catch (error) {
       if (isMissingFile(error)) {
-        this.files.delete(filePath);
-        this.baselines.delete(state.fileId);
+        this.forgetFile(filePath, state.fileId);
         return;
       }
       this.noteReadFailure(error, events);
       return;
     }
 
-    const conversation = parseDocument(text);
+    const document = parseDocument(text);
+    const conversation = parseConversation(document);
     if (!conversation) {
       this.invalidFiles++;
       return;
     }
+    if (state.rebaseline) {
+      state.rebaseline = false;
+      this.recordBaseline(state.fileId, conversation, document);
+      return;
+    }
+    if (state.baselinePending) {
+      state.baselinePending = false;
+      if (!this.withinBoundaryMs(conversation.createdAtMs)) {
+        if (!this.baselines.has(state.fileId)) this.recordBaseline(state.fileId, conversation, document);
+        return;
+      }
+    }
     try {
-      this.processConversation(state.fileId, conversation, events);
+      this.processConversation(state.fileId, conversation, document, events);
     } catch (error) {
       this.noteReadFailure(error, events);
     }
   }
 
   private async discover(seed: boolean): Promise<void> {
-    const discovered = await this.discoverFiles();
-    const present = new Set(discovered.map((file) => file.path));
-    for (const [filePath, state] of [...this.files]) {
-      if (present.has(filePath)) continue;
-      this.files.delete(filePath);
-      this.baselines.delete(state.fileId);
-    }
+    const { files: discovered, completed, truncated } = await this.discoverFiles();
+    // Discovery sees only one slice of the tree. Polling retires missing files.
     const pending: Array<{ path: string; state: FileState; mtimeMs: number }> = [];
     for (const file of discovered) {
       if (this.files.has(file.path)) continue;
-      let info: Stats;
-      try {
-        info = await this.guard.statFile(file.path);
-      } catch (error) {
-        if (!isMissingFile(error)) this.noteReadFailure(error);
+      const identity = fileIdentity(file.path);
+      const rebaseline = this.trackedFileIds.has(identity);
+      if (!rebaseline && this.trackedFileIds.size >= MAX_TRACKED_FILE_IDS) {
+        this.noteTrackingCapped();
         continue;
       }
       const state: FileState = {
         fileId: file.fileId,
-        // A file that appeared after connect has not been read yet: force one read.
-        mtimeMs: seed ? info.mtimeMs : -1,
-        size: seed ? info.size : -1,
+        mtimeMs: -1,
+        size: -1,
+        baselinePending: seed,
+        rebaseline,
       };
+      if (seed) {
+        try {
+          const info = await this.guard.statFile(file.path);
+          state.mtimeMs = info.mtimeMs;
+          state.size = info.size;
+        } catch (error) {
+          if (!isMissingFile(error)) this.noteReadFailure(error);
+          continue;
+        }
+        pending.push({ path: file.path, state, mtimeMs: state.mtimeMs });
+      }
       this.files.set(file.path, state);
-      if (seed) pending.push({ path: file.path, state, mtimeMs: info.mtimeMs });
+      this.trackedFileIds.add(identity);
+    }
+    if (completed) {
+      this.pruneTrackedFileIds();
+      if (!truncated) this.clearListingTruncated();
     }
     if (!seed) return;
     // Newest conversations first, so the bounded seed budget covers what is most
@@ -451,22 +527,24 @@ export class LmStudioAdapter implements Adapter {
     pending.sort((left, right) => right.mtimeMs - left.mtimeMs);
     for (const item of pending) {
       const handled = await this.seedFile(item.path, item.state);
-      // A file the seed budget did not reach is read (and baselined) by the first poll.
-      if (!handled) {
-        item.state.mtimeMs = -1;
-        item.state.size = -1;
+      if (handled) {
+        item.state.baselinePending = false;
+        continue;
       }
+      // The first poll reads deferred files and publishes any in-session turns.
+      item.state.mtimeMs = -1;
+      item.state.size = -1;
     }
   }
 
   /**
    * Records the metadata-only baseline of a pre-existing document: how many
-   * messages it had and, per message, how many versions/steps. A later re-read
+   * messages it had and, per version, which steps carried stats. A later re-read
    * of the same conversation therefore only reports turns added during this
    * WorkSession, and content of the baselined turns is never captured.
    *
-   * Bounded by file count and total bytes. Returns true when the document was
-   * consumed (including invalid ones), false when the seed budget deferred it.
+   * Bounded by file count and total bytes. Returns false when a file needs a
+   * poll, either to publish in-session turns or because the seed deferred it.
    */
   private async seedFile(filePath: string, state: FileState): Promise<boolean> {
     if (this.isHiddenSourcePath(filePath)) return true;
@@ -486,70 +564,179 @@ export class LmStudioAdapter implements Adapter {
       if (!isMissingFile(error)) this.noteReadFailure(error);
       return true;
     }
-    const conversation = parseDocument(text);
+    const document = parseDocument(text);
+    const conversation = parseConversation(document);
     if (!conversation) return true;
-    this.recordBaseline(state.fileId, conversation);
+    if (this.withinBoundaryMs(conversation.createdAtMs)) return false;
+    this.recordBaseline(state.fileId, conversation, document);
     return true;
   }
 
   /**
-   * Bounded discovery that walks one directory entry at a time instead of
-   * materializing whole listings. Dot-prefixed segments (LM Studio's
-   * `.internal`) are rejected, as are symlinked/junctioned directories.
+   * Resumes a depth-first walk across passes. The stack retains only pending
+   * siblings along the current branch and is capped at MAX_DISCOVERY_STACK_ENTRIES;
+   * directories dropped past the cap surface as listing_truncated. All
+   * enumeration stays inside the guard.
+   *
+   * One pass may examine at most MAX_DISCOVERY_ENTRIES raw directory entries. A
+   * directory whose listing fills its allowance is widened in place so tens of
+   * thousands of unrelated entries cannot hide the conversations behind them;
+   * a wider attempt that exceeds the remaining pass budget is deferred.
    */
-  private async discoverFiles(): Promise<DiscoveredFile[]> {
+  private async discoverFiles(): Promise<{ files: DiscoveredFile[]; completed: boolean; truncated: boolean }> {
     const files: DiscoveredFile[] = [];
-    let listed = 0;
-
-    const visit = async (root: string, directory: string, realDirectory: string, depth: number): Promise<void> => {
-      if (depth > MAX_DEPTH || listed >= MAX_LISTED_ENTRIES || files.length >= MAX_FILES) return;
-      let handle: Dir;
-      try {
-        handle = opendirSync(directory);
-      } catch {
-        return;
+    if (this.discoveryStack.length === 0) {
+      for (const root of [...this.roots].reverse()) {
+        this.discoveryStack.push({ root, directory: root, depth: 0 });
       }
-      try {
-        for (;;) {
-          if (listed >= MAX_LISTED_ENTRIES || files.length >= MAX_FILES) return;
-          let entry: Dirent | null;
-          try {
-            entry = handle.readSync();
-          } catch {
-            return;
-          }
-          if (entry === null) return;
-          listed++;
-          // Directories and files below a dot segment are never inspected.
-          if (entry.name.startsWith('.')) continue;
-          if (entry.isSymbolicLink()) continue;
-          const fullPath = join(directory, entry.name);
-          if (entry.isDirectory()) {
-            if (!this.guard.isAllowed(fullPath)) continue;
-            // Never descend into a linked directory (junctions included on Windows).
-            const childReal = await this.unalteredRealPath(realDirectory, entry.name, fullPath);
-            if (childReal === null) continue;
-            await visit(root, fullPath, childReal, depth + 1);
-          } else if (entry.isFile() && entry.name.toLowerCase().endsWith(LM_STUDIO_CONVERSATION_SUFFIX)) {
-            if (!this.guard.isAllowed(fullPath) || this.isHiddenSourcePath(fullPath)) continue;
-            files.push({ path: fullPath, fileId: fileIdFor(root, fullPath) });
-          }
-        }
-      } finally {
-        try {
-          handle.closeSync();
-        } catch {
-          // Already closed or unreadable: nothing left to release.
-        }
-      }
-    };
-
-    for (const root of this.roots) {
-      if (files.length >= MAX_FILES) break;
-      const realRoot = (await this.realPathOrNull(root)) ?? resolve(root);
-      await visit(root, root, realRoot, 0);
     }
-    return files;
+
+    let truncatedThisPass = false;
+    let remaining = MAX_DISCOVERY_ENTRIES;
+    while (remaining > 0) {
+      const item = this.discoveryStack.pop();
+      if (!item || this.connection?.signal.aborted) break;
+      if (item.cap !== undefined && item.cap > remaining) {
+        this.discoveryStack.push(item);
+        break;
+      }
+
+      let children: readonly string[] | null = null;
+      let cap = Math.min(item.cap ?? MAX_DIRECTORY_ENTRIES, remaining);
+      let truncated = false;
+      for (;;) {
+        try {
+          // The guard caps raw entries per listing, including entries it filters
+          // out. Charge the whole allowance per attempt because only allowed paths
+          // are returned.
+          ({ children, truncated } = await this.guard.listDirectoryPage(item.directory, cap));
+        } catch (error) {
+          this.forgetDirectory(item.directory);
+          if (item.directory === item.root && error instanceof PathDeniedError) this.noteRootDenied(item.root);
+          children = null;
+          break;
+        }
+        remaining -= cap;
+        if (item.directory === item.root) this.clearRootDenial(item.root);
+        if (!truncated) break;
+        // The listing filled its allowance: it may be truncated, so try wider
+        // within the same visit while the pass budget permits.
+        const wider = Math.min(cap * 2, MAX_DISCOVERY_ENTRIES, remaining);
+        if (wider <= cap) break;
+        cap = wider;
+      }
+      if (children === null) continue;
+      const widenNextPass = truncated && cap < MAX_DISCOVERY_ENTRIES;
+      if (truncated && !widenNextPass) {
+        truncatedThisPass = true;
+        this.noteListingTruncated();
+      }
+
+      const previousCached = this.directoryChildren.get(item.directory);
+      const now = Date.now();
+      // Refresh classifications occasionally so a path reused for another type is
+      // discovered even if its name stays in the guarded listing.
+      const previous = previousCached && previousCached.expiresAt > now ? previousCached : undefined;
+      const childKinds = new Map<string, 'directory' | 'file'>();
+      const subdirectories: DiscoveryDirectory[] = [];
+      for (const child of children) {
+        const name = basename(child);
+        if (name.startsWith('.')) continue;
+        let kind = previous?.children.get(child);
+        if (!kind) {
+          try {
+            const info = await this.guard.statPath(child);
+            kind = info.isDirectory() ? 'directory' : 'file';
+          } catch {
+            continue;
+          }
+        }
+        childKinds.set(child, kind);
+        if (kind === 'directory') {
+          if (!widenNextPass && item.depth < MAX_DEPTH) {
+            subdirectories.push({ root: item.root, directory: child, depth: item.depth + 1 });
+          }
+          continue;
+        }
+        if (this.files.size + files.length < MAX_FILES && !this.files.has(child)
+          && name.toLowerCase().endsWith(LM_STUDIO_CONVERSATION_SUFFIX) && !this.isHiddenSourcePath(child)) {
+          files.push({ path: child, fileId: fileIdFor(item.root, child) });
+        }
+      }
+      this.cacheDirectory(item.directory, childKinds, previous?.expiresAt ?? now + DIRECTORY_CHILD_CACHE_MS);
+      if (widenNextPass) {
+        this.discoveryStack.push({ ...item, cap: Math.min(cap * 2, MAX_DISCOVERY_ENTRIES) });
+        break;
+      }
+      if (this.pushDiscovery(subdirectories.reverse())) {
+        truncatedThisPass = true;
+        this.noteListingTruncated();
+      }
+    }
+    // A pass that reaches the end of the tree without truncation lifts the flag, so
+    // a one-off wide directory cannot leave health degraded forever.
+    const completed = this.discoveryStack.length === 0 && !this.connection?.signal.aborted;
+    return { files, completed, truncated: truncatedThisPass };
+  }
+
+  /**
+   * Adds pending directories, dropping whatever would exceed the resume-stack cap:
+   * a pathologically wide tree must not grow memory without bound, and the dropped
+   * directories are surfaced as listing_truncated instead of vanishing silently.
+   */
+  private pushDiscovery(entries: readonly DiscoveryDirectory[]): boolean {
+    let dropped = false;
+    for (const entry of entries) {
+      if (this.discoveryStack.length >= MAX_DISCOVERY_STACK_ENTRIES) {
+        dropped = true;
+        continue;
+      }
+      this.discoveryStack.push(entry);
+    }
+    return dropped;
+  }
+
+  /**
+   * Drops identities of files that are no longer tracked, so the identity cap counts
+   * live files and a tree that shrank below the cap lifts tracking_capped.
+   */
+  private pruneTrackedFileIds(): void {
+    // Retired identities are kept while there is room: they stop a reappearing file
+    // from replaying its counters. Pruning only matters once the cap is reached.
+    if (this.trackedFileIds.size < MAX_TRACKED_FILE_IDS && !this.trackingCapped) return;
+    const live = new Set<string>();
+    for (const filePath of this.files.keys()) live.add(fileIdentity(filePath));
+    for (const identity of this.trackedFileIds) {
+      if (!live.has(identity)) this.trackedFileIds.delete(identity);
+    }
+    if (this.trackingCapped && this.trackedFileIds.size < MAX_TRACKED_FILE_IDS
+      && this.publishedTurns.size < MAX_TRACKED_TURNS && this.countedVersionCount < MAX_COUNTED_VERSIONS) {
+      this.trackingCapped = false;
+      this.trackingCappedPending = false;
+    }
+  }
+
+  /** Removes a directory's cached child classifications from the aggregate count. */
+  private forgetDirectory(directory: string): void {
+    const cached = this.directoryChildren.get(directory);
+    if (!cached) return;
+    this.directoryChildren.delete(directory);
+    this.cachedChildEntries = Math.max(0, this.cachedChildEntries - cached.children.size);
+  }
+
+  /** Stores one directory's classifications, evicting the oldest directories past either cap. */
+  private cacheDirectory(directory: string, children: Map<string, 'directory' | 'file'>, expiresAt: number): void {
+    this.forgetDirectory(directory);
+    this.directoryChildren.set(directory, { children, expiresAt });
+    this.cachedChildEntries += children.size;
+    while (
+      this.directoryChildren.size > MAX_CACHED_DIRECTORIES
+      || this.cachedChildEntries > MAX_CACHED_CHILD_ENTRIES
+    ) {
+      const oldest = this.directoryChildren.keys().next().value;
+      if (oldest === undefined) break;
+      this.forgetDirectory(oldest);
+    }
   }
 
   /** True when any path segment below a known root starts with a dot. */
@@ -561,34 +748,6 @@ export class LmStudioAdapter implements Adapter {
     }
     // Not under any root: treat as unreadable rather than trusting the caller.
     return true;
-  }
-
-  private async realPathOrNull(filePath: string): Promise<string | null> {
-    try {
-      return await realpath(filePath);
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Returns the real path of a child directory, or null when the entry is
-   * linked/junctioned and must not be descended into.
-   */
-  private async unalteredRealPath(parentReal: string, name: string, fullPath: string): Promise<string | null> {
-    let info: Stats;
-    try {
-      info = await lstat(fullPath);
-    } catch {
-      return null;
-    }
-    if (info.isSymbolicLink()) return null;
-    if (process.platform !== 'win32') return resolve(fullPath);
-    const real = await this.realPathOrNull(fullPath);
-    if (real === null) return null;
-    // A junction's real path points somewhere else; a short-name prefix is
-    // expected to differ, so compare against the parent's real path instead.
-    return real.toLowerCase() === join(parentReal, name).toLowerCase() ? real : null;
   }
 
   /** Reads at most `maxBytes` from the start of the file, never past the allowance. */
@@ -614,14 +773,14 @@ export class LmStudioAdapter implements Adapter {
   }
 
   private processConversation(
-    fileId: string, conversation: LmStudioConversation, events: AdapterEvent[],
+    fileId: string, conversation: LmStudioConversation, document: unknown, events: AdapterEvent[],
   ): void {
     const connection = this.connection;
     if (!connection) return;
     const activityMs = latestActivityMs(conversation);
     if (activityMs === null || !this.withinBoundaryMs(activityMs)) {
       this.outOfBoundaryFiles++;
-      if (!this.baselines.has(fileId)) this.recordBaseline(fileId, conversation);
+      if (!this.baselines.has(fileId)) this.recordBaseline(fileId, conversation, document);
       return;
     }
 
@@ -630,34 +789,33 @@ export class LmStudioAdapter implements Adapter {
       // First sighting after connect: only a conversation created at or after the
       // boundary is new. An older one is baselined so its historical turns are never
       // republished with the latest activity timestamp.
-      this.recordBaseline(fileId, conversation);
+      this.recordBaseline(fileId, conversation, document);
       return;
     }
 
     const plan = conversation.messages.map((message) => {
       const seen = baseline?.messages.get(message.index);
+      // A version is new only when its position is at or beyond the boundary version
+      // count. Appending a version while an older one stays selected is therefore not
+      // new, and selecting a version that existed at the boundary reveals no history.
       const isNew = baseline === null
         || message.index >= baseline.messageCount
-        || (seen !== undefined && message.versionCount > seen.versionCount);
-      // Steps present at baseline stay baselined. Selecting a version that already
-      // existed then reveals nothing new, so its steps are ignored too.
-      const stepFloor = isNew
-        ? 0
-        : seen === undefined || message.versionIndex !== seen.versionIndex
-          ? Number.POSITIVE_INFINITY
-          : seen.stepCount;
-      return { message, isNew, stepFloor };
+        || (seen !== undefined && message.versionIndex >= seen.versionCount);
+      // An unknown baseline version has no reliable step history.
+      const baselineStats = isNew ? 0n : seen && (seen.statsMasks[message.versionIndex] ?? 0n);
+      return { message, isNew, baselineStats };
     });
 
-    const hasNewTurn = plan.some(({ message, isNew, stepFloor }) => {
+    const hasNewTurn = plan.some(({ message, isNew, baselineStats }) => {
       if (message.role === 'user') return isNew;
       if (message.role !== 'assistant') return false;
-      return isNew || message.steps.some((step, index) => index >= stepFloor && step.stats !== null);
+      return isNew || (baselineStats !== undefined && message.steps.some(
+        (step, index) => step.stats !== null && (baselineStats & stepBit(index)) === 0n,
+      ));
     });
-    if (!hasNewTurn) {
-      this.recordBaseline(fileId, conversation);
-      return;
-    }
+    // The boundary baseline stays as recorded at connect: advancing it here would
+    // consume an in-session step before its counters arrive.
+    if (!hasNewTurn) return;
 
     const timestamp = new Date(activityMs).toISOString();
     const runtimeSessionId = this.runtimeIdFor(connection, fileId);
@@ -666,44 +824,57 @@ export class LmStudioAdapter implements Adapter {
     const model = conversation.modelIdentifier ?? state.model;
     const usage = this.usageFor(runtimeSessionId);
 
-    for (const { message, isNew, stepFloor } of plan) {
+    for (const { message, isNew, baselineStats } of plan) {
       const messageId = `${fileId}:${message.index}`;
       if (message.role === 'user') {
-        if (!isNew) continue;
+        const eventId = `prompt:${runtimeSessionId}:${messageId}`;
+        if (!isNew || !this.rememberTurn(eventId)) continue;
         const created = this.emit(events, 'prompt.created', { messageId, redacted: true }, {
-          eventId: `prompt:${runtimeSessionId}:${messageId}`,
+          eventId,
           sourceTimestamp: timestamp,
           runtimeSessionId,
           agentId: runtimeSessionId,
         }, context);
-        if (created) this.captureContent(runtimeSessionId, 'prompt', messageId, timestamp, message.content);
+        if (created) this.captureContent(runtimeSessionId, 'prompt', messageId, timestamp, message.content, true);
         continue;
       }
       if (message.role !== 'assistant') continue;
 
-      if (isNew) {
+      const eventId = `response:${runtimeSessionId}:${messageId}:completed`;
+      if (isNew && this.rememberTurn(eventId)) {
         this.emit(events, 'response.completed', {
           messageId,
           ...(model ? { model } : {}),
           redacted: true,
         }, {
-          eventId: `response:${runtimeSessionId}:${messageId}:completed`,
+          eventId,
           sourceTimestamp: timestamp,
           runtimeSessionId,
           agentId: runtimeSessionId,
         }, context);
       }
+      if (connection.captureContent && isNew && this.publishedTurns.has(eventId)
+        && message.steps.some((step) => step.stats !== null)) {
+        const text = responseText(message);
+        if (text) {
+          this.captureContent(runtimeSessionId, 'response', messageId, timestamp, text, !this.capturedResponses.has(eventId));
+          this.capturedResponses.add(eventId);
+        }
+      }
 
+      if (baselineStats === undefined) continue;
+      const versionKey = `${message.index}:${message.versionIndex}`;
       for (const [stepIndex, step] of message.steps.entries()) {
-        if (stepIndex < stepFloor) continue;
+        const bit = stepBit(stepIndex);
+        if ((baselineStats & bit) !== 0n) continue;
         const stats = step.stats;
         if (!stats) continue;
         const inputTokens = stats.promptTokensCount;
         const outputTokens = stats.predictedTokensCount;
         // No counter at all is an observation of nothing, not a zero.
         if (inputTokens === null && outputTokens === null) continue;
-        const usageKey = `${fileId}:${message.index}:${message.versionIndex}:${stepIndex}`;
-        if (!this.seenUsage.add(usageKey)) continue;
+        if (!this.rememberCountedStep(fileId, versionKey, bit)) continue;
+        const usageKey = `${fileId}:${versionKey}:${stepIndex}`;
 
         addUsage(usage.totals, {
           inputTokens, outputTokens, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
@@ -729,11 +900,6 @@ export class LmStudioAdapter implements Adapter {
           agentId: runtimeSessionId,
         }, context);
       }
-
-      // Content is captured for turns reported during this WorkSession only.
-      if (isNew && message.steps.some((step) => step.stats !== null)) {
-        this.captureContent(runtimeSessionId, 'response', messageId, timestamp, responseText(message));
-      }
     }
 
     if (conversation.tokenCount !== null) {
@@ -748,18 +914,57 @@ export class LmStudioAdapter implements Adapter {
         quality: 'derived',
       }, context);
     }
+  }
 
-    this.recordBaseline(fileId, conversation);
+  private rememberTurn(eventId: string): boolean {
+    // Retain published IDs for the connection so rewrites cannot replay turns.
+    if (this.publishedTurns.has(eventId)) return false;
+    if (this.publishedTurns.size >= MAX_TRACKED_TURNS) {
+      // Keep the cap but surface it instead of dropping every later turn silently.
+      this.noteTrackingCapped();
+      return false;
+    }
+    this.publishedTurns.add(eventId);
+    return true;
+  }
+
+  private rememberCountedStep(fileId: string, versionKey: string, bit: bigint): boolean {
+    let versions = this.countedSteps.get(fileId);
+    const mask = versions?.get(versionKey);
+    if (mask !== undefined && (mask & bit) !== 0n) return false;
+    if (mask === undefined && (this.countedVersionCount >= MAX_COUNTED_VERSIONS
+      || (versions?.size ?? 0) >= MAX_COUNTED_VERSIONS_PER_FILE)) {
+      this.noteTrackingCapped();
+      return false;
+    }
+    if (!versions) {
+      versions = new Map<string, bigint>();
+      this.countedSteps.set(fileId, versions);
+    }
+    if (mask === undefined) this.countedVersionCount++;
+    versions.set(versionKey, (mask ?? 0n) | bit);
+    return true;
+  }
+
+  /**
+   * Drops a document that left tracking. Its counted steps go with it, and the next
+   * sighting is re-baselined like a conversation that existed at connect, so a
+   * reappearing file never replays counters.
+   */
+  private forgetFile(filePath: string, fileId: string): void {
+    this.files.delete(filePath);
+    this.baselines.delete(fileId);
+    this.countedVersionCount -= this.countedSteps.get(fileId)?.size ?? 0;
+    this.countedSteps.delete(fileId);
   }
 
   /** Stores the metadata-only shape a conversation had before this WorkSession saw it. */
-  private recordBaseline(fileId: string, conversation: LmStudioConversation): void {
+  private recordBaseline(fileId: string, conversation: LmStudioConversation, document: unknown): void {
     const messages = new Map<number, BaselineMessage>();
     for (const message of conversation.messages) {
       messages.set(message.index, {
         versionCount: message.versionCount,
-        versionIndex: message.versionIndex,
-        stepCount: message.steps.length,
+        statsMasks: baselineStatsMasks(document, message.index),
       });
     }
     if (!this.baselines.has(fileId) && this.baselines.size >= MAX_BASELINES) {
@@ -858,17 +1063,17 @@ export class LmStudioAdapter implements Adapter {
 
   private captureContent(
     agentId: Id, kind: 'prompt' | 'response', messageId: string, timestamp: Timestamp, text: string | null,
+    appendMissing: boolean,
   ): void {
     if (!this.connection?.captureContent || !text) return;
-    const key = contentFingerprint(agentId, kind, messageId, text);
-    if (!this.seenContent.add(key)) return;
-    this.contentFor(agentId).append({
+    const buffer = appendMissing ? this.contentFor(agentId) : this.contentByAgent.get(agentId);
+    buffer?.appendOrReplace({
       id: `${this.id}:${agentId}:${kind}:${messageId}`,
       kind,
       observedAt: timestamp,
-      text: text.slice(0, MAX_MESSAGE_TEXT),
+      text,
       state: 'complete',
-    });
+    }, appendMissing);
   }
 
   private contentFor(agentId: Id): BoundedContentBuffer {
@@ -919,6 +1124,91 @@ export class LmStudioAdapter implements Adapter {
     return parsed !== null && parsed >= this.boundaryMs;
   }
 
+  /** Records one root becoming unreadable; the denial is reported once per transition. */
+  private noteRootDenied(root: string): void {
+    if (this.deniedRoots.has(root)) return;
+    this.deniedRoots.add(root);
+    this.readFailures++;
+    this.rootDenialPending = true;
+    this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: 'root_denied' };
+  }
+
+  /** A root listing succeeded: the next denial is a new transition. */
+  private clearRootDenial(root: string): void {
+    if (!this.deniedRoots.delete(root)) return;
+    if (this.deniedRoots.size > 0) return;
+    this.rootDenialPending = false;
+    if (this.health.reason === 'root_denied') {
+      const { lastEventAt } = this.health;
+      this.health = this.files.size > 0
+        ? { status: 'healthy', lastEventAt }
+        : { status: 'degraded', lastEventAt, reason: 'No readable LM Studio conversations found' };
+    }
+  }
+
+  private preserveDegradedHealth(): void {
+    const reason = this.trackingCapped ? 'tracking_capped'
+      : this.deniedRoots.size > 0 ? 'root_denied'
+      : this.listingTruncated ? 'listing_truncated' : null;
+    if (reason) this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason };
+  }
+
+  /** A conversations directory filled the 16,384-entry ceiling; reported once. */
+  private noteListingTruncated(): void {
+    if (this.listingTruncated) return;
+    this.listingTruncated = true;
+    this.listingTruncatedPending = true;
+    this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: 'listing_truncated' };
+  }
+
+  /** A later pass listed the whole tree without truncation: the reason no longer applies. */
+  private clearListingTruncated(): void {
+    if (!this.listingTruncated && !this.listingTruncatedPending) return;
+    this.listingTruncated = false;
+    this.listingTruncatedPending = false;
+    if (this.health.reason === 'listing_truncated') {
+      const { lastEventAt } = this.health;
+      this.health = this.files.size > 0
+        ? { status: 'healthy', lastEventAt }
+        : { status: 'degraded', lastEventAt, reason: 'No readable LM Studio conversations found' };
+    }
+  }
+
+  /** The published-turn set reached its cap; reported once instead of silently stopping. */
+  private noteTrackingCapped(): void {
+    if (this.trackingCapped) return;
+    this.trackingCapped = true;
+    this.trackingCappedPending = true;
+  }
+
+  private flushDiscoveryHealth(events: AdapterEvent[]): void {
+    if (!this.connection) return;
+    if (this.rootDenialPending) {
+      this.rootDenialPending = false;
+      // Distinct identity per transition so a recovered-then-denied root reports again.
+      this.emitHealthReason(events, 'root_denied', `root_denied:${this.readFailures}`);
+    }
+    if (this.listingTruncatedPending) {
+      this.listingTruncatedPending = false;
+      this.emitHealthReason(events, 'listing_truncated', 'listing_truncated');
+    }
+  }
+
+  /** Fixed health reason for a bounded source; the path itself is never exposed. */
+  private emitHealthReason(events: AdapterEvent[], reason: string, key: string): void {
+    const connection = this.connection;
+    this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason };
+    if (!connection) return;
+    this.emit(events, 'adapter.health', {
+      status: 'degraded',
+      lastEventAt: this.health.lastEventAt,
+      reason,
+    }, {
+      eventId: `health:${this.id}:${connection.connectionId}:${key}`,
+      severity: 'warning',
+    }, this.eventContext(null));
+  }
+
   private noteReadFailure(error: unknown, events?: AdapterEvent[]): void {
     this.readFailures++;
     const reason = error instanceof PathDeniedError
@@ -943,20 +1233,23 @@ function digest16(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 16);
 }
 
+/** Identity used to remember an admitted file; path casing is normalised on Windows. */
+function fileIdentity(filePath: string): string {
+  return digest16(process.platform === 'win32' ? filePath.toLowerCase() : filePath);
+}
+
 /** Stable conversation identity: a digest of the path relative to its root, never the chat name. */
 function fileIdFor(root: string, filePath: string): string {
   const relativePath = relative(root, filePath).replace(/\\/g, '/');
   return digest16(process.platform === 'win32' ? relativePath.toLowerCase() : relativePath);
 }
 
-function parseDocument(text: string): LmStudioConversation | null {
-  let value: unknown;
+function parseDocument(text: string): unknown {
   try {
-    value = JSON.parse(text);
+    return JSON.parse(text) as unknown;
   } catch {
     return null;
   }
-  return parseConversation(value);
 }
 
 export function createLmStudioAdapter(options: LmStudioAdapterOptions = {}): LmStudioAdapter {

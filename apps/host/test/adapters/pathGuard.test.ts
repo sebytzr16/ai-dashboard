@@ -103,6 +103,43 @@ describe('PathGuard', () => {
     await expect(guard.listDirectory(root, Infinity)).rejects.toBeInstanceOf(RangeError);
   });
 
+  it('charges denied children to the raw page and resumes beyond them', async () => {
+    const root = await makeHome('guard-page');
+    const allowed = join(root, 'session.jsonl');
+    await writeFile(allowed, '{}\n');
+    await writeFile(join(root, 'chat-token.conversation.json'), '{}\n');
+
+    const guard = new PathGuard({ roots: [root] });
+    const cursor = await guard.openDirectoryCursor(root, 1);
+    try {
+      const first = await cursor.read(1);
+      const second = await cursor.read(1);
+      expect(first.truncated).toBe(true);
+      // The second page ends exactly at the directory end, so it is not truncated.
+      expect(second.truncated).toBe(false);
+      expect([first.children.length, second.children.length].sort()).toEqual([0, 1]);
+      expect([...first.children, ...second.children]).toEqual([allowed]);
+      await expect(cursor.read(1)).resolves.toEqual({ children: [], truncated: false });
+    } finally {
+      await cursor.close();
+    }
+  });
+
+  it('does not report truncation when the directory ends exactly at the limit', async () => {
+    const root = await makeHome('guard-exact');
+    await writeFile(join(root, 'a.jsonl'), '{}\n');
+    await writeFile(join(root, 'b.jsonl'), '{}\n');
+
+    const guard = new PathGuard({ roots: [root] });
+    const exact = await guard.listDirectoryPage(root, 2);
+    expect(exact.children).toHaveLength(2);
+    expect(exact.truncated).toBe(false);
+
+    const bounded = await guard.listDirectoryPage(root, 1);
+    expect(bounded.children).toHaveLength(1);
+    expect(bounded.truncated).toBe(true);
+  });
+
   it('closes the handle if it refers to a different file than the validated path', async () => {
     const fixture = await makeHome('guard-fd');
     const root = join(fixture, 'root');

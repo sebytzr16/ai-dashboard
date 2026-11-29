@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { opendirSync } from 'node:fs';
-import type { Dir } from 'node:fs';
+import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CAPABILITY_KEYS } from '@aidash/contracts';
@@ -13,14 +12,13 @@ import {
   type EventContext, type EventDetails, type UsageTotals,
 } from '../shared/eventSupport.js';
 import { IncrementalJsonlTailer, DEFAULT_READ_CHUNK_BYTES, type JsonlPollResult } from '../shared/incrementalJsonl.js';
-import { PathDeniedError, PathGuard } from '../shared/pathGuard.js';
+import { PathDeniedError, PathGuard, type DirectoryCursor, type DirectoryPage } from '../shared/pathGuard.js';
 import { createRootGuard, type PassiveAdapterOptions } from '../shared/passiveOptions.js';
 import { PollScheduler } from '../shared/pollScheduler.js';
 import {
   SUPPORTED_COPILOT_VERSIONS, parseCopilotLine, sessionIdFromPath,
   type CopilotLine, type CopilotModelUsage,
 } from './parse.js';
-import { isLinkedDirectory } from './links.js';
 import { copilotRoots } from './paths.js';
 
 export { copilotRoots } from './paths.js';
@@ -29,6 +27,10 @@ export type { CopilotPathOptions } from './paths.js';
 const SESSION_EVENTS_FILE = 'events.jsonl';
 const MAX_SESSION_DIRS = 200;
 const MAX_FILES = 500;
+/** Raw directory entries scanned per page; links and escapes are dropped by the guard. */
+const MAX_LISTED_ENTRIES = MAX_FILES;
+/** Root pages one discovery pass may read; the cursor carries the rest to later passes. */
+const MAX_PAGES_PER_PASS = 4;
 const MAX_LISTED_SESSIONS = 128;
 const MAX_TOOL_STATE = 2048;
 const MAX_CONTENT_AGENTS = 32;
@@ -51,8 +53,10 @@ interface SessionState {
   model: string | null;
   announcedModel: string | null;
   startedAt: Timestamp | null;
-  /** A session.start/resume/sessionStartTime was actually observed. */
+  /** A session.start/sessionStartTime was actually observed. */
   startObserved: boolean;
+  /** A resume was observed; lifetime shutdown totals are never used for it. */
+  resumed: boolean;
   lastObservedAt: Timestamp | null;
   endedAt: Timestamp | null;
   /** The session was already known before its evicted metadata was recreated. */
@@ -118,8 +122,10 @@ function sessionErrorCode(statusCode: number | null): string {
  *
  * Usage mode is per session and survives metadata eviction: assistant.usage
  * deltas when they exist, otherwise session.shutdown.modelMetrics as cumulative
- * values, but only for a full-file read of a session that began after the
- * boundary. The two modes are never mixed.
+ * values, but only for a full-file read of a session whose original start
+ * (session.start time or sessionStartTime) is at/after the boundary. A resume
+ * time is never treated as a start, and a resumed session never uses the
+ * fallback. The two modes are never mixed.
  *
  * Prompt/response/system text is never placed in an event payload. With
  * capture enabled it lives only in a bounded per-agent RAM buffer served through
@@ -159,6 +165,11 @@ export class CopilotAdapter implements Adapter {
   private invalidLines = 0;
   private readFailures = 0;
   private pollContinuation: string | null = null;
+  /** Open paged listing of the session-state root; kept while more entries remain. */
+  private rootCursor: DirectoryCursor | null = null;
+  /** Children of the last root page this pass did not reach yet. */
+  private pageChildren: readonly string[] = [];
+  private pageIndex = 0;
 
   constructor(options: PassiveAdapterOptions = {}) {
     const roots = options.homeDir
@@ -192,11 +203,15 @@ export class CopilotAdapter implements Adapter {
     this.boundaryMs = Date.parse(options.boundary.startedAt);
     this.pollContinuation = null;
     this.health = { status: 'connecting', lastEventAt: null };
-    await this.discover(true);
+    const rootDenied = await this.discover(true);
     this.lastDiscoveryAt = Date.now();
-    this.health = this.tailers.size > 0
-      ? { status: 'healthy', lastEventAt: null }
-      : { status: 'degraded', lastEventAt: null, reason: 'No readable Copilot session events found' };
+    if (this.tailers.size > 0) {
+      this.health = { status: 'healthy', lastEventAt: null };
+    } else if (rootDenied) {
+      this.health = { status: 'degraded', lastEventAt: null, reason: 'root_denied' };
+    } else {
+      this.health = { status: 'degraded', lastEventAt: null, reason: 'No readable Copilot session events found' };
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -212,6 +227,7 @@ export class CopilotAdapter implements Adapter {
     this.startedBeforeBoundary.clear();
     this.fileFromZero.clear();
     this.pollContinuation = null;
+    await this.resetRootScan();
     this.purgeContent();
     this.seenEvents.clear();
     this.seenUsage.clear();
@@ -342,13 +358,14 @@ export class CopilotAdapter implements Adapter {
     const events: AdapterEvent[] = [];
 
     try {
-      if (this.tailers.size === 0) {
-        this.pushHealth(events, 'degraded', 'No readable Copilot session events found');
-      }
       const now = Date.now();
+      let rootDenied = false;
       if (now - this.lastDiscoveryAt >= this.discoveryIntervalMs) {
         this.lastDiscoveryAt = now;
-        await this.discover(false, events);
+        rootDenied = await this.discover(false, events);
+      }
+      if (!rootDenied && this.tailers.size === 0) {
+        this.pushHealth(events, 'degraded', 'No readable Copilot session events found');
       }
       const entries = [...this.tailers];
       let start = 0;
@@ -407,8 +424,8 @@ export class CopilotAdapter implements Adapter {
     return events;
   }
 
-  private async discover(seedAtEnd: boolean, events?: AdapterEvent[]): Promise<void> {
-    const files = this.discoverFiles();
+  private async discover(seedAtEnd: boolean, events?: AdapterEvent[]): Promise<boolean> {
+    const { files, rootDenied } = await this.discoverFiles(events);
     for (const filePath of files) {
       if (this.tailers.has(filePath)) continue;
       if (this.tailers.size >= this.maxTailers) break;
@@ -424,37 +441,115 @@ export class CopilotAdapter implements Adapter {
         this.noteReadFailure(error, events);
       }
     }
+    return rootDenied;
   }
 
-  /** Iterates the session-state directory without materializing the whole listing. */
-  private discoverFiles(): string[] {
+  /**
+   * Lists session events files through the PathGuard only: the root is validated
+   * (links/junctions/escapes are denied) and enumerated page by page with a bounded
+   * raw-entry cap. A page that fills the cap keeps its cursor and unread children for
+   * the next pass, so session directories past the first page are reached instead of
+   * being hidden. A denied root is skipped and reported with a fixed, path-free reason.
+   */
+  private async discoverFiles(events?: AdapterEvent[]): Promise<{ files: string[]; rootDenied: boolean }> {
+    const connection = this.connection;
     const files: string[] = [];
-    let sessionDirs = 0;
-    let opened: Dir | null = null;
+    const stale = (): boolean => this.connection !== connection || connection?.signal.aborted === true;
+    let rootInfo: Stats | null = null;
     try {
-      opened = opendirSync(this.rootDir);
-    } catch {
-      return [];
-    }
-    if (opened === null) return [];
-    const dir = opened;
-    try {
-      for (;;) {
-        const entry = dir.readSync();
-        if (entry === null) break;
-        if (sessionDirs >= MAX_SESSION_DIRS || files.length >= MAX_FILES) break;
-        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-        const sessionDir = join(this.rootDir, entry.name);
-        if (isLinkedDirectory(sessionDir)) continue;
-        sessionDirs++;
-        const filePath = join(sessionDir, SESSION_EVENTS_FILE);
-        if (!this.guard.isAllowed(filePath)) continue;
-        files.push(filePath);
+      rootInfo = await this.guard.statPath(this.rootDir);
+    } catch (error) {
+      await this.resetRootScan();
+      if (error instanceof PathDeniedError) {
+        this.reportRootDenied(events);
+        return { files, rootDenied: true };
       }
-    } finally {
-      dir.closeSync();
+      if (isMissingFile(error)) return { files, rootDenied: false };
+      this.noteReadFailure(error, events);
+      return { files, rootDenied: false };
     }
-    return files;
+    if (rootInfo === null || !rootInfo.isDirectory()) {
+      await this.resetRootScan();
+      return { files, rootDenied: false };
+    }
+
+    let sessionDirs = 0;
+    let pages = 0;
+    while (sessionDirs < MAX_SESSION_DIRS && files.length < MAX_FILES) {
+      const child: string | undefined = this.pageChildren[this.pageIndex];
+      if (child === undefined) {
+        // Unread children of the last page come first; only then read another page.
+        if (pages >= MAX_PAGES_PER_PASS) break;
+        pages++;
+        let page: DirectoryPage;
+        try {
+          page = await this.readRootPage();
+        } catch (error) {
+          await this.resetRootScan();
+          if (error instanceof PathDeniedError) {
+            this.reportRootDenied(events);
+            return { files, rootDenied: true };
+          }
+          if (!isMissingFile(error)) this.noteReadFailure(error, events);
+          return { files, rootDenied: false };
+        }
+        this.pageChildren = page.children;
+        this.pageIndex = 0;
+        if (stale()) break;
+        if (this.pageChildren.length === 0) {
+          // Nothing usable on this page: stop at the end of the listing, else read on.
+          if (!page.truncated) break;
+          continue;
+        }
+        continue;
+      }
+      this.pageIndex++;
+      let childInfo: Stats | null = null;
+      try {
+        childInfo = await this.guard.statPath(child);
+      } catch (error) {
+        // A link, an escape or an entry that vanished is skipped by policy.
+        if (error instanceof PathDeniedError || isMissingFile(error)) continue;
+        this.noteReadFailure(error, events);
+        continue;
+      }
+      if (childInfo === null || !childInfo.isDirectory()) continue;
+      sessionDirs++;
+      const filePath = join(child, SESSION_EVENTS_FILE);
+      if (!this.guard.isAllowed(filePath)) continue;
+      files.push(filePath);
+    }
+    return { files, rootDenied: false };
+  }
+
+  /** Reads one bounded page of the root, keeping the cursor while more entries remain. */
+  private async readRootPage(): Promise<DirectoryPage> {
+    if (this.rootCursor === null) {
+      this.rootCursor = await this.guard.openDirectoryCursor(this.rootDir, MAX_LISTED_ENTRIES);
+    }
+    const page = await this.rootCursor.read(MAX_LISTED_ENTRIES);
+    // Reached the end of the directory: close now so a later pass starts a fresh scan.
+    if (!page.truncated) await this.resetRootScan();
+    return page;
+  }
+
+  private async resetRootScan(): Promise<void> {
+    const cursor = this.rootCursor;
+    this.rootCursor = null;
+    this.pageChildren = [];
+    this.pageIndex = 0;
+    await cursor?.close().catch(() => undefined);
+  }
+
+  private reportRootDenied(events?: AdapterEvent[]): void {
+    this.health = { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: 'root_denied' };
+    if (!events) return;
+    // A dedicated identity keeps this fixed reason from being masked by the
+    // generic "no events" health event of the same poll.
+    this.push(events, 'adapter.health', { status: 'degraded', lastEventAt: this.health.lastEventAt, reason: 'root_denied' }, {
+      eventId: `health:${this.id}:${this.connection?.connectionId ?? 'unknown'}:root_denied`,
+      severity: 'warning',
+    }, this.eventContext(null));
   }
 
   private handleLine(filePath: string, line: CopilotLine, events: AdapterEvent[]): void {
@@ -464,8 +559,11 @@ export class CopilotAdapter implements Adapter {
     const timestamp = line.timestamp;
     const sessionId = line.sessionId ?? sessionIdFromPath(filePath);
     if (!timestamp || !this.withinBoundary(timestamp)) {
-      if (line.startedAt !== null) {
-        const startedMs = Date.parse(line.startedAt);
+      // An original start before the boundary, and (equally) a resume before it,
+      // both prove the session holds usage from before the boundary.
+      for (const candidate of [line.startedAt, line.resumedAt]) {
+        if (candidate === null) continue;
+        const startedMs = Date.parse(candidate);
         if (Number.isFinite(startedMs) && startedMs < this.boundaryMs) {
           this.startedBeforeBoundary.add(opaqueId(sessionId));
         }
@@ -568,6 +666,7 @@ export class CopilotAdapter implements Adapter {
         announcedModel: null,
         startedAt: line.startedAt ?? timestamp,
         startObserved: line.startedAt !== null,
+        resumed: line.resumedAt !== null,
         lastObservedAt: timestamp,
         endedAt: null,
         reappeared,
@@ -597,6 +696,7 @@ export class CopilotAdapter implements Adapter {
         state.startedAt = line.startedAt;
       }
     }
+    if (line.resumedAt !== null) state.resumed = true;
     if (model && model !== state.model) state.model = model;
     if (line.cwd && !state.projectId) {
       const projectId = projectIdFor(this.id, line.cwd);
@@ -780,6 +880,9 @@ export class CopilotAdapter implements Adapter {
     // emitted deltas earlier; never fall back to its lifetime totals.
     if (state.reappeared) return;
     if (this.startedBeforeBoundary.has(state.sessionHash)) return;
+    // A resumed session's lifetime totals can predate the resume time, so they
+    // are never admitted through the fallback.
+    if (state.resumed) return;
     if (line.modelUsage.length === 0) return;
     // Lifetime modelMetrics are only safe when this poll saw the whole file and
     // the session itself began at/after the WorkSession boundary.

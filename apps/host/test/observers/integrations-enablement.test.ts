@@ -11,6 +11,7 @@ import type {
 import { registerIntegrationRoutes } from '../../src/app/routes/integrations.js';
 import { buildApp as buildHost } from '../../src/app.js';
 import { AdapterRegistry } from '../../src/adapters/registry.js';
+import { DiscoveryService } from '../../src/discovery/DiscoveryService.js';
 import { EventBus } from '../../src/events/EventBus.js';
 import { EventStore } from '../../src/events/EventStore.js';
 import { IntegrationEnablement } from '../../src/observers/IntegrationEnablement.js';
@@ -352,6 +353,48 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 describe('integration supervision', () => {
+  it('starts a first-time opt-in adapter at enable time during an active WorkSession', async () => {
+    const startedAt = '2026-11-28T09:00:00.000Z';
+    const enabledAt = '2026-11-28T10:00:00.000Z';
+    const dataDir = mkdtempSync(join(tmpdir(), 'aidash-first-enable-'));
+    const adapter = new FakeAdapter('gemini');
+    const register = AdapterRegistry.prototype.register;
+    const registration = vi.spyOn(AdapterRegistry.prototype, 'register').mockImplementation(function (this: AdapterRegistry, id) {
+      if (id === adapter.id) register.call(this, id, () => adapter);
+    });
+    const discovery = vi.spyOn(DiscoveryService.prototype, 'detectDetailed').mockResolvedValue([
+      { integrationId: 'gemini', found: true, lastSeen: null, kind: 'directory' },
+    ]);
+    let app: Awaited<ReturnType<typeof buildHost>> | undefined;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(startedAt));
+      app = await buildHost({ mode: 'live', dataDir });
+      const current = (await app.inject('/api/v1/work-sessions/current')).json<{ workSession: WorkSession }>();
+      expect(current.workSession).toMatchObject({ status: 'active', startedAt });
+      expect(adapter.connection).toBeNull();
+
+      vi.setSystemTime(new Date(enabledAt));
+      const response = await app.inject({
+        method: 'POST', url: '/api/v1/integrations/connect',
+        payload: { integrationId: 'gemini', approved: true, enabled: true },
+      });
+      expect(response.statusCode).toBe(200);
+      await waitFor(() => adapter.connection !== null);
+      expect(adapter.connection).toMatchObject({
+        workSessionId: current.workSession.id,
+        boundary: { startedAt: enabledAt, sourceCursor: null },
+      });
+    } finally {
+      vi.useRealTimers();
+      registration.mockRestore();
+      discovery.mockRestore();
+      await app?.close();
+      for (const file of ['devices.json', 'settings.json']) rmSync(join(dataDir, file), { force: true });
+      rmdirSync(dataDir);
+    }
+  });
+
   it('keeps the enable-time OpenCode boundary across a failed connection and retry', async () => {
     const enablement = new IntegrationEnablement();
     const registry = new AdapterRegistry(() => undefined);
@@ -491,5 +534,67 @@ describe('integration supervision', () => {
     source.abort();
     supervisor.stopAll();
     await app.close();
+  });
+
+  it('does not start opt-in adapters on a fresh WorkSession but starts the default ones', async () => {
+    const enablement = new IntegrationEnablement();
+    const registry = new AdapterRegistry(() => undefined);
+    const created: string[] = [];
+    const adapterIds = ['claude-code', 'codex', 'opencode', 'gemini', 'qwen', 'copilot', 'lmstudio', 'cline', 'roo', 'kilo'];
+    for (const adapterId of adapterIds) {
+      registry.register(adapterId, () => {
+        created.push(adapterId);
+        return new FakeAdapter(adapterId);
+      });
+    }
+    const supervisor = new IntegrationSupervisor(registry, enablement, () => undefined);
+    const source = new AbortController();
+    try {
+      supervisor.startSession({ id: 'ws-1', startedAt: '2026-11-28T09:00:00.000Z', captureContent: false }, source.signal);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(created.sort()).toEqual(['claude-code', 'codex', 'opencode']);
+    } finally {
+      source.abort();
+      supervisor.stopAll();
+    }
+  });
+
+  it('starts a copilot adapter only after it is enabled and stops it when disabled', async () => {
+    const enablement = new IntegrationEnablement();
+    const registry = new AdapterRegistry(() => undefined);
+    const adapters = new Map<string, FakeAdapter>();
+    for (const adapterId of ['claude-code', 'codex', 'opencode', 'copilot']) {
+      registry.register(adapterId, () => {
+        const adapter = new FakeAdapter(adapterId);
+        adapters.set(adapterId, adapter);
+        return adapter;
+      });
+    }
+    const supervisor = new IntegrationSupervisor(registry, enablement, () => undefined);
+    const unsubscribe = enablement.onChange((integrationId, enabled) => {
+      if (integrationId !== 'copilot') return;
+      if (enabled) supervisor.start('copilot');
+      else supervisor.stop('copilot');
+    });
+    const source = new AbortController();
+    try {
+      supervisor.startSession({ id: 'ws-1', startedAt: '2026-11-28T09:00:00.000Z', captureContent: false }, source.signal);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(adapters.has('copilot')).toBe(false);
+      expect(supervisor.currentAdapter('copilot')).toBeNull();
+
+      enablement.record('copilot', true, null);
+      await waitFor(() => supervisor.currentAdapter('copilot') !== null);
+      expect(adapters.get('copilot')?.subscribes).toBe(1);
+
+      const adapter = adapters.get('copilot');
+      enablement.record('copilot', false, null);
+      await waitFor(() => (adapter?.disconnects ?? 0) >= 1);
+      expect(supervisor.currentAdapter('copilot')).toBeNull();
+    } finally {
+      unsubscribe();
+      source.abort();
+      supervisor.stopAll();
+    }
   });
 });

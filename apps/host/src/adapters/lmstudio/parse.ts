@@ -24,6 +24,7 @@ import { isRecord, stringOrNull, tokenOrNull } from '../shared/eventSupport.js';
 export const LM_STUDIO_CONVERSATION_SUFFIX = '.conversation.json';
 
 const MAX_MESSAGES = 512;
+const MAX_VERSIONS = 64;
 const MAX_STEPS = 256;
 const MAX_CONTENT_CHARS = 16_384;
 const MAX_EPOCH_MS = 8.64e15;
@@ -122,12 +123,48 @@ function parseSteps(value: unknown): LmStudioStep[] {
   return steps;
 }
 
+/** Same indexes as parseSteps, without parsing text or materializing steps. */
+function statsMask(value: unknown): bigint {
+  if (!Array.isArray(value)) return 0n;
+  let count = 0;
+  let mask = 0n;
+  for (const item of value) {
+    if (count >= MAX_STEPS) break;
+    if (!isRecord(item)) continue;
+    if (!stringOrNull(item['type'])) continue;
+    const genInfo = item['genInfo'];
+    if (isRecord(genInfo) && isRecord(genInfo['stats'])) mask |= stepBit(count);
+    count += 1;
+  }
+  return mask;
+}
+
+export function stepBit(index: number): bigint {
+  return 1n << BigInt(index);
+}
+
+/** Read non-selected versions only when recording the boundary shape. */
+export function baselineStatsMasks(value: unknown, index: number): readonly (bigint | undefined)[] {
+  if (!isRecord(value) || !Array.isArray(value['messages'])) return [];
+  const message: unknown = value['messages'][index];
+  if (!isRecord(message) || !Array.isArray(message['versions'])) return [];
+  const masks: bigint[] = [];
+  const limit = Math.min(message['versions'].length, MAX_VERSIONS);
+  for (let versionIndex = 0; versionIndex < limit; versionIndex++) {
+    const version: unknown = message['versions'][versionIndex];
+    if (!isRecord(version) || version['role'] !== 'assistant') continue;
+    const mask = statsMask(version['steps']);
+    if (mask !== 0n) masks[versionIndex] = mask;
+  }
+  return masks;
+}
+
 function parseMessage(value: unknown, index: number): LmStudioMessage | null {
   if (!isRecord(value)) return null;
   const versions = value['versions'];
   if (!Array.isArray(versions) || versions.length === 0) return null;
   const selected = tokenOrNull(value['currentlySelected']);
-  if (selected === null || selected >= versions.length) return null;
+  if (selected === null || selected >= Math.min(versions.length, MAX_VERSIONS)) return null;
   const version = versions[selected];
   if (!isRecord(version)) return null;
   const role = stringOrNull(version['role']);
@@ -181,9 +218,14 @@ export function latestActivityMs(conversation: LmStudioConversation): number | n
 /** Concatenated response text from the selected version of one assistant message. */
 export function responseText(message: LmStudioMessage): string | null {
   const parts: string[] = [];
+  let remaining = MAX_CONTENT_CHARS;
   for (const step of message.steps) {
-    if (step.type === 'contentBlock' && step.content) parts.push(step.content);
+    if (remaining <= 0) break;
+    if (step.type !== 'contentBlock' || !step.content) continue;
+    const part = step.content.slice(0, remaining);
+    parts.push(part);
+    remaining -= part.length + 1;
   }
-  if (message.content) parts.push(message.content);
+  if (message.content && remaining > 0) parts.push(message.content.slice(0, remaining));
   return parts.length === 0 ? null : parts.join('\n');
 }
