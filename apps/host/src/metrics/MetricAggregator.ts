@@ -154,6 +154,7 @@ export class MetricAggregator {
   read(): { rollups: readonly MetricRollup[]; samples: readonly MetricSample[] } {
     const samples: MetricSample[] = [];
     const now = new Date().toISOString();
+    const nowSecond = Math.floor(Date.now() / 1000);
     const agents = [...this.agents.values()];
     const sessionBuckets = new Map<string, Map<number, Bucket>>();
     const sessionCosts = new Map<string, { amount: number; source: EventSource }>();
@@ -162,8 +163,9 @@ export class MetricAggregator {
 
     // Per-agent series first so every agent in a group gets a trend, then session rollups.
     for (const series of agents) {
-      const latestSecond = series.current?.second ?? series.buckets[series.buckets.length - 1]?.second;
-      if (latestSecond !== undefined) this.prune(series, latestSecond);
+      // Prune against wall-clock time, not the series' own latest bucket: an agent that
+      // stopped reporting must lose its expired buckets instead of republishing them.
+      this.prune(series, nowSecond);
       // The pending bucket is published now instead of waiting for the next event, so the
       // last second of usage is visible and an idle agent keeps no expired buckets.
       const published = series.current ? [...series.buckets, series.current] : series.buckets;
@@ -352,18 +354,20 @@ export class MetricAggregator {
       cacheWrite: Math.max(0, payload.cacheWriteTokens ?? 0),
       reasoning: Math.max(0, payload.reasoningTokens ?? 0),
     };
-    if (payload.usageMode === 'delta' && previous) {
-      series.totals.set(key, {
-        model,
-        input: previous.input + values.input,
-        output: previous.output + values.output,
-        cacheRead: previous.cacheRead + values.cacheRead,
-        cacheWrite: previous.cacheWrite + values.cacheWrite,
-        reasoning: previous.reasoning + values.reasoning,
-      });
-    } else {
-      series.totals.set(key, { model, ...values });
-    }
+    const next: UsageTotals = payload.usageMode === 'delta' && previous
+      ? {
+          model,
+          input: previous.input + values.input,
+          output: previous.output + values.output,
+          cacheRead: previous.cacheRead + values.cacheRead,
+          cacheWrite: previous.cacheWrite + values.cacheWrite,
+          reasoning: previous.reasoning + values.reasoning,
+        }
+      : { model, ...values };
+    // Delete then set so an actively reported key moves to the newest position and the
+    // cap evicts the least recently used total instead of a live one.
+    series.totals.delete(key);
+    series.totals.set(key, next);
     while (series.totals.size > 16) {
       const oldest = series.totals.keys().next().value;
       if (oldest === undefined) break;

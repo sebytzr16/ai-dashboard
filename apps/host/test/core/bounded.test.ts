@@ -42,7 +42,8 @@ describe('bounded buffers', () => {
   it('keeps the 1 Hz metric series inside the 30-minute ring', () => {
     resetIds();
     const aggregator = new MetricAggregator();
-    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    // read() prunes on wall clock, so end the burst near now to keep the recent ring.
+    const base = Date.now() - 10_000 * 1000;
     for (let index = 0; index < 10_000; index++) {
       aggregator.apply(normalizedEvent('metric.usage', usagePayload('delta', { outputTokens: 5 }), {
         agentId: 'a1', hostSequence: index + 1,

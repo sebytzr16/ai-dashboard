@@ -467,13 +467,22 @@ export class OpenCodeAdapter implements Adapter {
         const cache = record(tokens.cache);
         const model = stringField(data, 'modelID') ?? stringField(record(data.model), 'id');
         const provider = stringField(data, 'providerID') ?? stringField(record(data.model), 'providerID');
+        const inputTokens = integerField(tokens, 'input');
+        const outputTokens = integerField(tokens, 'output');
+        const cacheReadTokens = integerField(cache, 'read');
+        const cacheWriteTokens = integerField(cache, 'write');
+        const reasoningTokens = integerField(tokens, 'reasoning');
+        // A tokens object without any counter key reports no measurement at all; claiming
+        // `exact` would let an all-null observation stand in as a known zero.
+        const counted = inputTokens !== null || outputTokens !== null || cacheReadTokens !== null ||
+          cacheWriteTokens !== null || reasoningTokens !== null;
         const usage: EventPayloads['metric.usage'] = {
           usageMode: 'delta',
-          inputTokens: integerField(tokens, 'input'),
-          outputTokens: integerField(tokens, 'output'),
-          cacheReadTokens: integerField(cache, 'read'),
-          cacheWriteTokens: integerField(cache, 'write'),
-          reasoningTokens: integerField(tokens, 'reasoning'),
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          reasoningTokens,
           usageKey: `${connection.connectionId}:${row.id}`,
           attribution: 'self',
           ...(model ? { model } : {}),
@@ -482,7 +491,7 @@ export class OpenCodeAdapter implements Adapter {
         emit(this.buildEvent('metric.usage', row.sessionId, usage, connection, {
           eventId: `${agentIdFor(connection.connectionId, row.sessionId)}:metric.usage:${row.id}`,
           sourceTimestamp: completedAt,
-          quality: 'exact',
+          quality: counted ? 'exact' : 'unavailable',
           severity: 'info',
         }));
       }

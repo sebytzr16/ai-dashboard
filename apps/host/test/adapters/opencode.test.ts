@@ -69,11 +69,11 @@ function insertSession(
 
 function insertAssistantMessage(
   db: DatabaseSync,
-  values: { id: string; sessionId: string; time: number; content?: unknown[] },
+  values: { id: string; sessionId: string; time: number; content?: unknown[]; tokens?: unknown },
 ): void {
   const data = {
     time: { created: values.time - 4000, completed: values.time },
-    tokens: { input: 120, output: 45, reasoning: 7, cache: { read: 30, write: 11 } },
+    tokens: values.tokens ?? { input: 120, output: 45, reasoning: 7, cache: { read: 30, write: 11 } },
     cost: 0.0042,
     model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go' },
     finish: 'stop',
@@ -165,6 +165,32 @@ describe('OpenCode readonly adapter', () => {
     if (!getUsage) throw new Error('adapter must expose getUsage');
     const usageResult = await getUsage.call(adapter, usageEvent.runtimeSessionId ?? '');
     expect(usageResult).toMatchObject({ usageMode: 'cumulative', inputTokens: 0 });
+    controller.abort();
+  });
+
+  it('does not claim exact usage when a response row reports no token counters', async () => {
+    const directory = fixtureDirectory();
+    const { db, path } = createV2Database(directory);
+    db.prepare('INSERT INTO project (id, worktree, name) VALUES (?, ?, ?)').run('p1', directory, 'project');
+    const now = Date.now();
+    insertSession(db, { id: 'sess-parent', time: now });
+    insertAssistantMessage(db, {
+      id: 'msg-empty', sessionId: 'sess-parent', time: now - 1_000, tokens: {},
+    });
+
+    const controller = new AbortController();
+    const adapter = createOpenCodeAdapter(options(path));
+    adapters.push(adapter);
+    await adapter.connect(connection(controller.signal, now - 3_600_000));
+    const events: AdapterEvent[] = [];
+    await adapter.subscribe((event) => events.push(event));
+
+    await waitFor(() => events.some((event) => event.type === 'metric.usage'));
+    const usage = events.find((event) => event.type === 'metric.usage');
+    expect(usage?.quality).toBe('unavailable');
+    expect(usage?.payload).toMatchObject({
+      inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
+    });
     controller.abort();
   });
 
