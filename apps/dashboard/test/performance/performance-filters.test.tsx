@@ -209,9 +209,9 @@ describe('compact KPI tiles', () => {
     expect(html).toContain('—');
     expect(html).toContain('requests not reported');
     // The rate badge is short enough for a 4-up tile; the full wording stays in the title.
-    expect(html).toContain('>Per req.<');
-    expect(html).toContain('title="Per-completion average"');
-    expect(html).not.toContain('>Per-completion average<');
+    expect(html).toContain('>Per resp.<');
+    expect(html).toContain('title="Per completed response"');
+    expect(html).not.toContain('>Per completed response<');
     // The extra "estimated from catalog" sentence no longer competes with the subtitle line.
     expect(html).not.toContain('estimated from catalog');
   });

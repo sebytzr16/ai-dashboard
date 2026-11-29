@@ -651,14 +651,39 @@
 /*
  * WIDE-SCREEN: on a 1920/2560 monitor the cards used to stack in one 1648 px
  * column and the page scrolled ~1480 px. The task list wrapper only exists to
- * pair cards above 1600 px: below that it is `display: contents`, so the page
- * keeps its exact tablet order and spacing. From 1600 px the selected agent /
- * git pair stays on its own row and Tasks + Agent relationships sit side by
- * side; the event feed keeps the full width below them. The tablet (800/1280)
- * and every phone width never match this block.
+ * pair cards above 1600 px: below that it is `display: contents`, so the cards
+ * stay direct flex children of the page and the order rules below keep the
+ * tablet sequence. From 1600 px the selected agent / git pair stays on its own
+ * row and Tasks + Agent relationships sit side by side; the event feed keeps
+ * the full width below them. The tablet (800/1280) and every phone width never
+ * match the wide block.
  */
 .wf-grid {
   display: contents;
+}
+
+/*
+ * The DOM puts the agent card first to match the >=1600 px grid; below 1600 px
+ * `display: contents` makes these cards flex items of the page, so explicit
+ * orders restore the tablet visual order: Tasks, agent card, relationships,
+ * events.
+ */
+@media (max-width: 1599px) {
+  .page.workflow-page .wf-grid > .wf-tasks {
+    order: 1;
+  }
+
+  .page.workflow-page .wf-grid > .wf-primary {
+    order: 2;
+  }
+
+  .page.workflow-page .wf-grid > .wf-relationships {
+    order: 3;
+  }
+
+  .page.workflow-page .wf-events {
+    order: 4;
+  }
 }
 
 @media (min-width: 1600px) {

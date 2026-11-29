@@ -14,9 +14,10 @@ const EMPTY_AGENTS: readonly AgentInstance[] = [];
 export const TIMELINE_STRIP_MAX_ROWS = 6;
 /**
  * Tall portrait workstation monitors (1080x1920) give the strip ~32 % of the
- * Overview height, so the measured row count must win over the tablet cap.
+ * Overview height, so the measured row count must win over the tablet cap. The
+ * 700px width floor keeps phones at zoom and narrow tall windows out.
  */
-const TALL_PORTRAIT_QUERY = '(orientation: portrait) and (min-height: 1700px)';
+const TALL_PORTRAIT_QUERY = '(orientation: portrait) and (min-height: 1700px) and (min-width: 700px)';
 
 const FILTERS: readonly { value: TimelineCategory | 'all'; label: string }[] = [
   { value: 'all', label: 'All events' },
@@ -51,7 +52,12 @@ export function TimelineStrip({ maxRows = TIMELINE_STRIP_MAX_ROWS }: TimelineStr
     if (!panel || !body) return;
     const measure = (): void => {
       const landscape = window.innerWidth >= 1100;
-      const bodyHeight = body.getBoundingClientRect().height;
+      // The `.panel-body` rect is border-box and includes its vertical padding;
+      // only the content box holds timeline rows, so measure that instead.
+      const bodyStyles = window.getComputedStyle(body);
+      const verticalPadding = (Number.parseFloat(bodyStyles.paddingTop) || 0)
+        + (Number.parseFloat(bodyStyles.paddingBottom) || 0);
+      const bodyHeight = body.getBoundingClientRect().height - verticalPadding;
       const firstRow = body.querySelector<HTMLElement>('.timeline-row');
       const rowHeight = firstRow?.getBoundingClientRect().height ?? 0;
       if (bodyHeight <= 0 || rowHeight <= 0) return;

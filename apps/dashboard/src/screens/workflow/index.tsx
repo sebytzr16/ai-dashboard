@@ -214,20 +214,12 @@ export function Workflow() {
 
           <BottleneckBanner hint={hint} />
 
-          {/* Pairing wrapper: `display: contents` below 1600px, a 2-column grid above. */}
+          {/*
+            Pairing wrapper: `display: contents` below 1600px, a 2-column grid
+            above. DOM order matches the >=1600px visual order (primary first);
+            workflow.css re-orders Tasks ahead of it below 1600px.
+          */}
           <div className="wf-grid">
-            <WorkflowTaskList
-              tasks={tasks}
-              agents={agents}
-              worktrees={worktrees}
-              privacyMode={privacyMode}
-              maskIndex={maskIndex}
-              selectedAgentId={selectedAgentId}
-              stage={stage}
-              onSelectAgent={setPickedAgentId}
-              onClearStage={() => setStage(null)}
-            />
-
             <div className="wf-primary">
               <Panel
                 className="wf-agent-card"
@@ -338,6 +330,18 @@ export function Workflow() {
               <GitPanel data={git} />
             </div>
 
+            <WorkflowTaskList
+              tasks={tasks}
+              agents={agents}
+              worktrees={worktrees}
+              privacyMode={privacyMode}
+              maskIndex={maskIndex}
+              selectedAgentId={selectedAgentId}
+              stage={stage}
+              onSelectAgent={setPickedAgentId}
+              onClearStage={() => setStage(null)}
+            />
+
             <Panel
               className="wf-relationships"
               title="Agent relationships"
@@ -365,7 +369,7 @@ export function Workflow() {
               pill={pill}
             />
           ) : (
-            <Panel title="Agent Events" collapsible={{ storageKey: 'workflow.agent-events' }}>
+            <Panel className="wf-events" title="Agent Events" collapsible={{ storageKey: 'workflow.agent-events' }}>
               <EmptyState title="No agent selected" description="Select an agent to see its chronological events." />
             </Panel>
           )}

@@ -56,6 +56,20 @@ describe('overview measured fit', () => {
     expect(container.querySelectorAll('.timeline-row').length).toBeLessThan(6);
   });
 
+  it('measures the panel-body content box, not its padding box', async () => {
+    await act(async () => { root.render(<TimelineStrip />); });
+    const body = container.querySelector<HTMLElement>('.panel-body');
+    expect(body).not.toBeNull();
+    if (!body) return;
+    // 120px border-box minus 10px top + 10px bottom padding leaves 100px for
+    // 30px rows, so three rows fit; the old 120/30 math showed four.
+    body.style.paddingTop = '10px';
+    body.style.paddingBottom = '10px';
+    listHeight = 120;
+    await act(async () => { MockResizeObserver.instances.forEach((observer) => observer.trigger()); });
+    expect(container.querySelectorAll('.timeline-row').length).toBe(3);
+  });
+
   it('measures the page node mounted after the skeleton node', async () => {
     function Harness({ page }: { page: boolean }) {
       const { rootRef } = useOverviewFit<HTMLDivElement>();

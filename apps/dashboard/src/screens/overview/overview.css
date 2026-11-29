@@ -422,9 +422,10 @@
  * The tablet portrait (800x1156) and every phone never match this block; the
  * fourth-row cap is lifted in the same query so the measured rows can grow.
  * `max-width: 1099px` keeps the landscape right-hand timeline column intact
- * on any wider-than-1100px portrait window.
+ * on any wider-than-1100px portrait window; `min-width: 700px` keeps phones at
+ * zoom and narrow tall windows on the normal portrait layout.
  */
-@media (orientation: portrait) and (min-height: 1700px) and (max-width: 1099px) {
+@media (orientation: portrait) and (min-height: 1700px) and (min-width: 700px) and (max-width: 1099px) {
   .page.overview-fit {
     grid-template-rows: auto minmax(0, 1fr) minmax(0, 32%);
   }
