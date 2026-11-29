@@ -19,7 +19,7 @@ import { IntegrationSupervisor } from './observers/IntegrationSupervisor.js';
 import { DISCOVERY_INTEGRATION_NAMES, DiscoveryService } from './discovery/DiscoveryService.js';
 import { GitWatcher } from './git/GitWatcher.js';
 import { ResourceSampler } from './hardware/ResourceSampler.js';
-import { SettingsService } from './settings/SettingsService.js';
+import { CaptureChangeError, SettingsService } from './settings/SettingsService.js';
 import { EventBus } from './events/EventBus.js';
 import { EventStore } from './events/EventStore.js';
 import { Projection } from './state/Projection.js';
@@ -178,6 +178,8 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   let samplerStop: (() => void) | undefined;
   let samplerSessionId: string | null = null;
   let adaptersRegistered = false;
+  let rotatingCapture: { workSessionId: string; userEndRequested: boolean } | null = null;
+  let closingHost = false;
 
   function resetSessionState(session: { id: string; captureContent: boolean }): void {
     store.reset(session.id);
@@ -252,7 +254,11 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
   }
 
   async function startSession(options: StartWorkSessionRequest = {}): Promise<void> {
-    const session = sessions.start(options);
+    const session = sessions.start({
+      captureContent: options.captureContent ?? currentSettings.captureContent,
+      retainAnonymousAggregates: options.retainAnonymousAggregates ??
+        (aggregateHistory.enabled && currentSettings.retainAnonymousAggregates),
+    });
     resetSessionState(session);
     sourceAbort = new AbortController();
     if (mode === 'demo') await startMock(session, sourceAbort.signal);
@@ -287,10 +293,56 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     }
   }
 
+  function purgeSessionState(workSessionId: Id): void {
+    content.purge(workSessionId);
+    bus.purge();
+    store.clear(workSessionId);
+    store.reset(null);
+    projection.reset(null);
+    metrics.purge(workSessionId);
+    alerts.purge(workSessionId);
+  }
+
+  const unsubscribeSettingsApply = settingsService.onApply(async ({ current, changedKeys }) => {
+    if (!changedKeys.includes('captureContent') || closingHost) return;
+    const active = sessions.current();
+    if (active?.status !== 'active' || active.captureContent === current.captureContent) return;
+    const rotation = { workSessionId: active.id, userEndRequested: false };
+    rotatingCapture = rotation;
+    try {
+      try {
+        await sessions.end({ workSessionId: active.id, confirm: 'DELETE' });
+      } catch {
+        if (!rotation.userEndRequested) {
+          purgeSessionState(active.id);
+          sessions.discardFailedRotation(active.id);
+        }
+        hub?.reset('host_reset');
+        if (!closingHost && !rotation.userEndRequested) {
+          await startSession({
+            captureContent: active.captureContent,
+            retainAnonymousAggregates: active.retainAnonymousAggregates,
+          });
+          publishBoundary();
+        }
+        throw new CaptureChangeError();
+      }
+      if (rotation.userEndRequested) return;
+      hub?.reset('host_reset');
+      if (closingHost) return;
+      await startSession({
+        captureContent: current.captureContent,
+        retainAnonymousAggregates: active.retainAnonymousAggregates,
+      });
+      publishBoundary();
+    } finally {
+      rotatingCapture = null;
+    }
+  });
   const unsubscribeSettings = settingsService.onChange(({ current }) => {
     currentSettings = current;
     const active = sessions.current();
-    if (active && mode === 'live') maybeStartSampler(active.id);
+    if (!closingHost && active?.status === 'active' && mode === 'live') maybeStartSampler(active.id);
   });
 
   sessions.registerPurgeHook('pause', async () => {
@@ -307,13 +359,7 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
         await aggregateHistory.purge(session.id);
       }
     }
-    content.purge(session.id);
-    bus.purge();
-    store.clear(session.id);
-    store.reset(null);
-    projection.reset(null);
-    metrics.purge(session.id);
-    alerts.purge(session.id);
+    purgeSessionState(session.id);
   });
   sessions.registerVerification((session) =>
     content.count(session.id) === 0 && store.count() === 0 && projection.isEmpty() &&
@@ -346,7 +392,9 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     return reply.code(500).send({ code: 'internal_error', message: 'Request could not be completed' });
   });
   app.addHook('preClose', async () => {
+    closingHost = true;
     if (sweepTimer) clearInterval(sweepTimer);
+    unsubscribeSettingsApply();
     unsubscribeSettings();
     unsubscribeEnablement();
     stopSources();
@@ -467,6 +515,11 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
     registerWorkSessionRoutes(app, sessions, startSession, publishBoundary, {
       aggregateHistoryEnabled: aggregateHistory.enabled,
       localOnly,
+      isReplacingSession: () => rotatingCapture !== null,
+      onEndRequested: (workSessionId) => {
+        if (rotatingCapture?.workSessionId === workSessionId) rotatingCapture.userEndRequested = true;
+      },
+      defaultRetainAnonymousAggregates: () => currentSettings.retainAnonymousAggregates,
     });
     registerIntegrationRoutes(app, snapshot, { ...integrationDeps, localOnly, enablement: integrationEnablement });
     registerConversationRoutes(app, content, sessions, (runtimeSessionId) => projection.acceptsRuntimeSession(runtimeSessionId));
@@ -482,12 +535,13 @@ export async function buildApp(config: AppConfig = {}): Promise<FastifyInstance 
       if (serveDashboard && request.method === 'GET' && !request.url.startsWith('/api/')) return reply.sendFile('index.html');
       return reply.code(404).send({ code: 'not_found', message: 'Route not found' });
     });
-    await startSession();
+    await startSession({ captureContent: startupSettings.captureContent });
     sweepTimer = setInterval(sweepAlerts, ALERT_SWEEP_MS).unref();
     await app.ready();
     return Object.assign(app, { listenHost: () => listeners.listen(port) }) as unknown as FastifyInstance & { listenHost(): Promise<string> };
   } catch (error) {
     if (sweepTimer) clearInterval(sweepTimer);
+    unsubscribeSettingsApply();
     unsubscribeSettings();
     unsubscribeEnablement();
     stopSources();

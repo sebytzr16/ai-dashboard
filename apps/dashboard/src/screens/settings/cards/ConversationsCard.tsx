@@ -67,9 +67,9 @@ export function ConversationsCard({ settings, onSaved }: ConversationsCardProps)
 
         <p className="settings-info xs muted">
           <Tag tone={settings.captureContent ? 'mint' : 'neutral'}>
-            {settings.captureContent ? 'Capture on' : 'Capture off'}
+            {settings.captureContent ? 'Default capture on' : 'Default capture off'}
           </Tag>
-          {' '}Content is kept only for the active WorkSession and is deleted by Done Working for Today. A separate
+          {' '}Captured content is cleared when capture changes or when you select Done Working for Today. A separate
           “keep recent conversations” setting is not stored by this host yet.
         </p>
       </div>

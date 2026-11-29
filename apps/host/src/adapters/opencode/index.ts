@@ -126,20 +126,14 @@ function sessionUsage(row: OpenCodeSessionRow, connectionId: string): UsagePaylo
 function sessionStatus(row: LifecycleFields, previous?: LifecycleFields): AgentStatus | undefined {
   const busy = row.timeBusy ?? 0;
   const idle = row.timeIdle ?? 0;
-  const suspended = row.timeSuspended ?? 0;
+  if (busy <= 0 && idle <= 0 && (row.timeSuspended ?? 0) > 0) return 'idle';
   // Epoch timestamps locate transitions directly. Durations are comparable only
   // to the previous observation of the same field.
-  const timestamps = Math.max(busy, idle, suspended) >= EARLIEST_EPOCH_MS;
-  const resumed = busy > 0 && (busy !== previous?.timeBusy
-    || (idle === 0 && (previous?.timeIdle ?? 0) > 0)
-    || (suspended === 0 && (previous?.timeSuspended ?? 0) > 0));
+  const timestamps = Math.max(busy, idle) >= EARLIEST_EPOCH_MS;
+  const resumed = busy > 0 && (busy !== previous?.timeBusy || (idle === 0 && (previous?.timeIdle ?? 0) > 0));
   const idleAdvanced = idle > (previous?.timeIdle ?? 0) || (idle > 0 && row.idleOutcome !== previous?.idleOutcome);
-  const suspendedAdvanced = suspended > (previous?.timeSuspended ?? 0);
-  if (timestamps ? suspended > Math.max(busy, idle)
-    : suspendedAdvanced && !resumed && !idleAdvanced) return 'blocked';
   if (timestamps ? idle > busy
-    : idleAdvanced && ((!resumed && !suspendedAdvanced)
-      || (row.idleOutcome !== null && row.idleOutcome !== previous?.idleOutcome))) {
+    : idleAdvanced && (!resumed || (row.idleOutcome !== null && row.idleOutcome !== previous?.idleOutcome))) {
     switch (row.idleOutcome) {
       case 'succeeded': return 'completed';
       case 'failed':
@@ -151,12 +145,11 @@ function sessionStatus(row: LifecycleFields, previous?: LifecycleFields): AgentS
   return (timestamps ? busy > 0 : resumed) ? 'active' : undefined;
 }
 
-function taskEventFor(status: AgentStatus): 'task.started' | 'task.updated' | 'task.completed' | 'task.blocked' | 'task.failed' {
+function taskEventFor(status: AgentStatus): 'task.started' | 'task.updated' | 'task.completed' | 'task.failed' {
   switch (status) {
     case 'failed': return 'task.failed';
     case 'completed': return 'task.completed';
     case 'idle': return 'task.updated';
-    case 'blocked': return 'task.blocked';
     default: return 'task.started';
   }
 }
@@ -532,7 +525,7 @@ export class OpenCodeAdapter implements Adapter {
     const previous = this.sessionLifecycle.get(row.id);
     const status = next ?? previous?.status ?? 'active';
     const reported = next === undefined ? previous?.reported ?? false
-      : Math.max(timeBusy ?? 0, timeIdle ?? 0, timeSuspended ?? 0) >= EARLIEST_EPOCH_MS;
+      : Math.max(timeBusy ?? 0, timeIdle ?? 0) >= EARLIEST_EPOCH_MS;
     this.emitSessionLifecycle(row, status, reported, row.timeUpdated, connection, emit);
 
     if (usesSessionUsage) this.observeSessionUsage(row, connection, emit);

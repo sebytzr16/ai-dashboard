@@ -6,9 +6,8 @@ import { requiresCaptureConfirmation } from '../logic';
 import { useSettingsSave } from '../useSettingsSave';
 import { SavingStatus, SettingToggle, SettingsError } from '../ui';
 
-const CAPTURE_CONFIRMATION = 'Conversation capture stores prompts, responses and tool output in a bounded in-memory buffer on the host, only for the active WorkSession. '
-  + 'Nothing is written to logs, SQLite, URLs or browser caches. Everything captured is deleted when you press Done Working for Today. '
-  + 'The host service keeps capturing while this device is offline. Enable capture only if you accept that content stays in host RAM until then.';
+const CAPTURE_CONFIRMATION = 'Changing capture clears the current WorkSession’s dashboard history and captured content, then starts a new WorkSession.';
+const CAPTURE_ON = ' The host keeps new conversation content in bounded memory while capture is on, even when this device is offline.';
 
 export interface PrivacyCardProps {
   settings: SettingsResponse;
@@ -16,8 +15,8 @@ export interface PrivacyCardProps {
 }
 
 export function PrivacyCard({ settings, onSaved }: PrivacyCardProps) {
-  const { savingKey, error, save } = useSettingsSave(settings, onSaved);
-  const [captureDialogOpen, setCaptureDialogOpen] = useState(false);
+  const { savingKey, error, save, clearError } = useSettingsSave(settings, onSaved);
+  const [pendingCapture, setPendingCapture] = useState<boolean | null>(null);
 
   async function applyPrivacyMode(next: boolean): Promise<void> {
     const applied = await save('privacyMode', { privacyMode: next });
@@ -26,15 +25,14 @@ export function PrivacyCard({ settings, onSaved }: PrivacyCardProps) {
 
   function handleCaptureToggle(next: boolean): void {
     if (requiresCaptureConfirmation(settings.captureContent, next)) {
-      setCaptureDialogOpen(true);
-      return;
+      clearError();
+      setPendingCapture(next);
     }
-    void save('captureContent', { captureContent: next });
   }
 
   return (
     <Panel title="Privacy & Data" subtitle="Control what is visible and how content is stored">
-      <SettingsError message={captureDialogOpen ? null : error} />
+      <SettingsError message={pendingCapture !== null ? null : error} />
       <SavingStatus active={savingKey !== null} />
       <div className="settings-stack">
         <SettingToggle
@@ -60,7 +58,7 @@ export function PrivacyCard({ settings, onSaved }: PrivacyCardProps) {
         />
         <SettingToggle
           title="Conversation capture"
-          help="Off by default. Prompts, responses and tool output stay in bounded host memory for the current WorkSession only."
+          help="Prompts, responses and tool output stay in bounded host memory. Changing capture starts a new WorkSession and clears the current dashboard data."
           checked={settings.captureContent}
           busy={savingKey === 'captureContent'}
           onChange={handleCaptureToggle}
@@ -68,22 +66,24 @@ export function PrivacyCard({ settings, onSaved }: PrivacyCardProps) {
       </div>
 
       <ConfirmDialog
-        open={captureDialogOpen}
-        title="Enable conversation capture?"
-        confirmLabel="Enable capture"
+        open={pendingCapture !== null}
+        title={pendingCapture ? 'Enable conversation capture?' : 'Turn off conversation capture?'}
+        confirmLabel={pendingCapture ? 'Enable capture and clear session' : 'Turn off capture and clear session'}
         busy={savingKey === 'captureContent'}
         error={error}
         onConfirm={() => {
-          void save('captureContent', { captureContent: true }).then((applied) => {
-            if (applied) setCaptureDialogOpen(false);
-          });
+          if (pendingCapture !== null) {
+            void save('captureContent', { captureContent: pendingCapture }).then((applied) => {
+              if (applied) setPendingCapture(null);
+            });
+          }
         }}
         onClose={() => {
           if (savingKey === 'captureContent') return;
-          setCaptureDialogOpen(false);
+          setPendingCapture(null);
         }}
       >
-        {CAPTURE_CONFIRMATION}
+        {CAPTURE_CONFIRMATION}{pendingCapture ? CAPTURE_ON : ''}
       </ConfirmDialog>
     </Panel>
   );

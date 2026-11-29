@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import { requireAuth } from '../../auth/AuthService.js';
 import type { AuthService } from '../../auth/AuthService.js';
 import type { SettingsPatch, SettingsService } from '../../settings/SettingsService.js';
-import { LanUnavailableError } from '../../settings/SettingsService.js';
+import { CaptureChangeError, LanUnavailableError } from '../../settings/SettingsService.js';
 import { SettingsValidationError } from '../../settings/schema.js';
 
 export interface SettingsRouteOptions {
@@ -43,6 +43,9 @@ export function registerSettingsRoutes(
     Object.keys(body).some((key) => !DEVICE_PREFERENCES.has(key)));
 
   function reject(reply: FastifyReply, error: unknown): FastifyReply {
+    if (error instanceof CaptureChangeError) {
+      return reply.code(500).send({ code: 'capture_change_failed', message: error.message });
+    }
     if (error instanceof LanUnavailableError) {
       return reply.code(409).send({ code: 'lan_unavailable', message: error.message });
     }

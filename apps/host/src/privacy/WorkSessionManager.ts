@@ -60,6 +60,14 @@ export class WorkSessionManager {
     return this.closing;
   }
 
+  /** After the host has cleared volatile data, release a failed automatic boundary. */
+  discardFailedRotation(workSessionId: string): void {
+    if (this.closing || this.session?.id !== workSessionId || this.session.status !== 'closing') {
+      throw new Error('WorkSession is not a failed rotation');
+    }
+    this.session = null;
+  }
+
   private async cleanup(session: WorkSession): Promise<EndWorkSessionResponse> {
     // Steps 2-4: pause collection, purge session state, reset live buffers.
     for (const phase of ['pause', 'purge', 'reset'] as const) {

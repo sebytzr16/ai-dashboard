@@ -96,9 +96,16 @@ export class RealtimeHub {
   reset(reason: 'session_closed' | 'session_started' | 'host_reset', closed?: { id: Id; at: Timestamp }): void {
     const snapshot = this.snapshot();
     for (const [socket, peer] of this.peers) {
+      peer.queue.length = 0;
       if (closed) {
-        peer.queue.length = 0;
-        this.send(socket, { type: 'session.closed', workSessionId: closed.id, closedAt: closed.at });
+        // Submit the final control message even if the ordinary queue is backpressured.
+        if (socket.readyState === 1) {
+          const message: ServerMessage = { type: 'session.closed', workSessionId: closed.id, closedAt: closed.at };
+          try { socket.send(JSON.stringify(message)); } catch {
+            this.drop(socket);
+            continue;
+          }
+        }
         this.peers.delete(socket);
         socket.close(1000, 'WorkSession ended');
         continue;
@@ -111,6 +118,7 @@ export class RealtimeHub {
 
   /** Push a fresh filtered snapshot to every attached peer without invalidating its cursor. */
   resnapshotAll(): void {
+    if (this.isClosing()) return;
     const snapshot = this.snapshot();
     for (const [socket, peer] of this.peers) {
       if (!peer.cursor) continue;

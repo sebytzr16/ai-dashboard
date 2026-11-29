@@ -336,11 +336,11 @@ describe('revoke requires confirmation', () => {
 });
 
 describe('conversation capture confirmation', () => {
-  it('requires confirmation only when turning capture on', () => {
+  it('requires confirmation when turning capture on or off', () => {
     expect(requiresCaptureConfirmation(false, true)).toBe(true);
     expect(requiresCaptureConfirmation(false, false)).toBe(false);
     expect(requiresCaptureConfirmation(true, true)).toBe(false);
-    expect(requiresCaptureConfirmation(true, false)).toBe(false);
+    expect(requiresCaptureConfirmation(true, false)).toBe(true);
   });
 });
 

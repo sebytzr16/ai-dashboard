@@ -17,6 +17,9 @@ interface EndBody {
 export interface WorkSessionRouteOptions {
   aggregateHistoryEnabled?: boolean;
   localOnly: onRequestHookHandler;
+  isReplacingSession?: () => boolean;
+  onEndRequested?: (workSessionId: string) => void;
+  defaultRetainAnonymousAggregates?: () => boolean;
 }
 
 function isOptionalBoolean(value: unknown): value is boolean | undefined {
@@ -34,17 +37,21 @@ export function registerWorkSessionRoutes(
   app.get('/api/v1/work-sessions/current', (): CurrentWorkSessionResponse => ({ workSession: sessions.current() }));
 
   app.post<{ Body: StartBody }>('/api/v1/work-sessions/start', { onRequest: options.localOnly }, async (request, reply) => {
+    if (options.isReplacingSession?.()) {
+      return reply.code(409).send({ code: 'session_closing', message: 'WorkSession capture setting is changing' });
+    }
     if (sessions.current()) return reply.code(409).send({ code: 'session_exists', message: 'A WorkSession already exists' });
     const body = request.body ?? {};
     if (!isOptionalBoolean(body.captureContent) || !isOptionalBoolean(body.retainAnonymousAggregates)) {
       return reply.code(400).send({ code: 'invalid_body', message: 'Start options must be booleans' });
     }
-    if (body.retainAnonymousAggregates === true && !options.aggregateHistoryEnabled) {
+    const retainAnonymousAggregates = body.retainAnonymousAggregates ?? options.defaultRetainAnonymousAggregates?.() ?? false;
+    if (retainAnonymousAggregates && !options.aggregateHistoryEnabled) {
       return reply.code(501).send({ code: 'unsupported', message: 'Anonymous aggregate retention is disabled' });
     }
     const start: StartWorkSessionRequest = {
-      captureContent: body.captureContent === true,
-      retainAnonymousAggregates: body.retainAnonymousAggregates === true,
+      ...(body.captureContent === undefined ? {} : { captureContent: body.captureContent }),
+      retainAnonymousAggregates,
     };
     try {
       await startDemo(start);
@@ -67,6 +74,7 @@ export function registerWorkSessionRoutes(
     }
     const confirmation: EndWorkSessionRequest = { workSessionId: current.id, confirm: 'DELETE' };
     try {
+      options.onEndRequested?.(current.id);
       const result = await sessions.end(confirmation);
       publishBoundary({ id: result.workSessionId, at: result.closedAt });
       return result;

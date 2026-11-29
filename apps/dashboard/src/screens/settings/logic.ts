@@ -311,7 +311,7 @@ export async function renderPairingQr(pairingUrl: string, width = 220): Promise<
 }
 
 export function requiresCaptureConfirmation(current: boolean, next: boolean): boolean {
-  return next && !current;
+  return current !== next;
 }
 
 /** Revocation always runs from the confirmation dialog, never from the row button itself. */

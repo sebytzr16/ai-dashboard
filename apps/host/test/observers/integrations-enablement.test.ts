@@ -10,12 +10,15 @@ import type {
 } from '@aidash/contracts';
 import { registerIntegrationRoutes } from '../../src/app/routes/integrations.js';
 import { buildApp as buildHost } from '../../src/app.js';
+import { AggregateHistory } from '../../src/db/AggregateHistory.js';
 import { AdapterRegistry } from '../../src/adapters/registry.js';
 import { DiscoveryService } from '../../src/discovery/DiscoveryService.js';
 import { EventBus } from '../../src/events/EventBus.js';
 import { EventStore } from '../../src/events/EventStore.js';
 import { IntegrationEnablement } from '../../src/observers/IntegrationEnablement.js';
 import { IntegrationSupervisor } from '../../src/observers/IntegrationSupervisor.js';
+import { WorkSessionManager } from '../../src/privacy/WorkSessionManager.js';
+import { SettingsService } from '../../src/settings/SettingsService.js';
 import { Projection } from '../../src/state/Projection.js';
 import { adapterEvent, statusProvenance } from '../core/helpers.js';
 
@@ -526,7 +529,7 @@ async function withLiveHost(
   test: (fixture: {
     dataDir: string;
     connected: FakeAdapter[];
-    start: () => Promise<Awaited<ReturnType<typeof buildHost>>>;
+    start: (aggregateHistory?: boolean) => Promise<Awaited<ReturnType<typeof buildHost>>>;
   }) => Promise<void>,
 ): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), 'aidash-live-opt-in-'));
@@ -544,8 +547,8 @@ async function withLiveHost(
   const detection = vi.spyOn(DiscoveryService.prototype, 'detectDetailed').mockResolvedValue(
     ['claude', 'claude-code', 'qwen'].map((integrationId) => ({ integrationId, found: true, lastSeen: null, kind: 'directory' as const })),
   );
-  const start = async () => {
-    const host = await buildHost({ mode: 'live', dataDir });
+  const start = async (aggregateHistory = false) => {
+    const host = await buildHost({ mode: 'live', dataDir, aggregateHistory, dbPath: join(dataDir, 'aggregates.sqlite') });
     hosts.push(host);
     return host;
   };
@@ -555,7 +558,9 @@ async function withLiveHost(
     for (const host of hosts) await host.close();
     factories.mockRestore();
     detection.mockRestore();
-    for (const file of ['devices.json', 'settings.json', 'integrations.json']) rmSync(join(dataDir, file), { force: true });
+    for (const file of ['devices.json', 'settings.json', 'integrations.json', 'aggregates.sqlite', 'aggregates.sqlite-wal', 'aggregates.sqlite-shm']) {
+      rmSync(join(dataDir, file), { force: true });
+    }
     rmdirSync(dataDir);
   }
 }
@@ -568,6 +573,172 @@ function toggle(host: Awaited<ReturnType<typeof buildHost>>, integrationId: stri
 }
 
 describe('live host integration opt-in', () => {
+  it('boots approved adapters with saved capture and purges captured text when it is turned off', () =>
+    withLiveHost(async ({ dataDir, connected, start }) => {
+      writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ captureContent: true }));
+      writeFileSync(join(dataDir, 'integrations.json'), JSON.stringify({ claude: { enabled: true } }));
+      const host = await start();
+      const snapshot = async () => (await host.inject('/api/v1/snapshot')).json<DashboardSnapshot>();
+      await waitFor(() => connected[0]?.listener != null);
+      const before = (await snapshot()).workSession!;
+      const oldAdapter = connected[0]!;
+      expect(before.captureContent).toBe(true);
+      expect(oldAdapter.connection).toMatchObject({ workSessionId: before.id, captureContent: true });
+      const lateListener = oldAdapter.listener!;
+      const scope = {
+        integrationId: 'claude-code', workSessionId: before.id,
+        connectionId: oldAdapter.connection!.connectionId, agentId: 'local-agent', taskId: 'local-task',
+      };
+      lateListener(adapterEvent('agent.started', {
+        name: 'Captured agent title', status: 'active', statusProvenance: statusProvenance(),
+      }, scope));
+      lateListener(adapterEvent('task.started', {
+        title: 'Captured task title', stage: 'Captured stage', milestones: [{ label: 'Captured milestone' }],
+      }, scope));
+      expect(await snapshot()).toMatchObject({
+        agents: [{ name: 'Captured agent title' }],
+        tasks: [{ title: 'Captured task title', milestones: [{ label: 'Captured milestone' }] }],
+      });
+
+      const setCapture = (captureContent: boolean) =>
+        host.inject({ method: 'PATCH', url: '/api/v1/settings', payload: { captureContent } });
+      const updated = await setCapture(false);
+      expect(updated.statusCode).toBe(200);
+      expect(updated.json()).toMatchObject({ captureContent: false });
+      expect(oldAdapter.connection?.signal.aborted).toBe(true);
+      const after = await snapshot();
+      expect(after.workSession).toMatchObject({ status: 'active', captureContent: false });
+      expect(after.workSession?.id).not.toBe(before.id);
+      expect(connected.at(-1)?.connection).toMatchObject({ workSessionId: after.workSession?.id, captureContent: false });
+      expect(JSON.stringify(after)).not.toContain('Captured ');
+      await waitFor(() => connected[1]?.listener != null);
+      const enqueue = vi.spyOn(EventBus.prototype, 'enqueue');
+      try {
+        connected[1]!.listener!(adapterEvent('task.started', { title: 'Captured late event' }, scope));
+        expect(enqueue.mock.results.at(-1)?.value).toBe('inactive');
+      } finally {
+        enqueue.mockRestore();
+      }
+      expect(JSON.stringify(await snapshot())).not.toContain('Captured ');
+      expect((await host.inject(`/api/v1/events?workSessionId=${before.id}`)).json()).toMatchObject({
+        kind: 'gap', reason: 'session_changed',
+      });
+
+      expect((await setCapture(true)).statusCode).toBe(200);
+      const enabled = await snapshot();
+      expect(enabled.workSession).toMatchObject({ captureContent: true });
+      expect(connected.at(-1)?.connection).toMatchObject({ workSessionId: enabled.workSession?.id, captureContent: true });
+      expect(JSON.stringify(enabled)).not.toContain('Captured ');
+    }));
+
+  it('uses the saved capture default for manual starts and honors an explicit override', () =>
+    withLiveHost(async ({ dataDir, start }) => {
+      writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ captureContent: true }));
+      const host = await start();
+      const current = async () => (await host.inject('/api/v1/work-sessions/current')).json<{ workSession: WorkSession }>().workSession;
+      const end = async () => host.inject({
+        method: 'POST', url: '/api/v1/work-sessions/end', payload: { workSessionId: (await current()).id, confirm: 'DELETE' },
+      });
+      const startSession = (payload: { captureContent?: boolean }) =>
+        host.inject({ method: 'POST', url: '/api/v1/work-sessions/start', payload });
+      expect((await end()).statusCode).toBe(200);
+      const overridden = await startSession({ captureContent: false });
+      expect(overridden.statusCode).toBe(201);
+      expect(overridden.json()).toMatchObject({ workSession: { captureContent: false } });
+      expect((await host.inject({ method: 'PATCH', url: '/api/v1/settings', payload: { privacyMode: true } })).statusCode).toBe(200);
+      expect(await current()).toMatchObject({ captureContent: false });
+      expect((await end()).statusCode).toBe(200);
+      const inherited = await startSession({});
+      expect(inherited.statusCode).toBe(201);
+      expect(inherited.json()).toMatchObject({ workSession: { captureContent: true } });
+    }));
+
+  it.each([true, false])('serializes a second capture PATCH during rotation with an explicit end requested (%s)', (userEnds) =>
+    withLiveHost(async ({ start }) => {
+      let releaseCleanup = (): void => undefined;
+      const cleanup = new Promise<void>((resolve) => { releaseCleanup = resolve; });
+      const purge = vi.spyOn(AggregateHistory.prototype, 'purge').mockReturnValueOnce(cleanup).mockResolvedValue(undefined);
+      const endCalls = vi.spyOn(WorkSessionManager.prototype, 'end');
+      const updates = vi.spyOn(SettingsService.prototype, 'update');
+      try {
+        const host = await start(true);
+        const current = async () => (await host.inject('/api/v1/work-sessions/current')).json<{ workSession: WorkSession | null }>().workSession;
+        const original = (await current())!;
+        const patch = (captureContent: boolean) => host.inject({
+          method: 'PATCH', url: '/api/v1/settings', payload: { captureContent },
+        });
+        const first = patch(true).then((response) => response);
+        await waitFor(() => purge.mock.calls.length === 1);
+        expect(await current()).toMatchObject({ id: original.id, status: 'closing' });
+        const blocked = await host.inject({ method: 'POST', url: '/api/v1/work-sessions/start', payload: {} });
+        expect(blocked.statusCode).toBe(409);
+        expect(blocked.json()).toMatchObject({ code: 'session_closing' });
+        const second = patch(false).then((response) => response);
+        await waitFor(() => updates.mock.calls.length === 2);
+        const end = userEnds ? host.inject({
+          method: 'POST', url: '/api/v1/work-sessions/end', payload: { workSessionId: original.id, confirm: 'DELETE' },
+        }).then((response) => response) : null;
+        if (end) await waitFor(() => endCalls.mock.calls.length === 2);
+        expect(purge).toHaveBeenCalledTimes(1);
+        releaseCleanup();
+        expect((await first).statusCode).toBe(200);
+        expect((await second).statusCode).toBe(200);
+        if (end) {
+          expect((await end).statusCode).toBe(200);
+          expect(await current()).toBeNull();
+          expect(purge).toHaveBeenCalledTimes(1);
+        } else {
+          expect(await current()).toMatchObject({ status: 'active', captureContent: false });
+          expect(purge).toHaveBeenCalledTimes(2);
+        }
+      } finally {
+        releaseCleanup();
+        purge.mockRestore();
+        endCalls.mockRestore();
+        updates.mockRestore();
+      }
+    }));
+
+  it('fails a capture PATCH and restores usable collection after a purge failure', () =>
+    withLiveHost(async ({ dataDir, connected, start }) => {
+      writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ captureContent: true }));
+      writeFileSync(join(dataDir, 'integrations.json'), JSON.stringify({ claude: { enabled: true } }));
+      const purge = vi.spyOn(AggregateHistory.prototype, 'purge')
+        .mockRejectedValueOnce(new Error('injected aggregate purge failure')).mockResolvedValue(undefined);
+      try {
+        const host = await start(true);
+        const original = connected[0]!.connection!;
+        const toggleOff = () => host.inject({ method: 'PATCH', url: '/api/v1/settings', payload: { captureContent: false } });
+        const rejected = await toggleOff();
+        expect(rejected.statusCode).toBe(500);
+        expect(rejected.json()).toMatchObject({ code: 'capture_change_failed', message: expect.stringContaining('cleanup failed') });
+        expect((await host.inject('/api/v1/settings')).json()).toMatchObject({ captureContent: true });
+        expect(JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf8'))).toMatchObject({ captureContent: true });
+        expect(original.signal.aborted).toBe(true);
+        const restored = (await host.inject('/api/v1/snapshot')).json<DashboardSnapshot>();
+        expect(restored.workSession).toMatchObject({ status: 'active', captureContent: true });
+        expect(restored.workSession?.id).not.toBe(original.workSessionId);
+        expect(connected.at(-1)?.connection).toMatchObject({ workSessionId: restored.workSession?.id, captureContent: true });
+        expect((await toggleOff()).statusCode).toBe(200);
+        expect(connected.at(-1)?.connection?.captureContent).toBe(false);
+      } finally {
+        purge.mockRestore();
+      }
+    }));
+
+  it.each([true, false])('applies saved anonymous retention to a manual start with aggregate history enabled (%s)', (enabled) =>
+    withLiveHost(async ({ dataDir, start }) => {
+      writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ retainAnonymousAggregates: true }));
+      const host = await start(enabled);
+      const current = (await host.inject('/api/v1/snapshot')).json<DashboardSnapshot>().workSession!;
+      expect((await host.inject({
+        method: 'POST', url: '/api/v1/work-sessions/end', payload: { workSessionId: current.id, confirm: 'DELETE' },
+      })).statusCode).toBe(200);
+      const result = await host.inject({ method: 'POST', url: '/api/v1/work-sessions/start', payload: {} });
+      expect(result.statusCode).toBe(enabled ? 201 : 501);
+      if (enabled) expect(result.json()).toMatchObject({ workSession: { retainAnonymousAggregates: true } });
+    }));
+
   it('starts no adapter until approval and drops telemetry from other integrations', () => withLiveHost(async ({ connected, start }) => {
     const host = await start();
     const snapshot = async () => (await host.inject('/api/v1/snapshot')).json<DashboardSnapshot>();

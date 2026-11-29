@@ -152,3 +152,50 @@ it('replays events past the peer cursor before a resnapshot moves it forward', (
   const batch = messages[0];
   expect(batch?.type === 'event.batch' ? batch.events.map((event) => event.hostSequence) : []).toEqual([2]);
 });
+
+it('drops queued events across a session reset and sends the final close control message under backpressure', () => {
+  vi.useFakeTimers();
+  const store = new EventStore();
+  const projection = new Projection();
+  const createSession = (id: string) => ({
+    id, status: 'active' as const, startedAt: new Date().toISOString(),
+    captureContent: false, retainAnonymousAggregates: false,
+  });
+  let session = createSession('old-session');
+  store.reset(session.id);
+  projection.reset(session.id);
+  hub = new RealtimeHub(store, () => projection.snapshot(session, store.recent()), () => false);
+  const socket = attachDevice('tablet');
+  socket.emit('message', JSON.stringify({ type: 'hello', workSessionId: null, lastHostSequence: null }), false);
+
+  const messages = () => socket.send.mock.calls.map(([data]) => JSON.parse(data) as ServerMessage);
+  function queueCapturedEvent(hostSequence: number): void {
+    socket.send.mockClear();
+    socket.bufferedAmount = 2 * 1024 * 1024;
+    const event = normalizedEvent('agent.started', {
+      name: 'Captured title', status: 'active', statusProvenance: statusProvenance(),
+    }, { workSessionId: session.id, agentId: 'a1', hostSequence });
+    store.append(event);
+    projection.apply(event);
+    vi.advanceTimersByTime(300);
+    expect(messages()).toEqual([]);
+  }
+
+  queueCapturedEvent(1);
+  session = createSession('new-session');
+  store.reset(session.id);
+  projection.reset(session.id);
+  hub.reset('session_started');
+  socket.bufferedAmount = 0;
+  vi.advanceTimersByTime(300);
+  expect(messages()).toMatchObject([
+    { type: 'reset', reason: 'session_started', workSessionId: session.id },
+    { type: 'snapshot', snapshot: { workSession: { id: session.id }, recentEvents: [] } },
+  ]);
+
+  queueCapturedEvent(2);
+  const at = new Date().toISOString();
+  hub.reset('session_closed', { id: session.id, at });
+  expect(messages()).toEqual([{ type: 'session.closed', workSessionId: session.id, closedAt: at }]);
+  expect(socket.close).toHaveBeenCalledWith(1000, 'WorkSession ended');
+});

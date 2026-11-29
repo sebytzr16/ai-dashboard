@@ -307,7 +307,7 @@ describe('OpenCode readonly adapter', () => {
     const { db, path } = createV2Database(fixtureDirectory());
     const now = Date.now();
     insertSession(db, { id: 'streaming-session', time: now, title: 'Ship the feature' });
-    db.prepare('UPDATE session_v2 SET time_busy = ?').run(now);
+    db.prepare('UPDATE session_v2 SET time_busy = ?, time_suspended = ?').run(now, now + 1);
     for (let index = 0; index < 89; index++) {
       insertAssistantMessage(db, {
         id: `msg-${index}`, sessionId: 'streaming-session', time: now,
@@ -333,6 +333,7 @@ describe('OpenCode readonly adapter', () => {
       enqueueResults.push(bus.enqueue(event));
     });
     await waitFor(() => events.some((event) => event.type === 'task.started'));
+    expect(projection.agentList()[0]?.status).toBe('active');
 
     const updateMessage = db.prepare(`UPDATE session_message SET data = ?, time_updated = ? WHERE id = ?`);
     const updateTotals = db.prepare(`UPDATE session_v2 SET time_updated = ?, tokens_input = ?, tokens_output = ?,
@@ -346,11 +347,9 @@ describe('OpenCode readonly adapter', () => {
       }
       updateTotals.run(timestamp, count * 120, count * 45, count * 7, count * 30, count * 11);
       await waitFor(() => events.some((event) => event.type === 'metric.usage' && event.payload.inputTokens === count * 120));
+      expect(projection.agentList()[0]?.status).toBe('active');
     }
-    db.prepare('UPDATE session_v2 SET time_suspended = ?, time_updated = ?').run(now + 100, now + 100);
-    await waitFor(() => events.some((event) => event.type === 'task.blocked'));
-    db.prepare('UPDATE session_v2 SET time_busy = ?, time_updated = ?').run(now + 101, now + 101);
-    await waitFor(() => events.filter((event) => event.type === 'task.started').length === 2);
+    expect(events.some((event) => event.type === 'task.blocked')).toBe(false);
     db.prepare("UPDATE session_v2 SET time_idle = ?, idle_outcome = 'succeeded', time_updated = ?").run(now + 102, now + 102);
     db.prepare("INSERT INTO session_message VALUES ('msg-idle', 'streaming-session', 'idle', ?, ?, '{}')").run(now + 102, now + 102);
     await waitFor(() => events.some((event) => event.type === 'task.completed'));
@@ -416,13 +415,13 @@ describe('OpenCode readonly adapter', () => {
       await waitFor(() => events.slice(prior).some((event) => event.type === 'agent.status' && event.payload.status === status));
       bus.flush();
     };
-    await transition(10_000, 300_000, 0, null, 'blocked');
+    await transition(10_000, 300_000, 0, null, 'active');
     await transition(30_000, 300_000, 0, null, 'active');
     await transition(30_000, 300_000, 600_000, null, 'idle');
     expect(projection.snapshot(null, []).tasks[0]).toMatchObject({ status: 'active' });
     expect(events.filter((event) => event.type === 'task.completed')).toHaveLength(0);
     await transition(40_000, 300_000, 600_000, null, 'active');
-    expect(events.filter((event) => event.type === 'task.started')).toHaveLength(2);
+    expect(events.filter((event) => event.type === 'task.started')).toHaveLength(1);
     await transition(40_000, 300_000, 610_000, 'succeeded', 'completed');
     const task = projection.snapshot(null, []).tasks[0];
     projection.apply(normalizedEvent('task.started', {}, {
@@ -434,6 +433,25 @@ describe('OpenCode readonly adapter', () => {
     });
     await transition(50_000, 300_000, 610_000, 'succeeded', 'active');
     expect(projection.snapshot(null, []).tasks[0]?.completedAt).toBeUndefined();
+  });
+
+  it('treats a suspended-only session as idle until work starts', async () => {
+    const { db, path } = createV2Database(fixtureDirectory());
+    const now = Date.now();
+    insertSession(db, { id: 'suspended-only', time: now });
+    db.prepare('UPDATE session_v2 SET time_suspended = ?').run(now);
+    const adapter = createOpenCodeAdapter(options(path));
+    adapters.push(adapter);
+    const controller = new AbortController();
+    const events: AdapterEvent[] = [];
+    await adapter.connect(connection(controller.signal, now - 60_000));
+    await adapter.subscribe((event) => events.push(event));
+    await waitFor(() => events.some((event) => event.type === 'task.updated'));
+    expect(events.find((event) => event.type === 'agent.started')?.payload).toMatchObject({ status: 'idle' });
+    expect(events.some((event) => event.type === 'task.started' || event.type === 'task.completed')).toBe(false);
+    db.prepare('UPDATE session_v2 SET time_busy = ?, time_updated = ?').run(now + 1, now + 1);
+    await waitFor(() => events.some((event) => event.type === 'task.started'));
+    expect(events.find((event) => event.type === 'agent.status')?.payload).toMatchObject({ status: 'active' });
   });
 
   it('caps tools in one message before the host queue can overflow', async () => {

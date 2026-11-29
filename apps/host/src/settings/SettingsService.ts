@@ -16,11 +16,17 @@ export interface SettingsChange {
   changedKeys: readonly string[];
 }
 
-export type SettingsChangeListener = (change: SettingsChange) => void;
+export type SettingsChangeListener = (change: SettingsChange) => void | Promise<void>;
 
 export class LanUnavailableError extends Error {
   constructor() {
     super('No available LAN interface matches this setting. Connect to a network and select an available interface.');
+  }
+}
+
+export class CaptureChangeError extends Error {
+  constructor() {
+    super('Could not change conversation capture because WorkSession cleanup failed. Retry the capture change.');
   }
 }
 
@@ -50,6 +56,7 @@ export class SettingsService {
   private current: HostSettings;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<SettingsChangeListener>();
+  private readonly appliers = new Set<SettingsChangeListener>();
   private lanDiscovery: { expiresAt: number; value: Promise<LanDiscovery> } | undefined;
 
   constructor(options: SettingsServiceOptions = {}) {
@@ -81,12 +88,18 @@ export class SettingsService {
     return value;
   }
 
-  /** Subscribe to committed changes; returns an unsubscribe function. */
+  /** Subscribers finish applying committed changes before update resolves. */
   onChange(listener: SettingsChangeListener): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  /** Apply required runtime changes before publishing a saved settings document. */
+  onApply(listener: SettingsChangeListener): () => void {
+    this.appliers.add(listener);
+    return () => { this.appliers.delete(listener); };
   }
 
   async update(changes: SettingsPatch): Promise<HostSettings> {
@@ -118,13 +131,19 @@ export class SettingsService {
     // The legacy contract fields mirror the canonical values.
     if (patch.notifications !== undefined && patch.alertSound === undefined) next.alertSound = next.notifications.sound;
     if (patch.alertSound !== undefined) next.notifications = { ...next.notifications, sound: patch.alertSound };
-    await writeJsonAtomic(this.filePath, next);
-    this.current = next;
     const changedKeys = Object.keys(patch);
     const change: SettingsChange = { previous: structuredClone(previous), current: structuredClone(next), changedKeys };
+    await writeJsonAtomic(this.filePath, next);
+    try {
+      for (const apply of this.appliers) await apply(change);
+    } catch (error) {
+      await writeJsonAtomic(this.filePath, previous);
+      throw error;
+    }
+    this.current = next;
     for (const listener of this.listeners) {
       try {
-        listener(change);
+        await listener(change);
       } catch (error) {
         // A faulty subscriber must not roll back a persisted, valid update.
         console.error('Settings change listener failed:', error instanceof Error ? error.message : 'unknown error');
