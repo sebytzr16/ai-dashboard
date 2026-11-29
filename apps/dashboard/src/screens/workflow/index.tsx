@@ -2,10 +2,9 @@ import { Bot, MessageSquare, Radio, Sparkles, Users } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { Measured } from '@aidash/contracts';
 import { useDashboard } from '../../store';
-import { maskAgentName } from '../../store/privacy';
 import { METRIC_NAMES, seriesKey } from '../../store/metrics';
 import {
-  contextFromRollup, findRollup, isBusyStatus, workSessionRollup,
+  contextFromRollup, findRollup, isBusyStatus, selectWorkSessionSeries,
 } from '../../store/selectors';
 import { navigate } from '../../app/router';
 import { requestReconnect } from '../../net/stream';
@@ -19,8 +18,8 @@ import {
 } from './parts';
 import { AgentTrend } from './AgentTrend';
 import {
-  bottleneck, countStages, gitView, lastTenMinutes, pickBusiestAgent, relationshipTree,
-  reviewerIds, seriesDelta, totalChange,
+  agentMaskIndex, bottleneck, countStages, currentTaskFor, gitView, lastTenMinutes, maskedAgentName,
+  pickBusiestAgent, relationshipTree, reviewerIds, seriesDelta, totalChange, workflowTotals,
 } from './helpers';
 import type { StageKey } from './helpers';
 import './workflow.css';
@@ -39,7 +38,7 @@ export function Workflow() {
   const privacyMode = useDashboard((state) => state.privacyMode);
   const connection = useDashboard((state) => state.connection);
   const globalProjectId = useDashboard((state) => state.projectId);
-  const sessionRollup = useDashboard(workSessionRollup);
+  const sessionRateSeries = useDashboard((state) => selectWorkSessionSeries(state, METRIC_NAMES.tokensPerSecond));
 
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
   const [stage, setStage] = useState<StageKey | null>(null);
@@ -55,6 +54,11 @@ export function Workflow() {
   }, [snapshot, globalProjectId]);
 
   const counts = useMemo(() => countStages(tasks), [tasks]);
+  const maskIndex = useMemo(() => agentMaskIndex(snapshot?.agents ?? []), [snapshot]);
+  const totals = useMemo(
+    () => (snapshot ? workflowTotals(snapshot, agents, globalProjectId) : null),
+    [snapshot, agents, globalProjectId],
+  );
   const busiestAgentId = useMemo(
     () => pickBusiestAgent(agents, snapshot?.rollups ?? []),
     [agents, snapshot],
@@ -65,9 +69,6 @@ export function Workflow() {
   const selectedAgent = selectedAgentId === null
     ? null
     : agents.find((agent) => agent.id === selectedAgentId) ?? null;
-  const selectedIndex = selectedAgentId === null
-    ? -1
-    : agents.findIndex((agent) => agent.id === selectedAgentId);
 
   const selectedRollup = useMemo(
     () => findRollup(snapshot, 'agent', selectedAgentId ?? ''),
@@ -90,10 +91,7 @@ export function Workflow() {
   const tokenChange = useMemo(() => totalChange(lastTenMinutes(totalSeries)), [totalSeries]);
   const context = contextFromRollup(selectedRollup);
 
-  const currentTask = selectedAgent
-    ? tasks.find((task) => task.ownerAgentId === selectedAgent.id && task.status === 'active') ??
-      (selectedAgent.taskId ? tasks.find((task) => task.id === selectedAgent.taskId) : undefined)
-    : undefined;
+  const currentTask = selectedAgent ? currentTaskFor(selectedAgent, tasks) : undefined;
 
   const worktree = selectedAgent?.worktreeId
     ? snapshot?.worktrees.find((candidate) => candidate.id === selectedAgent.worktreeId)
@@ -135,8 +133,15 @@ export function Workflow() {
   const activeAgents = agents.filter((agent) => isBusyStatus(agent.status)).length;
   const reviewTasks = tasks.filter((task) => task.status === 'reviewing').length;
   const selectedName = selectedAgent
-    ? maskAgentName(selectedAgent.name, Math.max(selectedIndex, 0), privacyMode)
+    ? maskedAgentName(selectedAgent, maskIndex, privacyMode)
     : null;
+  const currentSessionRate = seriesDelta(sessionRateSeries).current;
+  const scopedTotals = totals ?? { totalTokens: UNKNOWN_MEASURED, tokensPerSecond: UNKNOWN_MEASURED };
+  const tokensPerSecond: Measured<number> = scopedTotals.tokensPerSecond.value !== null
+    ? scopedTotals.tokensPerSecond
+    : globalProjectId === null && currentSessionRate !== null
+      ? { value: currentSessionRate, quality: 'derived' }
+      : scopedTotals.tokensPerSecond;
 
   function openChat(agentId: string): void {
     navigate(`/agents/${encodeURIComponent(agentId)}?tab=chat`);
@@ -166,8 +171,8 @@ export function Workflow() {
           <WorkflowKpiRow
             activeAgents={activeAgents}
             configuredAgents={agents.length}
-            totalTokens={sessionRollup?.totalTokens ?? UNKNOWN_MEASURED}
-            tokensPerSecond={sessionRollup?.tokensPerSecond ?? UNKNOWN_MEASURED}
+            totalTokens={scopedTotals.totalTokens}
+            tokensPerSecond={tokensPerSecond}
             activeAlerts={activeAlerts.length}
             warningAlerts={warningAlerts}
             reviewTasks={reviewTasks}
@@ -187,6 +192,7 @@ export function Workflow() {
             agents={agents}
             worktrees={snapshot.worktrees}
             privacyMode={privacyMode}
+            maskIndex={maskIndex}
             selectedAgentId={selectedAgentId}
             stage={stage}
             onSelectAgent={setPickedAgentId}
@@ -304,6 +310,7 @@ export function Workflow() {
             <RelationshipList
               nodes={nodes}
               privacyMode={privacyMode}
+              maskIndex={maskIndex}
               selectedAgentId={selectedAgentId}
               reviewerAgentIds={reviewers}
               onSelectAgent={setPickedAgentId}
@@ -314,8 +321,9 @@ export function Workflow() {
             <AgentEventsPanel
               events={events}
               agentId={selectedAgentId}
-              agents={agents}
+              agents={snapshot.agents}
               privacyMode={privacyMode}
+              maskIndex={maskIndex}
               connected={connection === 'connected'}
             />
           ) : (

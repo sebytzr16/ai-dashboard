@@ -20,32 +20,37 @@ export interface BarBreakdownProps {
 export const BarBreakdown = memo(function BarBreakdown({
   items, label, unit, tone = 'iris',
 }: BarBreakdownProps) {
-  const known = items.filter((item): item is BarItem & { value: number } =>
-    typeof item.value === 'number' && Number.isFinite(item.value) && item.value >= 0);
-  if (!known.length) {
+  if (!items.length) {
     return <div className="chart-empty" role="img" aria-label={`${label}: no data`}>No data</div>;
   }
-  const max = known.reduce((highest, item) => Math.max(highest, item.value), 0);
+  const max = items.reduce((highest, item) =>
+    typeof item.value === 'number' && Number.isFinite(item.value) && item.value >= 0
+      ? Math.max(highest, item.value)
+      : highest, 0);
 
   return (
     <div className="bar-breakdown" role="list" aria-label={label}>
-      {known.map((item, index) => {
-        const percent = max === 0 ? 0 : Math.max(2, (item.value / max) * 100);
+      {items.map((item, index) => {
+        const known = typeof item.value === 'number' && Number.isFinite(item.value) && item.value >= 0;
+        const percent = !known || item.value === 0 || max === 0
+          ? 0
+          : Math.max(2, (item.value / max) * 100);
         const color = item.color ?? CHART_COLORS[tone];
+        const display = known ? (item.display ?? item.value) : '—';
         return (
-          <div className="bar-row" role="listitem" key={`${item.label}-${index}`}>
+          <div className="bar-row" role="listitem" key={`${item.label}-${index}`} data-unknown={known ? 'false' : 'true'}>
             <span className="bar-label" title={item.label}>{item.label}</span>
             <span
               className="bar-track"
-              role="meter"
-              aria-valuemin={0}
-              aria-valuemax={max}
-              aria-valuenow={item.value}
-              aria-label={`${item.label}: ${item.display ?? item.value}${unit ? ` ${unit}` : ''}`}
+              role={known ? 'meter' : undefined}
+              aria-valuemin={known ? 0 : undefined}
+              aria-valuemax={known ? max : undefined}
+              aria-valuenow={known ? item.value : undefined}
+              aria-label={`${item.label}: ${display}${unit ? ` ${unit}` : ''}`}
             >
               <span className="bar-fill" style={{ width: `${percent}%`, background: color }} />
             </span>
-            <span className="bar-value">{item.display ?? item.value}{unit ? ` ${unit}` : ''}</span>
+            <span className="bar-value">{display}{unit ? ` ${unit}` : ''}</span>
           </div>
         );
       })}

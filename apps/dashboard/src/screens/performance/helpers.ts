@@ -1,5 +1,5 @@
 import type {
-  AgentInstance, DashboardSnapshot, Measured, MetricRollup, MetricSample, NormalizedEvent, Quality, Timestamp,
+  AgentInstance, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Quality, Timestamp,
 } from '@aidash/contracts';
 import type { MetricPoint } from '../../store/metrics';
 import { METRIC_NAMES, seriesKey } from '../../store/metrics';
@@ -14,12 +14,9 @@ const QUALITY_RANK: Readonly<Record<Quality, number>> = {
 /** Upper bound of plotted speed series, matching the spec's "max 6 series". */
 export const MAX_SPEED_SERIES = 6;
 export const SPEED_WINDOW_MS = 10 * 60 * 1000;
-/** Metric name the host uses when a context compaction is reported. */
-export const COMPACTION_METRIC = 'contextCompaction';
 export const OTHERS_SERIES_ID = '__others__';
 
 const SERIES_TONES: readonly ChartTone[] = ['iris', 'cyan', 'mint', 'amber', 'coral'];
-const TIMING_METRICS: ReadonlySet<string> = new Set(['firstTokenLatencyMs', 'responseDurationMs']);
 
 export interface PerformanceFilters {
   provider: string | null;
@@ -59,6 +56,15 @@ export function filterAgents(
     (filters.model === null || agent.model === filters.model) &&
     (filters.agentId === null || agent.id === filters.agentId) &&
     (filters.projectId === null || agent.projectId === filters.projectId));
+}
+
+/** Agents still selectable while the global project filter is active. */
+export function projectScopedAgents(
+  agents: readonly AgentInstance[],
+  globalProjectId: string | null,
+): AgentInstance[] {
+  if (globalProjectId === null) return [...agents];
+  return agents.filter((agent) => agent.projectId === globalProjectId);
 }
 
 export interface PerfValue {
@@ -407,16 +413,31 @@ export function rateMeasurement(rate: PerfValue, hasSamples: boolean): RateMeasu
   return rate.quality === 'exact' && hasSamples ? 'streaming' : 'average';
 }
 
-export function latencyValues(
-  samples: readonly MetricSample[],
+export interface TimingValues {
+  firstTokenMs: number[];
+  responseDurationMs: number[];
+}
+
+/**
+ * Timing is read from the agent rollups, which is the only place the host reports
+ * response duration. First-token latency stays empty because the host does not
+ * emit it; the panel shows an explicit empty state for that metric.
+ */
+export function timingValues(
+  rollups: readonly MetricRollup[],
   agentIds: ReadonlySet<string>,
-): number[] {
-  const values: number[] = [];
-  for (const sample of samples) {
-    if (!TIMING_METRICS.has(sample.metric)) continue;
-    if (sample.scope.kind === 'agent' && !agentIds.has(sample.scope.id)) continue;
-    const value = sample.measurement.value;
-    if (value !== null && Number.isFinite(value) && value >= 0) values.push(value);
+): TimingValues {
+  const values: TimingValues = { firstTokenMs: [], responseDurationMs: [] };
+  for (const rollup of rollups) {
+    if (rollup.scope.kind !== 'agent' || !agentIds.has(rollup.scope.id)) continue;
+    const firstToken = rollup.firstTokenLatencyMs.value;
+    if (firstToken !== null && Number.isFinite(firstToken) && firstToken >= 0) {
+      values.firstTokenMs.push(firstToken);
+    }
+    const duration = rollup.responseDurationMs.value;
+    if (duration !== null && Number.isFinite(duration) && duration >= 0) {
+      values.responseDurationMs.push(duration);
+    }
   }
   return values;
 }
@@ -425,6 +446,7 @@ export interface QuotaRow {
   agent: AgentInstance;
   index: number;
   percent: number;
+  quality: Quality;
   note?: string;
   asOf?: Timestamp;
 }
@@ -442,6 +464,7 @@ export function quotaRows(
       agent,
       index,
       percent: measurement.value,
+      quality: measurement.quality,
       ...(measurement.note === undefined ? {} : { note: measurement.note }),
       ...(measurement.asOf === undefined ? {} : { asOf: measurement.asOf }),
     });
@@ -456,24 +479,38 @@ export interface ResourceRow {
   ramBytes: number | null;
   gpuPercent: number | null;
   vramBytes: number | null;
+  observedTimestamp: Timestamp;
+  quality: Quality;
 }
+
+/** Resource rows older than this are no longer presented as live. */
+export const RESOURCE_MAX_AGE_MS = 5 * 60 * 1000;
 
 function isResourceEvent(event: NormalizedEvent): event is NormalizedEvent<'process.resource'> {
   return event.type === 'process.resource';
 }
 
-/** Latest resource sample per process, in arrival order. Host-wide samples have no agentId. */
+/**
+ * Latest resource sample per process, ranked by observation time so the most
+ * recent processes survive the limit. Host-wide samples have no agentId.
+ */
 export function latestResources(
   events: readonly NormalizedEvent[],
   limit = 4,
   agentIds?: ReadonlySet<string>,
+  now = Date.now(),
+  maxAgeMs = RESOURCE_MAX_AGE_MS,
 ): ResourceRow[] {
   const byKey = new Map<string, ResourceRow>();
   for (const event of events) {
     if (!isResourceEvent(event)) continue;
     if (agentIds && event.agentId && !agentIds.has(event.agentId)) continue;
+    const observed = Date.parse(event.observedTimestamp);
+    if (!Number.isFinite(observed) || now - observed > maxAgeMs) continue;
     const pid = event.payload.pid ?? null;
     const key = pid === null ? 'process:unknown' : `process:${pid}`;
+    const previous = byKey.get(key);
+    if (previous && Date.parse(previous.observedTimestamp) > observed) continue;
     byKey.set(key, {
       key,
       pid,
@@ -481,24 +518,28 @@ export function latestResources(
       ramBytes: event.payload.ramBytes,
       gpuPercent: event.payload.gpuPercent,
       vramBytes: event.payload.vramBytes,
+      observedTimestamp: event.observedTimestamp,
+      quality: event.quality,
     });
   }
-  return [...byKey.values()].slice(-limit);
+  return [...byKey.values()]
+    .sort((left, right) => Date.parse(right.observedTimestamp) - Date.parse(left.observedTimestamp))
+    .slice(0, Math.max(0, limit));
 }
 
-/** Compaction timestamps only when a source reports the contextCompaction metric. */
-export function compactionTimestamps(
-  samples: readonly MetricSample[],
-  agentIds: ReadonlySet<string>,
-): Timestamp[] {
-  const stamps: Timestamp[] = [];
-  for (const sample of samples) {
-    if (sample.metric !== COMPACTION_METRIC) continue;
-    if (sample.scope.kind === 'agent' && !agentIds.has(sample.scope.id)) continue;
-    if (sample.measurement.value === null) continue;
-    stamps.push(sample.periodEnd);
-  }
-  return stamps.slice(-6);
+const EMPTY_RESOURCE_EVENTS: readonly NormalizedEvent[] = [];
+let cachedEvents: readonly NormalizedEvent[] | null = null;
+let cachedResourceEvents: readonly NormalizedEvent[] = EMPTY_RESOURCE_EVENTS;
+
+/**
+ * Store selector for the resource panel. The filtered array is cached by event
+ * batch identity so non-resource events do not force the panel to rebuild.
+ */
+export function selectResourceEvents(state: { events: readonly NormalizedEvent[] }): readonly NormalizedEvent[] {
+  if (state.events === cachedEvents) return cachedResourceEvents;
+  cachedEvents = state.events;
+  cachedResourceEvents = state.events.filter(isResourceEvent);
+  return cachedResourceEvents;
 }
 
 export function historyRetentionOn(snapshot: DashboardSnapshot | null): boolean {

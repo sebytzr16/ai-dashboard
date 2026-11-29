@@ -2,7 +2,7 @@ import {
   AlertTriangle, ArrowDownToLine, ArrowUpFromLine, Coins, Cpu, Database, Gauge, HardDrive, Hash,
   MemoryStick, Radio, Save, Timer,
 } from 'lucide-react';
-import type { AgentInstance, DashboardSnapshot, Quality, Timestamp } from '@aidash/contracts';
+import type { AgentInstance, DashboardSnapshot, Measured, MetricSample } from '@aidash/contracts';
 import {
   ContextMeter, EmptyState, MeasuredValue, Panel, QualityBadge, StatTile, Tag, Tooltip,
   formatClock, formatCompact, formatCurrency, formatNumber, formatPercent, formatRate,
@@ -12,6 +12,7 @@ import type { BarItem } from '../../components/charts/BarBreakdown';
 import { Donut } from '../../components/charts/Donut';
 import { Histogram } from '../../components/charts/Histogram';
 import { CHART_COLORS } from '../../components/charts/palette';
+import { costTileModel } from '../overview/StatRow';
 import type {
   AgentContextRow, AgentShare, BreakdownRow, PerfTotals, PerfValue, QuotaRow, RateMeasurement,
   ResourceRow, TokenSegment,
@@ -119,25 +120,25 @@ function QualityNote({ value, label }: { value: PerfValue; label?: string }) {
   );
 }
 
-function CostNote({ quality, asOf }: { quality: Quality; asOf?: Timestamp }) {
-  if (quality === 'exact') return null;
-  return (
-    <QualityBadge
-      quality={quality}
-      {...(asOf === undefined ? {} : { asOf })}
-      {...(quality === 'estimated' ? { label: 'est.' } : {})}
-    />
-  );
-}
-
 export interface PerformanceKpiRowProps {
   totals: PerfTotals;
   rate: RateMeasurement;
+  /** Host-published estimated cost; preferred over the (always unavailable) rollup cost. */
+  costSample?: MetricSample | null;
 }
 
-export function PerformanceKpiRow({ totals, rate }: PerformanceKpiRowProps) {
+export function PerformanceKpiRow({ totals, rate, costSample = null }: PerformanceKpiRowProps) {
   const errorsKnown = totals.errors.value !== null;
   const requestsKnown = totals.requests.value !== null;
+  const reportedValue = totals.cost.value;
+  const reportedCost: Measured<{ amount: number; currency: string }> | null = reportedValue === null
+    ? null
+    : {
+        value: reportedValue,
+        quality: totals.cost.quality,
+        ...(totals.cost.asOf === undefined ? {} : { asOf: totals.cost.asOf }),
+      };
+  const cost = costTileModel(reportedCost, costSample);
   return (
     <section className="stat-grid" aria-label="Performance summary">
       <StatTile
@@ -195,16 +196,20 @@ export function PerformanceKpiRow({ totals, rate }: PerformanceKpiRowProps) {
         icon={<Coins size={15} />}
         value={(
           <MeasuredValue
-            value={totals.cost.value?.amount ?? null}
-            format={(value) => formatCurrency(value, totals.cost.value?.currency) ?? '—'}
+            value={cost.amount}
+            format={(value) => formatCurrency(value, cost.currency) ?? '—'}
             unavailableReason="No pricing data for this source"
           />
         )}
         meta={(
           <>
-            <CostNote quality={totals.cost.quality} {...(totals.cost.asOf === undefined ? {} : { asOf: totals.cost.asOf })} />
-            {totals.cost.value ? <span>{totals.cost.value.currency}</span> : null}
-            {totals.cost.quality === 'estimated' ? <span>estimated from catalog</span> : null}
+            <QualityBadge
+              quality={cost.quality}
+              {...(cost.estimated ? { label: 'est.' } : {})}
+              {...(cost.asOf === undefined ? {} : { asOf: cost.asOf })}
+            />
+            {cost.currency ? <span>{cost.currency}</span> : null}
+            {cost.estimated ? <span>estimated from catalog</span> : null}
           </>
         )}
       />
@@ -309,11 +314,9 @@ export function TokenBreakdownPanel({
 export interface ContextOccupancyPanelProps {
   rows: readonly AgentContextRow[];
   nameOf: (agent: AgentInstance, index: number) => string;
-  compactions: readonly string[];
 }
 
-export function ContextOccupancyPanel({ rows, nameOf, compactions }: ContextOccupancyPanelProps) {
-  const compact = compactions[compactions.length - 1];
+export function ContextOccupancyPanel({ rows, nameOf }: ContextOccupancyPanelProps) {
   return (
     <Panel title="Context occupancy" subtitle="Sorted by usage; ratios need both used and capacity">
       {rows.length === 0 ? (
@@ -332,34 +335,56 @@ export function ContextOccupancyPanel({ rows, nameOf, compactions }: ContextOccu
           ))}
         </div>
       )}
-      {compactions.length > 0 ? (
-        <div className="perf-compactions">
-          <Tag tone="amber">Compaction</Tag>
-          <span className="xs muted">
-            {`${compactions.length} reported by the source${compact ? ` · last at ${formatClock(compact)}` : ''}`}
-          </span>
-        </div>
-      ) : null}
     </Panel>
   );
 }
 
 export interface LatencyPanelProps {
-  values: readonly number[];
+  firstTokenMs: readonly number[];
+  responseDurationMs: readonly number[];
 }
 
-export function LatencyPanel({ values }: LatencyPanelProps) {
+export function LatencyPanel({ firstTokenMs, responseDurationMs }: LatencyPanelProps) {
   return (
-    <Panel title="Latency / request duration" subtitle="Per-request timing samples from the source">
-      {values.length === 0 ? (
-        <EmptyState
-          title="No timing data from these tools"
-          description="First-token latency and request duration appear only when a source reports measurable timing."
-          icon={<Timer size={20} />}
-        />
-      ) : (
-        <Histogram values={values} label="Request duration samples" unit="ms" tone="cyan" buckets={10} />
-      )}
+    <Panel title="Timing" subtitle="Per-metric timing; the host reports request duration only">
+      <div className="perf-timing">
+        <div className="perf-timing-metric">
+          <h3 className="perf-subhead">Request duration</h3>
+          {responseDurationMs.length === 0 ? (
+            <EmptyState
+              title="No request duration reported"
+              description="The host publishes response duration on the agent rollup once a response completes."
+              icon={<Timer size={20} />}
+            />
+          ) : (
+            <Histogram
+              values={responseDurationMs}
+              label="Request duration samples"
+              unit="ms"
+              tone="cyan"
+              buckets={10}
+            />
+          )}
+        </div>
+        <div className="perf-timing-metric">
+          <h3 className="perf-subhead">First-token latency</h3>
+          {firstTokenMs.length === 0 ? (
+            <EmptyState
+              title="First-token latency not reported"
+              description="No source in this session emits first-token timing, so this metric stays unavailable instead of being derived."
+              icon={<Timer size={20} />}
+            />
+          ) : (
+            <Histogram
+              values={firstTokenMs}
+              label="First-token latency samples"
+              unit="ms"
+              tone="iris"
+              buckets={10}
+            />
+          )}
+        </div>
+      </div>
     </Panel>
   );
 }
@@ -387,14 +412,20 @@ export function QuotaPanel({ rows, nameOf }: QuotaPanelProps) {
             <div className="perf-quota" key={row.agent.id}>
               <div className="row">
                 <span className="bold truncate">{nameOf(row.agent, row.index)}</span>
-                <span className="push tabular">{formatPercent(row.percent)}</span>
+                <span className="push tabular">
+                  {formatPercent(row.percent)}
+                  <QualityBadge
+                    quality={row.quality}
+                    {...(row.asOf === undefined ? {} : { asOf: row.asOf })}
+                  />
+                </span>
               </div>
               <span className="perf-quota-track" aria-hidden="true">
                 <span style={{ width: `${Math.min(100, Math.max(0, row.percent))}%` }} />
               </span>
               <span className="xs muted">
                 {row.note ?? 'Reset time not reported'}
-                {row.asOf ? ` · as of ${row.asOf}` : ''}
+                {row.asOf ? ` · as of ${formatClock(row.asOf)}` : ''}
               </span>
             </div>
           ))}
@@ -456,6 +487,13 @@ export function ResourcesPanel({ rows }: ResourcesPanelProps) {
                   format={(value) => formatBytes(value) ?? '—'}
                   unavailableReason="VRAM usage is not reported"
                 />
+              </span>
+              <span className="perf-resource-meta">
+                <QualityBadge
+                  quality={row.quality}
+                  {...(row.quality === 'exact' ? {} : { asOf: row.observedTimestamp })}
+                />
+                <span className="xs muted">as of {formatClock(row.observedTimestamp)}</span>
               </span>
             </div>
           ))}

@@ -1,7 +1,9 @@
-import type { AgentInstance, MetricRollup, NormalizedEvent, Task, Worktree } from '@aidash/contracts';
+import type {
+  AgentInstance, DashboardSnapshot, Measured, MetricRollup, NormalizedEvent, Quality, Task, Worktree,
+} from '@aidash/contracts';
 import type { MetricPoint } from '../../store/metrics';
 import { isBusyStatus } from '../../store/selectors';
-import { maskPath, maskWorktreeLabel } from '../../store/privacy';
+import { PRIVACY_PLACEHOLDER, maskAgentName, maskPath, maskWorktreeLabel } from '../../store/privacy';
 import { formatDuration } from '../../components/ui/format';
 import type { TimelineCategory } from '../overview/helpers';
 import { eventCategory, eventSummary, eventTime, isFeedEvent } from '../overview/helpers';
@@ -179,6 +181,121 @@ export function pickBusiestAgent(
   return sorted[0]?.id ?? null;
 }
 
+/**
+ * Pseudonym indices always come from the full snapshot agent list, so an agent
+ * keeps the same "Agent N" label in Performance, Workflow and every drilldown.
+ */
+export function agentMaskIndex(agents: readonly AgentInstance[]): ReadonlyMap<string, number> {
+  return new Map(agents.map((agent, index) => [agent.id, index]));
+}
+
+export function maskedAgentName(
+  agent: AgentInstance,
+  maskIndex: ReadonlyMap<string, number>,
+  privacyMode: boolean,
+): string {
+  if (!privacyMode) return agent.name;
+  const index = maskIndex.get(agent.id);
+  return index === undefined ? PRIVACY_PLACEHOLDER : maskAgentName(agent.name, index, true);
+}
+
+const QUALITY_RANK: Readonly<Record<Quality, number>> = {
+  exact: 0, derived: 1, estimated: 2, stale: 3, unavailable: 4,
+};
+
+function worstQuality(left: Quality, right: Quality): Quality {
+  return QUALITY_RANK[left] >= QUALITY_RANK[right] ? left : right;
+}
+
+export interface WorkflowTotals {
+  totalTokens: Measured<number>;
+  tokensPerSecond: Measured<number>;
+}
+
+const UNKNOWN_MEASURED: Measured<number> = { value: null, quality: 'unavailable' };
+
+function sumMeasured(
+  rollups: readonly MetricRollup[],
+  pick: (rollup: MetricRollup) => Measured<number>,
+): Measured<number> {
+  const first = rollups[0];
+  if (!first) return UNKNOWN_MEASURED;
+  if (rollups.length === 1) return pick(first);
+  let total = 0;
+  let quality: Quality = 'exact';
+  let asOf: string | null = null;
+  for (const rollup of rollups) {
+    const measurement = pick(rollup);
+    if (measurement.value === null || measurement.quality === 'unavailable') return UNKNOWN_MEASURED;
+    total += measurement.value;
+    quality = worstQuality(quality, measurement.quality);
+    if (measurement.asOf && (asOf === null || measurement.asOf > asOf)) asOf = measurement.asOf;
+  }
+  return {
+    value: total,
+    quality: quality === 'exact' ? 'derived' : quality,
+    ...(asOf === null ? {} : { asOf }),
+  };
+}
+
+/**
+ * KPI totals for the agents currently in scope. A project-filtered view sums the
+ * filtered agent rollups; an unfiltered view keeps the reconciled WorkSession rollup.
+ */
+export function workflowTotals(
+  snapshot: DashboardSnapshot,
+  agents: readonly AgentInstance[],
+  globalProjectId: string | null,
+): WorkflowTotals {
+  if (globalProjectId === null) {
+    const workSessionId = snapshot.workSession?.id ?? null;
+    const sessionRollup = workSessionId === null
+      ? undefined
+      : snapshot.rollups.find(
+          (rollup) => rollup.scope.kind === 'workSession' && rollup.scope.id === workSessionId,
+        );
+    if (sessionRollup) {
+      return {
+        totalTokens: sessionRollup.totalTokens,
+        tokensPerSecond: sessionRollup.tokensPerSecond,
+      };
+    }
+  }
+  const ids = new Set(agents.map((agent) => agent.id));
+  const agentRollups = snapshot.rollups.filter(
+    (rollup) => rollup.scope.kind === 'agent' && ids.has(rollup.scope.id),
+  );
+  return {
+    totalTokens: sumMeasured(agentRollups, (rollup) => rollup.totalTokens),
+    tokensPerSecond: sumMeasured(agentRollups, (rollup) => rollup.tokensPerSecond),
+  };
+}
+
+/**
+ * The agent's current task: an explicit `taskId` wins; otherwise the newest active
+ * task by start/assignment time rather than array order.
+ */
+export function currentTaskFor(
+  agent: AgentInstance,
+  tasks: readonly Task[],
+): Task | undefined {
+  if (agent.taskId) {
+    const picked = tasks.find((task) => task.id === agent.taskId);
+    if (picked) return picked;
+  }
+  const active = tasks.filter(
+    (task) => task.ownerAgentId === agent.id && task.status === 'active',
+  );
+  if (active.length === 0) return undefined;
+  return [...active].sort((left, right) => {
+    const leftTime = Date.parse(left.startedAt ?? left.assignedAt ?? '');
+    const rightTime = Date.parse(right.startedAt ?? right.assignedAt ?? '');
+    const leftRank = Number.isFinite(leftTime) ? leftTime : 0;
+    const rightRank = Number.isFinite(rightTime) ? rightTime : 0;
+    return rightRank - leftRank;
+  })[0];
+}
+
 export const WORKFLOW_WINDOW_MS = 10 * 60 * 1000;
 
 export function lastTenMinutes(points: readonly MetricPoint[]): MetricPoint[] {
@@ -224,10 +341,10 @@ export function totalChange(points: readonly MetricPoint[]): TotalChange {
 export interface GitView {
   branch: string | null;
   path: string | null;
-  files: number | null;
-  insertions: number | null;
-  deletions: number | null;
-  dirty: boolean | null;
+  files: Measured<number>;
+  insertions: Measured<number>;
+  deletions: Measured<number>;
+  dirty: Measured<boolean>;
 }
 
 /** Attribution is display-only; masking never mutates the snapshot. */
@@ -240,10 +357,10 @@ export function gitView(
   return {
     branch: maskWorktreeLabel(worktree.branch.value, index, privacyMode),
     path: maskPath(worktree.rootPath, privacyMode),
-    files: worktree.changedFiles.value,
-    insertions: worktree.insertions.value,
-    deletions: worktree.deletions.value,
-    dirty: worktree.dirty.value,
+    files: worktree.changedFiles,
+    insertions: worktree.insertions,
+    deletions: worktree.deletions,
+    dirty: worktree.dirty,
   };
 }
 
@@ -330,13 +447,13 @@ export function bottleneck(
 }
 
 /** Metadata-only detail line; prompts, responses and tool output never appear here. */
-export function eventDetail(event: NormalizedEvent): string | null {
+export function eventDetail(event: NormalizedEvent, privacyMode = false): string | null {
   switch (event.type) {
     case 'tool.started':
     case 'tool.completed':
     case 'tool.failed': {
       const parts = [event.payload.tool];
-      if (event.payload.summary) parts.push(event.payload.summary);
+      if (!privacyMode && event.payload.summary) parts.push(event.payload.summary);
       if (event.payload.durationMs !== undefined) {
         const duration = formatDuration(event.payload.durationMs);
         if (duration) parts.push(duration);
@@ -351,7 +468,7 @@ export function eventDetail(event: NormalizedEvent): string | null {
     case 'task.failed': {
       const parts: string[] = [];
       if (event.payload.stage) parts.push(`Stage: ${event.payload.stage}`);
-      if (event.payload.reason) parts.push(event.payload.reason);
+      if (!privacyMode && event.payload.reason) parts.push(event.payload.reason);
       return parts.length ? parts.join(' · ') : null;
     }
     case 'review.requested':
@@ -359,12 +476,13 @@ export function eventDetail(event: NormalizedEvent): string | null {
     case 'review.rejected': {
       const parts: string[] = [];
       if (event.payload.stage) parts.push(`Stage: ${event.payload.stage}`);
-      if (event.payload.summary) parts.push(event.payload.summary);
+      if (!privacyMode && event.payload.summary) parts.push(event.payload.summary);
       return parts.length ? parts.join(' · ') : null;
     }
     case 'git.changed': {
       const parts: string[] = [];
-      if (event.payload.branch) parts.push(event.payload.branch);
+      const branch = maskWorktreeLabel(event.payload.branch, 0, privacyMode);
+      if (branch) parts.push(branch);
       if (event.payload.changedFiles !== null) parts.push(`${event.payload.changedFiles} files`);
       if (event.payload.insertions !== null) parts.push(`+${event.payload.insertions}`);
       if (event.payload.deletions !== null) parts.push(`−${event.payload.deletions}`);
@@ -387,6 +505,41 @@ export function eventDetail(event: NormalizedEvent): string | null {
     }
     default:
       return null;
+  }
+}
+
+/**
+ * Privacy mode must hide free-text task titles and review summaries from the feed,
+ * and mask git branches the same way the Git panel does.
+ */
+function redactEvent(event: NormalizedEvent): NormalizedEvent {
+  switch (event.type) {
+    case 'task.assigned':
+    case 'task.started':
+    case 'task.updated':
+    case 'task.blocked':
+    case 'task.completed':
+    case 'task.failed': {
+      const { title: _title, reason: _reason, ...payload } = event.payload;
+      return { ...event, payload };
+    }
+    case 'review.requested':
+    case 'review.passed':
+    case 'review.rejected': {
+      const { summary: _summary, ...payload } = event.payload;
+      return { ...event, payload };
+    }
+    case 'git.changed': {
+      return {
+        ...event,
+        payload: { ...event.payload, branch: maskWorktreeLabel(event.payload.branch, 0, true) },
+      };
+    }
+    case 'alert.raised': {
+      return { ...event, payload: { ...event.payload, title: PRIVACY_PLACEHOLDER } };
+    }
+    default:
+      return event;
   }
 }
 
@@ -413,12 +566,15 @@ export function eventRows(
     .filter((event) => category === 'all' || eventCategory(event.type) === category)
     .slice(-limit)
     .reverse()
-    .map((event) => ({
-      id: event.eventId,
-      time: eventTime(event),
-      text: eventSummary(event, index, privacyMode),
-      category: eventCategory(event.type),
-      tag: eventTag(event),
-      detail: eventDetail(event),
-    }));
+    .map((event) => {
+      const display = privacyMode ? redactEvent(event) : event;
+      return {
+        id: event.eventId,
+        time: eventTime(event),
+        text: eventSummary(display, index, privacyMode),
+        category: eventCategory(event.type),
+        tag: eventTag(event),
+        detail: eventDetail(event, privacyMode),
+      };
+    });
 }

@@ -6,8 +6,8 @@ import type {
 import { useDashboard } from '../../src/store';
 import { PRIVACY_PLACEHOLDER } from '../../src/store/privacy';
 import {
-  bottleneck, countStages, gitView, pickBusiestAgent, relationshipTree, seriesDelta, stageOf,
-  tasksInStage,
+  agentMaskIndex, bottleneck, countStages, currentTaskFor, eventRows, gitView, maskedAgentName,
+  pickBusiestAgent, relationshipTree, seriesDelta, stageOf, tasksInStage, workflowTotals,
 } from '../../src/screens/workflow/helpers';
 import {
   AgentContextSummary, GitPanel, WorkflowProgress,
@@ -133,6 +133,33 @@ const worktree: Worktree = {
   deletions: { value: 18, quality: 'exact' },
 };
 
+function feedEvent(
+  type: NormalizedEvent['type'],
+  payload: NormalizedEvent['payload'],
+  sequence: number,
+): NormalizedEvent {
+  return {
+    eventId: `event:${sequence}`,
+    schemaVersion: 1,
+    type,
+    source: {
+      integrationId: 'integration:1',
+      sourceVersion: null,
+      connectionId: 'connection:1',
+      sourceSessionId: null,
+      method: 'synthetic',
+    },
+    observedTimestamp: '2026-11-28T09:59:00.000Z',
+    severity: 'info',
+    quality: 'exact',
+    containsSensitiveContent: false,
+    workSessionId: 'ws1',
+    agentId: 'a1',
+    payload,
+    hostSequence: sequence,
+  } as NormalizedEvent;
+}
+
 describe('workflow pipeline', () => {
   beforeEach(() => useDashboard.getState().reset());
 
@@ -161,7 +188,7 @@ describe('workflow pipeline', () => {
     expect(html).toContain('aria-label="Blocked: 1 task"');
     expect(html).toContain('aria-label="Completed: 5 tasks"');
     expect(html).toContain('Live');
-    expect(html).not.toContain('Failed');
+    expect(html).not.toContain('data-stage="failed"');
   });
 
   it('maps task statuses and filters a stage without inventing others', () => {
@@ -199,6 +226,7 @@ describe('git panel privacy', () => {
     const hidden = gitView(worktree, true, 0);
     expect(hidden?.path).toBe(PRIVACY_PLACEHOLDER);
     expect(hidden?.branch).toBe('worktree-1');
+    expect(hidden?.files.value).toBe(4);
     const html = renderToStaticMarkup(<GitPanel data={hidden} />);
     expect(html).not.toContain('/home/dev/secret-repo');
     expect(html).toContain('Hidden');
@@ -213,6 +241,22 @@ describe('git panel privacy', () => {
     expect(html).toContain('feature/auth');
 
     expect(renderToStaticMarkup(<GitPanel data={null} />)).toContain('No git data');
+  });
+
+  it('keeps the Measured quality of changed-file counts and dirty state', () => {
+    const derived = gitView({
+      ...worktree,
+      changedFiles: { value: 4, quality: 'derived' },
+      insertions: { value: 127, quality: 'estimated' },
+      deletions: { value: 18, quality: 'stale', asOf: '2026-11-28T09:00:00.000Z' },
+      dirty: { value: true, quality: 'stale', asOf: '2026-11-28T09:00:00.000Z' },
+    }, false, 0);
+    expect(derived?.files.quality).toBe('derived');
+    expect(derived?.dirty.quality).toBe('stale');
+    const html = renderToStaticMarkup(<GitPanel data={derived} />);
+    expect(html).toContain('derived');
+    expect(html).toContain('est.');
+    expect(html).toContain('stale');
   });
 });
 
@@ -261,5 +305,85 @@ describe('workflow hints and selection', () => {
     expect(delta.current).toBe(15);
     expect(delta.percent).toBeCloseTo(50, 5);
     expect(delta.average).toBe(12.5);
+  });
+});
+
+describe('workflow KPI totals', () => {
+  it('sums project-filtered agent rollups instead of the all-project session rollup', () => {
+    const session: MetricRollup = {
+      ...agentRollup('ws1', 99),
+      scope: { kind: 'workSession', id: 'ws1' },
+      totalTokens: measured(9_999),
+    };
+    const snapshot = makeSnapshot({
+      rollups: [
+        { ...agentRollup('a1', 10), totalTokens: measured(100) },
+        { ...agentRollup('a2', 20), totalTokens: measured(200) },
+        { ...agentRollup('a3', 50), totalTokens: measured(500) },
+        session,
+      ],
+    });
+    const all = [
+      agent('a1', 'active', { projectId: 'p1' }),
+      agent('a2', 'active', { projectId: 'p1' }),
+      agent('a3', 'active', { projectId: 'p2' }),
+    ];
+    const scoped = workflowTotals(snapshot, all.filter((entry) => entry.projectId === 'p1'), 'p1');
+    expect(scoped.totalTokens.value).toBe(300);
+    expect(scoped.tokensPerSecond.value).toBe(30);
+    expect(scoped.totalTokens.quality).toBe('derived');
+
+    const unscoped = workflowTotals(snapshot, all, null);
+    expect(unscoped.totalTokens.value).toBe(9_999);
+    expect(unscoped.tokensPerSecond.value).toBe(99);
+  });
+});
+
+describe('workflow event privacy', () => {
+  it('hides task titles and review summaries and masks git branches', () => {
+    const events = [
+      feedEvent('task.assigned', { title: 'Secret task title' }, 1),
+      feedEvent('git.changed', {
+        branch: 'feature/secret', dirty: true, changedFiles: 2, insertions: 3, deletions: 4,
+      }, 2),
+      feedEvent('review.passed', {
+        summary: 'Secret review summary',
+        provenance: { quality: 'exact', method: 'reported' },
+      }, 3),
+    ];
+    const hidden = eventRows(events, 'a1', [agent('a1')], true, 'all');
+    const hiddenText = hidden.map((row) => `${row.text} ${row.detail ?? ''}`).join('\n');
+    expect(hiddenText).not.toContain('Secret task title');
+    expect(hiddenText).not.toContain('feature/secret');
+    expect(hiddenText).not.toContain('Secret review summary');
+    expect(hiddenText).toContain('worktree-1');
+
+    const visible = eventRows(events, 'a1', [agent('a1')], false, 'all');
+    const visibleText = visible.map((row) => `${row.text} ${row.detail ?? ''}`).join('\n');
+    expect(visibleText).toContain('Secret task title');
+    expect(visibleText).toContain('feature/secret');
+    expect(visibleText).toContain('Secret review summary');
+  });
+});
+
+describe('workflow task and agent selection', () => {
+  it('prefers agent.taskId, else the newest active task regardless of array order', () => {
+    const tasks = [
+      task('t1', 'active', { ownerAgentId: 'a1', startedAt: '2026-11-28T09:00:00.000Z' }),
+      task('t2', 'queued', { ownerAgentId: 'a1', startedAt: '2026-11-28T09:10:00.000Z' }),
+      task('t3', 'active', { ownerAgentId: 'a1', startedAt: '2026-11-28T09:30:00.000Z' }),
+    ];
+    expect(currentTaskFor(agent('a1', 'active', { taskId: 't2' }), tasks)?.id).toBe('t2');
+    expect(currentTaskFor(agent('a1'), tasks)?.id).toBe('t3');
+    expect(currentTaskFor(agent('a1'), [...tasks].reverse())?.id).toBe('t3');
+  });
+
+  it('derives pseudonym indices from the full snapshot, not the filtered list', () => {
+    const snapshotAgents = [agent('a1'), agent('a2')];
+    const maskIndex = agentMaskIndex(snapshotAgents);
+    const filtered = [snapshotAgents[1] as AgentInstance];
+    expect(maskedAgentName(filtered[0] as AgentInstance, maskIndex, true)).toBe('Agent 2');
+    expect(maskedAgentName(agent('missing'), maskIndex, true)).toBe(PRIVACY_PLACEHOLDER);
+    expect(maskedAgentName(filtered[0] as AgentInstance, maskIndex, false)).toBe('Agent a2');
   });
 });
